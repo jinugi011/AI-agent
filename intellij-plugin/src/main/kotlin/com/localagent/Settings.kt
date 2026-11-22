@@ -26,7 +26,8 @@ class AgentSettings : PersistentStateComponent<AgentSettings.Data> {
         var approveFileOps: String = "ask",
         var maxSteps: Int = 16,
         var maxTokens: Int = 4096,
-        var temperature: Double = 0.2,
+        var temperature: Double = 0.6, // Qwen3.6 코딩 권장 (0.3 이하는 같은 답을 되풀이하는 루프가 생김)
+        var thinkBudget: Int = 1500,  // 첫 단계·실패 직후의 생각(계획) 토큰 · 0 = 끔
         var autoCheck: Boolean = true,
         var verifyBeforeFinish: Boolean = false, // 기본 끔 (매 턴 모델 호출 +1 → 느림). /debug 에서는 항상 켬
     )

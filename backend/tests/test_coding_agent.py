@@ -15,7 +15,7 @@ from app.repo_manager import RepoManager
 from app.vector_store import CodeVectorStore, extract_coding_methods, iter_source_files
 
 
-def fake_embed(self, texts):
+def fake_embed(self, texts, query=False):
     vecs = []
     for t in texts:
         seed = int(hashlib.md5(t.encode()).hexdigest()[:8], 16)
@@ -111,7 +111,7 @@ def test_connect_detects_profile_and_indexes(env):
     assert "코딩 방법" in vs.project_methods(record.name)
     # 재연결 시 중복 없이 교체
     repos.connect(str(repo))
-    assert len([p for p in vs._memory[vs.collection_name] if p["payload"]["project"] == record.name]) == record.index_stats["chunks"]
+    assert len([p for p in vs._memory[vs._c(vs.collection_name)] if p["payload"]["project"] == record.name]) == record.index_stats["chunks"]
 
 
 def test_agent_loop_retries_until_harness_passes(env, monkeypatch):

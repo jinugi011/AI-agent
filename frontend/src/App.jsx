@@ -6,6 +6,9 @@ import ImageStudio from './ImageStudio';
 import ServerAdmin from './ServerAdmin';
 import Console from './Console';
 import LangChainBuilder from './LangChainBuilder';
+import ProjectChat from './ProjectChat';
+import ProjectCreator from './ProjectCreator';
+import ErrorFixer from './ErrorFixer';
 
 // 같은 주소(origin)로 API 호출: 백엔드가 이 페이지를 직접 서비스하므로 localhost·Tailscale 주소 어디서 열어도 동작
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '';
@@ -19,18 +22,31 @@ const promptTemplates = [
   '실시간 알림, 결제, 검색, 관리자 운영 로그까지 포함한 통합 플랫폼을 만들어줘.',
 ];
 
-const menuItems = [
-  { id: 'agent', label: 'Yang Coding' },
-  { id: 'langchain', label: 'LangChain 빌더' },
-  { id: 'images', label: '이미지 스튜디오' },
+const workspaceTabs = [
+  { id: 'implement', label: '구현', description: '코딩과 작업 실행', menus: [
+    { id: 'agent', label: 'Yang Coding' },
+    { id: 'error-fix', label: '오류 메시지로 수정' },
+    { id: 'langchain', label: 'LangChain 빌더' },
+    { id: 'console', label: '명령 창' },
+    { id: 'overview', label: '프로젝트 생성' },
+    { id: 'deploy', label: '배포 현황' },
+  ] },
+  { id: 'plan', label: '기획', description: '요구사항과 화면 설계', menus: [
+    { id: 'project-chat', label: '프로젝트 설계 채팅' },
+    { id: 'ui-mockup', label: 'HTML 목업 설계' },
+    { id: 'images', label: '이미지 스튜디오' },
+  ] },
+  { id: 'review', label: '검토', description: '코드와 검증 항목 검토', menus: [
+    { id: 'review-chat', label: '프로젝트 검토 채팅' },
+    { id: 'cicd', label: 'CI/CD' },
+    { id: 'security', label: '보안 검토' },
+  ] },
+];
+
+const commonMenus = [
   { id: 'server', label: '서버 관리' },
-  { id: 'console', label: '명령 창' },
   { id: 'tokens', label: '접속 토큰' },
   { id: 'downloads', label: '플러그인' },
-  { id: 'overview', label: 'Overview' },
-  { id: 'deploy', label: 'Deploy' },
-  { id: 'cicd', label: 'CI/CD' },
-  { id: 'security', label: 'Security' },
 ];
 
 const defaultDeploymentSummary = [
@@ -67,7 +83,9 @@ function App() {
   const [mode, setMode] = useState('implement');
   const [workspace, setWorkspace] = useState('/Users/jinugi/Desktop/Project2026/AI-agent/generated_projects');
   const [selectedView, setSelectedView] = useState('agent');
+  const [lastViews, setLastViews] = useState({ implement: 'agent', plan: 'project-chat', review: 'review-chat' });
   const [chainTask, setChainTask] = useState('');
+  const [chatProject, setChatProject] = useState('');
   const [loading, setLoading] = useState(false);
   const [deployLoading, setDeployLoading] = useState(false);
   const [result, setResult] = useState(null);
@@ -78,6 +96,35 @@ function App() {
   const [recentDeployments, setRecentDeployments] = useState(defaultRecentDeployments);
   const [pipelineStages, setPipelineStages] = useState(defaultPipelineStages);
   const [engineLabel, setEngineLabel] = useState('engine 확인 중…');
+
+  const activeTab = workspaceTabs.find((tab) => tab.id === mode);
+  const activeMenu = [...activeTab.menus, ...commonMenus].find((item) => item.id === selectedView);
+
+  const navigate = (view) => {
+    const tab = workspaceTabs.find((item) => item.menus.some((menu) => menu.id === view));
+    if (tab) {
+      setMode(tab.id);
+      setLastViews((previous) => ({ ...previous, [tab.id]: view }));
+    }
+    setSelectedView(view);
+  };
+
+  const switchTab = (tabId) => {
+    setMode(tabId);
+    setSelectedView(lastViews[tabId]);
+  };
+
+  const onTabKey = (event, index) => {
+    let next;
+    if (event.key === 'ArrowRight') next = (index + 1) % workspaceTabs.length;
+    if (event.key === 'ArrowLeft') next = (index + workspaceTabs.length - 1) % workspaceTabs.length;
+    if (event.key === 'Home') next = 0;
+    if (event.key === 'End') next = workspaceTabs.length - 1;
+    if (next === undefined) return;
+    event.preventDefault();
+    switchTab(workspaceTabs[next].id);
+    document.getElementById(`workspace-tab-${workspaceTabs[next].id}`)?.focus();
+  };
 
   useEffect(() => {
     fetch(`${API_BASE_URL}/api/health`)
@@ -440,6 +487,16 @@ function App() {
 
   return (
     <div className="app-shell">
+      <header className="topbar workspace-topbar">
+        <div className="mode-switch" role="tablist" aria-label="작업 공간">
+          {workspaceTabs.map((tab, index) => <button key={tab.id} id={`workspace-tab-${tab.id}`} type="button" role="tab"
+            aria-selected={mode === tab.id} aria-controls="workspace-content" tabIndex={mode === tab.id ? 0 : -1}
+            className={mode === tab.id ? 'mode-btn active' : 'mode-btn'} onClick={() => switchTab(tab.id)} onKeyDown={(event) => onTabKey(event, index)}>
+            <strong>{tab.label}</strong><small>{tab.description}</small>
+          </button>)}
+        </div>
+        <div className="workspace-status">{activeTab.label} <span aria-hidden="true">/</span> {activeMenu?.label}</div>
+      </header>
       <aside className="sidebar">
         <div className="brand-box">
           <span className="brand-badge">AI</span>
@@ -454,51 +511,25 @@ function App() {
           {engineLabel}
         </div>
 
-        <nav className="menu-list">
-          {menuItems.map((item) => (
+        <p className="nav-group-label">{activeTab.label} 메뉴</p>
+        <nav className="menu-list" aria-label={`${activeTab.label} 메뉴`}>
+          {activeTab.menus.map((item) => (
             <button
               key={item.id}
               type="button"
               className={selectedView === item.id ? 'nav-item active' : 'nav-item'}
-              onClick={() => setSelectedView(item.id)}
+              aria-current={selectedView === item.id ? 'page' : undefined}
+              onClick={() => navigate(item.id)}
             >
               {item.label}
             </button>
           ))}
         </nav>
 
-        {selectedView === 'overview' && (
-          <>
-            <label className="field">
-              <span>프로젝트 유형</span>
-              <select value={projectType} onChange={(e) => setProjectType(e.target.value)}>
-                <option value="ecommerce">쇼핑몰</option>
-                <option value="education">영상 교육</option>
-                <option value="mobile">모바일 앱</option>
-                <option value="platform">통합 플랫폼</option>
-              </select>
-            </label>
-
-            <label className="field">
-              <span>기술 스택</span>
-              <input value={stack.join(', ')} onChange={(e) => setStack(e.target.value.split(',').map((s) => s.trim()).filter(Boolean))} />
-            </label>
-
-            <label className="field">
-              <span>작업 경로</span>
-              <input value={workspace} onChange={(e) => setWorkspace(e.target.value)} />
-            </label>
-
-            <div className="sidebar-actions">
-              <button onClick={handleGenerate} disabled={loading}>
-                {loading ? '처리 중...' : '프로젝트 생성'}
-              </button>
-              <button className="secondary" type="button">
-                코드 리뷰
-              </button>
-            </div>
-          </>
-        )}
+        <p className="nav-group-label">공통 관리</p>
+        <nav className="menu-list common-menu-list" aria-label="공통 관리">
+          {commonMenus.map((item) => <button key={item.id} type="button" className={selectedView === item.id ? 'nav-item active' : 'nav-item'} aria-current={selectedView === item.id ? 'page' : undefined} onClick={() => navigate(item.id)}>{item.label}</button>)}
+        </nav>
 
         <div className="mini-card">
           <h3>Recent Projects</h3>
@@ -526,31 +557,19 @@ function App() {
         </div>
       </aside>
 
-      <main className="main-panel">
-        <div className="topbar">
-          <div className="mode-switch">
-            {['implement', 'plan', 'review', 'debug'].map((item) => (
-              <button
-                key={item}
-                type="button"
-                className={mode === item ? 'mode-btn active' : 'mode-btn'}
-                onClick={() => setMode(item)}
-              >
-                {item === 'implement' ? '구현' : item === 'plan' ? '기획' : item === 'review' ? '검토' : '디버그'}
-              </button>
-            ))}
-          </div>
-          <div className="workspace-status">상태: 준비 완료</div>
-        </div>
-
-        {selectedView === 'agent' && <AgentWorkbench apiBase={API_BASE_URL} initialTask={chainTask} />}
-        {selectedView === 'langchain' && <LangChainBuilder apiBase={API_BASE_URL} onImplement={(task) => { setChainTask(task); setSelectedView('agent'); }} />}
+      <main className="main-panel" id="workspace-content" role="tabpanel" aria-labelledby={`workspace-tab-${mode}`} tabIndex={0}>
+        {selectedView === 'agent' && <AgentWorkbench apiBase={API_BASE_URL} initialTask={chainTask} onCreateProject={() => navigate('overview')} onOpenChat={(project) => { setChatProject(project); navigate('project-chat'); }} />}
+        {selectedView === 'project-chat' && <ProjectChat key="plan" apiBase={API_BASE_URL} initialProject={chatProject} />}
+        {selectedView === 'ui-mockup' && <ProjectChat key="mockup" apiBase={API_BASE_URL} initialProject={chatProject} variant="mockup" />}
+        {selectedView === 'review-chat' && <ProjectChat key="review" apiBase={API_BASE_URL} initialProject={chatProject} variant="review" />}
+        {selectedView === 'error-fix' && <ErrorFixer apiBase={API_BASE_URL} />}
+        {selectedView === 'langchain' && <LangChainBuilder apiBase={API_BASE_URL} onImplement={(task) => { setChainTask(task); navigate('agent'); }} />}
         {selectedView === 'images' && <ImageStudio apiBase={API_BASE_URL} />}
         {selectedView === 'server' && <ServerAdmin apiBase={API_BASE_URL} />}
         {selectedView === 'console' && <Console apiBase={API_BASE_URL} />}
         {selectedView === 'tokens' && <TokenManager apiBase={API_BASE_URL} />}
-        {selectedView === 'downloads' && <Downloads apiBase={API_BASE_URL} onOpenTokens={() => setSelectedView('tokens')} />}
-        {selectedView === 'overview' && renderOverview()}
+        {selectedView === 'downloads' && <Downloads apiBase={API_BASE_URL} onOpenTokens={() => navigate('tokens')} />}
+        {selectedView === 'overview' && <ProjectCreator apiBase={API_BASE_URL} />}
         {selectedView === 'deploy' && renderDeploy()}
         {selectedView === 'cicd' && renderCICD()}
         {selectedView === 'security' && renderSecurity()}

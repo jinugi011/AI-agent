@@ -18,11 +18,16 @@ from .harness import Harness
 from .model_manager import ModelManager
 from .langchain_builder import create_router as create_langchain_router
 from .remote_tasks import create_router as create_remote_work_router
+from .project_chat import create_router as create_project_chat_router
 from .preferences import PreferenceStore
 from .profiles import PROFILES, get_profile
 from .repo_manager import RepoManager
+import threading
+
+import httpx
+
 from .vector_store import CodeVectorStore
-from . import archinfo, artstyle, attachments, imagegen, imageops, remote, security, sysadmin, worklog
+from . import archinfo, artstyle, attachments, mcp_client, webtools, imagegen, imageops, remote, security, sysadmin, worklog
 
 app = FastAPI(title="Yang Coding", version="1.0.0")
 app.add_middleware(
@@ -32,6 +37,48 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+class GzipRequestMiddleware:
+    """원격 PC 가 gzip 으로 압축해 보낸 요청 본문(대화 기록·색인 업로드)을 푼다 → 업로드량 1/4~1/6."""
+    MAX = 64 * 1024 * 1024
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or (dict(scope.get("headers") or []).get(b"content-encoding", b"").lower() != b"gzip"):
+            return await self.app(scope, receive, send)
+        import zlib
+        chunks, more = [], True
+        while more:
+            msg = await receive()
+            chunks.append(msg.get("body", b""))
+            more = msg.get("more_body", False)
+        try:
+            d = zlib.decompressobj(16 + zlib.MAX_WBITS)
+            body = d.decompress(b"".join(chunks), self.MAX)
+            if d.unconsumed_tail:
+                raise ValueError("too large")
+        except Exception:  # noqa: BLE001
+            await JSONResponse({"detail": "gzip 본문을 풀 수 없습니다"}, status_code=400)(scope, receive, send)
+            return
+        headers = [(k, v) for k, v in scope["headers"] if k not in (b"content-encoding", b"content-length")]
+        headers.append((b"content-length", str(len(body)).encode()))
+        scope = {**scope, "headers": headers}
+        sent = False
+
+        async def new_receive():
+            nonlocal sent
+            if not sent:
+                sent = True
+                return {"type": "http.request", "body": body, "more_body": False}
+            return await receive()
+
+        await self.app(scope, new_receive, send)
+
+
+app.add_middleware(GzipRequestMiddleware)
 
 
 @app.middleware("http")
@@ -56,6 +103,23 @@ async def remote_guard(request: Request, call_next):
     return response
 
 vector_store = CodeVectorStore(settings.vector_store_path)
+
+
+def _migrate_vectors() -> None:
+    try:
+        moved = vector_store.migrate_from_legacy()
+        if moved:
+            print(f"[vector] 임베딩 모델 교체 → 기존 색인을 다시 임베딩해 옮김: {moved}", flush=True)
+        vector_store.embed(["warmup"], query=True)  # 첫 요청이 모델 로딩을 기다리지 않게 미리 올린다
+        if vector_store._get_reranker() is not None:
+            vector_store.rerank("warmup", [{"source": "a", "content": "a", "score": 0}, {"source": "b", "content": "b", "score": 0}])
+    except Exception as exc:  # noqa: BLE001
+        print(f"[vector] 색인 이전 실패 (원격 PC 가 다시 올리면 새로 색인됨): {exc}", flush=True)
+
+
+threading.Thread(target=_migrate_vectors, daemon=True).start()
+if "pytest" not in __import__("sys").modules:
+    threading.Thread(target=lambda: mcp_client.manager.start_all(), daemon=True).start()  # MCP 서버 미리 연결 (도구 목록 확보)
 agent = LocalProjectAgent(vector_store)
 preferences = PreferenceStore(vector_store)
 repos = RepoManager(vector_store)
@@ -63,6 +127,7 @@ coding_agent = CodingAgent(vector_store, repos, preferences)
 models = ModelManager()
 app.include_router(create_langchain_router(vector_store, repos))
 app.include_router(create_remote_work_router())
+app.include_router(create_project_chat_router(vector_store, repos, preferences))
 
 
 class PromptRequest(BaseModel):
@@ -140,13 +205,18 @@ class ContextRequest(BaseModel):
     project: str = ""  # 원격 PC 프로젝트 이름 (/api/remote/index 로 색인한 것)
     top_k: int = 6
     attachment_project: str = ""  # 첨부를 올릴 때 쓴 프로젝트 이름 (IDE 작업 폴더 이름)
+    recent: List[str] = []  # 같은 대화의 이전 요청들 (지시어가 있는 짧은 요청의 검색어 재작성용)
 
 
 class LLMRequest(BaseModel):
     messages: List[Dict[str, str]]
     max_tokens: int = 4096
-    temperature: float = 0.2
-    top_p: float = 0.9
+    temperature: float = 0.6           # Qwen3.x 권장 (낮은 온도는 같은 답을 되풀이하는 루프를 만든다)
+    top_p: float = 0.95
+    top_k: Optional[int] = None        # 엔진 기본 20
+    min_p: Optional[float] = None      # 엔진 기본 0
+    presence_penalty: Optional[float] = None
+    repeat_penalty: Optional[float] = None
     stop: List[str] = []
     stream: bool = True
     think: Optional[bool] = None       # 이 요청만 생각(추론) 켜기/끄기 (에이전트: 요청의 첫 단계에서 짧게)
@@ -214,6 +284,27 @@ def _repo_for(workspace_path: str, repo: str):
     return record
 
 
+_VAGUE_RE = re.compile(r"그거|이거|저거|그것|이것|아까|방금|위에|거기|그\s*(버튼|화면|파일|함수|부분|기능|코드)|계속|이어서|다시|마저|똑같이|같은\s*방식")
+
+
+def rewrite_query(query: str, recent: List[str]) -> str:
+    """질문 재작성: '그거 고쳐줘'처럼 이전 대화에 기대는 짧은 요청만 LLM 으로 검색어를 다듬는다 (그 외에는 그대로 · 지연 없음)."""
+    recent = [r.strip()[:300] for r in recent if r and r.strip()][-3:]
+    q = query.strip()
+    if not recent or not (_VAGUE_RE.search(q) or len(q) < 15):
+        return query
+    prompt = ("코드 검색용 검색어를 만든다. 이전 요청을 참고해 현재 요청이 가리키는 대상(화면·기능·파일·함수 이름)을 구체적으로 풀어 쓴 "
+              "검색어 한 줄만 출력한다. 설명 금지.\n\n이전 요청:\n" + "\n".join(f"- {r}" for r in recent) + f"\n\n현재 요청: {q}\n검색어:")
+    try:
+        res = llm_client.chat([{"role": "user", "content": prompt}], max_tokens=60, temperature=0.3)
+        line = res.text.strip().splitlines()[0].strip().strip('"') if res.text.strip() else ""
+        if 3 <= len(line) <= 200:
+            return f"{line} {q}"
+    except Exception:  # noqa: BLE001
+        pass
+    return f"{recent[-1]} {q}"
+
+
 @app.post("/api/context")
 def chat_context(request: ContextRequest):
     attachments.unload_now_if_pending()  # 코딩 시작 → 비전 모델을 내려 코딩 모델 속도 확보
@@ -225,19 +316,22 @@ def chat_context(request: ContextRequest):
         record = _repo_for(request.workspace_path, request.repo)
         repo = asdict(record) if record else None
     project = repo["name"] if repo else ""
+    search_query = rewrite_query(request.query, request.recent)
     return {
+        "search_query": search_query,
         "success": True,
         "repo": repo,
         "preferences": preferences.render_for(request.query, project=project,
                                               language=repo["language"] if repo else "",
                                               profile=repo["profile"] if repo else ""),
         "methods": vector_store.project_methods(project) if project else None,
-        "hits": vector_store.search(request.query, top_k=request.top_k, project=project or None) if request.query else [],
+        "hits": vector_store.search(search_query, top_k=request.top_k, project=project or None) if request.query else [],
         "worklog": worklog.render(request.attachment_project or project),
         "architecture": archinfo.get(project) if project else None,  # 아키텍처 · 코딩 규칙 (자동 분석)  # 최근 작업 기록 (새 대화에서 이어서 작업)
+        "mcp": mcp_client.manager.summary(),  # 연결된 MCP 서버의 도구 목록 (시스템 프롬프트용)
         "art": artstyle.summary(request.attachment_project or project),  # 프로젝트 아트 컨셉 (그림 생성 프롬프트에 반영)
         # 업로드한 첨부(이미지·PDF·MD) 중 질문과 관련된 부분
-        "attachments": attachments.search(vector_store, request.query, project=request.attachment_project or project, top_k=3)
+        "attachments": attachments.search(vector_store, search_query, project=request.attachment_project or project, top_k=3)
         if request.query else [],
     }
 
@@ -1028,6 +1122,84 @@ def download_plugin(kind: str):
     if f is None:
         raise HTTPException(status_code=404, detail="설치 파일이 아직 빌드되지 않았습니다")
     return FileResponse(f, filename=f.name, media_type=_PLUGINS[kind][3])
+
+
+
+# ---- 인터넷 도구 (웹 검색 · 페이지/데이터 읽기 · 다운로드) · MCP ------------------------------
+class WebSearchRequest(BaseModel):
+    query: str
+    n: int = 8
+    images: bool = False
+
+
+class WebFetchRequest(BaseModel):
+    url: str
+    max_chars: int = 20000
+
+
+class WebDownloadRequest(BaseModel):
+    url: str
+
+
+class MCPCallRequest(BaseModel):
+    server: str
+    tool: str
+    arguments: Dict = {}
+    timeout: float = 120
+
+
+@app.post("/api/web/search")
+def web_search(request: WebSearchRequest):
+    try:
+        n = max(1, min(request.n, 15))
+        results = webtools.search_images(request.query, n) if request.images else webtools.search(request.query, n)
+    except webtools.WebError as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+    return {"success": True, "results": results}
+
+
+@app.post("/api/web/fetch")
+def web_fetch(request: WebFetchRequest):
+    try:
+        return {"success": True, **webtools.fetch(request.url, max(1000, min(request.max_chars, 60000)))}
+    except webtools.WebError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=502, detail=f"가져오기 실패: {exc}")
+
+
+@app.post("/api/web/download")
+def web_download(request: WebDownloadRequest):
+    import base64
+    try:
+        d = webtools.download(request.url)
+    except webtools.WebError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=502, detail=f"다운로드 실패: {exc}")
+    data = d.pop("data")
+    return {"success": True, **d, "base64": base64.b64encode(data).decode()}
+
+
+@app.get("/api/mcp/servers")
+def mcp_servers():
+    return {"success": True, "config": str(mcp_client.CONFIG), "servers": mcp_client.manager.list()}
+
+
+@app.post("/api/mcp/call")
+def mcp_call(request: MCPCallRequest):
+    try:
+        return {"success": True, **mcp_client.manager.call(request.server, request.tool, request.arguments, min(request.timeout, 300))}
+    except mcp_client.MCPError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+
+@app.post("/api/mcp/reload")
+def mcp_reload():
+    """설정 파일(mcp_servers.json)을 바꾼 뒤 다시 연결"""
+    mcp_client.manager.shutdown()
+    mcp_client.manager.start_all()
+    return {"success": True, "servers": mcp_client.manager.list()}
 
 
 # ---- 관리 페이지(웹 대시보드): 빌드된 frontend/dist 를 같은 주소에서 서비스 ------------------

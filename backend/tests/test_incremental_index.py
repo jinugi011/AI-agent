@@ -18,7 +18,7 @@ class FakeStore(CodeVectorStore):
         self.embedded = 0
         self.fail = False
 
-    def embed(self, texts):
+    def embed(self, texts, query=False):
         import numpy as np
         if self.fail:
             raise RuntimeError("임베딩 실패")

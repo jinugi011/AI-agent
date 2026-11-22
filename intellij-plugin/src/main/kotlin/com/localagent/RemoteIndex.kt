@@ -12,6 +12,7 @@ import kotlin.io.path.relativeTo
 /** 원격 모드: 이 PC 의 프로젝트 파일을 서버(맥)로 올려 벡터화 (VS Code remoteIndex.ts 와 동일 규칙). */
 object RemoteIndex {
     private val EXCLUDED = setOf(
+        "vendor", "third_party", "thirdparty", "external", "llama_cpp", "llama.cpp", "ggml", "deps", // 외부 라이브러리 (업로드 한도를 앱 코드에 쓰도록)
         "node_modules", ".git", "dist", "build", "target", ".venv", "venv", "__pycache__", ".next", "Pods",
         ".dart_tool", ".gradle", "models", "out", ".idea", "coverage",
     )

@@ -920,7 +920,7 @@ except Exception as _e:
         val seconds = if (req.seconds > 0) req.seconds else DebugKit.DEFAULT_SECONDS.getValue("flutter")
         c.started += "flutter run -d $device (빌드 후 ${seconds}초 관찰)"
         val adb = if (device.startsWith("emulator") || (device !in setOf("macos", "chrome", "linux", "windows") && Regex("""^[\w-]{6,}$""").matches(device))) which("adb") else null
-        val r = longRun(listOf(flutter, "run", "-d", device), root, emptyMap(), seconds, cancelled,
+        val r = longRun(listOf(flutter, "run", "--no-pub", "-d", device), root, emptyMap(), seconds, cancelled,
             readyRe = Regex("Flutter run key commands|To hot reload|A Dart VM Service|Dart DevTools debugger"), readyTimeoutMs = 420_000, stdinQuit = "q") {
             if (adb != null) {
                 proc(listOf(adb, "-s", device, "shell", "input", "tap", "540", "1200"), timeoutMs = 5000)

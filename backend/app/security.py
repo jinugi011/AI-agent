@@ -34,6 +34,8 @@ _TAILNET_NETS = [ipaddress.ip_network("100.64.0.0/10"), ipaddress.ip_network("fd
 
 # 원격에서 허용하는 (메서드, 경로 정규식)
 REMOTE_ALLOW = [
+    ("GET", r"/api/project-chat/projects"),
+    ("POST", r"/api/project-chat/messages"),
     ("GET", r"/api/remote/work/agents"),
     ("POST", r"/api/remote/work/agents"),
     ("POST", r"/api/remote/work/agents/[0-9a-f]{32}/claim"),
@@ -54,6 +56,9 @@ REMOTE_ALLOW = [
     ("POST", r"/api/preferences"),
     ("DELETE", r"/api/preferences/[\w-]+"),
     ("POST", r"/api/llm/generate"),
+    ("POST", r"/api/web/(search|fetch|download)"),   # 인터넷 도구 (서버가 대신 가져옴 · 내부망 차단)
+    ("GET", r"/api/mcp/servers"),
+    ("POST", r"/api/mcp/call"),                         # 연결된 MCP 도구 호출 (설정 변경·재연결은 본인만)
     ("POST", r"/api/remote/index"),
     ("POST", r"/api/worklog"),
     ("GET", r"/api/arch/[^/]+"),

@@ -18,6 +18,27 @@ def register(client, agent_id="a" * 32, key="k" * 64, workspace="C:/work/shop"):
     assert response.status_code == 200, response.text
 
 
+def test_new_workflows_require_capable_ide_at_submit_claim_and_resume(client):
+    register(client)
+    request = {"agent_id": "a" * 32, "task": "[새 프로젝트 생성]", "mode": "implementation",
+               "required_capabilities": ["install-approval", "project-create"]}
+    assert client.post("/api/remote/work/tasks", json=request).status_code == 409
+    registration = {"id": "a" * 32, "key": "k" * 64, "project": "shop", "workspace": "C:/work/shop",
+                    "label": "updated IDE", "protocol_version": 2, "capabilities": request["required_capabilities"]}
+    assert client.post("/api/remote/work/agents", json=registration).status_code == 200
+    result = client.post("/api/remote/work/tasks", json=request)
+    assert result.status_code == 202
+    task = result.json()
+    # Downgrading the receiving IDE must not bypass the install approval requirement.
+    register(client)
+    assert client.post("/api/remote/work/agents/" + "a" * 32 + "/claim", json={"key": "k" * 64}).status_code == 409
+    assert client.post(f"/api/remote/work/tasks/{task['id']}/cancel", json={"attempt": 0}).status_code == 200
+    resume = {"attempt": 0, "previous_execution_stopped": True, "agent_id": "a" * 32}
+    assert client.post(f"/api/remote/work/tasks/{task['id']}/resume", json=resume).status_code == 409
+    client.post("/api/remote/work/agents", json=registration)
+    assert client.post(f"/api/remote/work/tasks/{task['id']}/resume", json=resume).status_code == 200
+
+
 def test_delivery_is_bound_to_selected_ide_and_claimed_once(client):
     register(client)
     register(client, "b" * 32, "z" * 64, "C:/other/shop")

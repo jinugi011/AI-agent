@@ -42,14 +42,23 @@ object Clients {
         .version(HttpClient.Version.HTTP_1_1)
         .build()
 
+    /** 원격 모드의 큰 본문(대화 기록·색인 업로드)은 gzip 으로 보낸다 → 업로드 1/4~1/6 (서버가 풀어 줌) */
+    private fun publisher(json: String, builder: HttpRequest.Builder): HttpRequest.BodyPublisher {
+        if (!remote || json.length < 8_000) return HttpRequest.BodyPublishers.ofString(json)
+        val buf = java.io.ByteArrayOutputStream()
+        java.util.zip.GZIPOutputStream(buf).use { it.write(json.toByteArray(Charsets.UTF_8)) }
+        builder.header("Content-Encoding", "gzip")
+        return HttpRequest.BodyPublishers.ofByteArray(buf.toByteArray())
+    }
+
     private fun call(url: String, method: String, body: Any?, timeoutSec: Long, auth: Boolean = true): JsonObject {
         if (url.startsWith("/")) throw HttpError(0, "원격 서버 주소가 설정되지 않았습니다 (Settings → Tools → Yang Coding)")
         val builder = HttpRequest.newBuilder(URI.create(url)).timeout(Duration.ofSeconds(timeoutSec))
             .header("Content-Type", "application/json")
         if (auth) authHeaders().forEach { (k, v) -> builder.header(k, v) }
         val req = when (method) {
-            "POST" -> builder.POST(HttpRequest.BodyPublishers.ofString(gson.toJson(body ?: emptyMap<String, Any>())))
-            "PUT" -> builder.PUT(HttpRequest.BodyPublishers.ofString(gson.toJson(body ?: emptyMap<String, Any>())))
+            "POST" -> builder.POST(publisher(gson.toJson(body ?: emptyMap<String, Any>()), builder))
+            "PUT" -> builder.PUT(publisher(gson.toJson(body ?: emptyMap<String, Any>()), builder))
             else -> builder.GET()
         }
         val res = http.send(req.build(), HttpResponse.BodyHandlers.ofString())
@@ -97,14 +106,17 @@ object Clients {
         isCancelled: () -> Boolean,
         think: Boolean? = null,
         thinkBudget: Int? = null,
+        presencePenalty: Double? = null,
         onToken: (String) -> Unit,
     ): Pair<String, GenerateStats?> {
-        val body = mapOf("messages" to messages, "max_tokens" to maxTokens, "temperature" to temperature, "stream" to true) +
+        // Qwen3.x 권장 샘플링: top_p 0.95 · top_k 20 · min_p 0
+        val body = mapOf("messages" to messages, "max_tokens" to maxTokens, "temperature" to temperature, "top_p" to 0.95, "top_k" to 20, "min_p" to 0.0, "stream" to true) +
+            (if (presencePenalty != null) mapOf("presence_penalty" to presencePenalty) else emptyMap()) +
             (if (think != null) mapOf("think" to think, "think_budget" to thinkBudget) else emptyMap())
         val url = if (remote) "$backendBase/api/llm/generate" else AgentSettings.current.engineUrl.trimEnd('/') + "/generate"
         val rb = HttpRequest.newBuilder(URI.create(url))
             .header("Content-Type", "application/json")
-            .POST(HttpRequest.BodyPublishers.ofString(gson.toJson(body)))
+        rb.POST(publisher(gson.toJson(body), rb))
         authHeaders().forEach { (k, v) -> rb.header(k, v) }
         val req = rb.build()
         val res = http.send(req, HttpResponse.BodyHandlers.ofInputStream())

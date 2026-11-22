@@ -65,3 +65,63 @@ test('작업 로그 요약', () => {
   assert.equal(describeCall({ kind: 'edit', path: 'b.py', blocks: [{ search: 'x', replace: 'y' }] }), 'EDIT b.py (1블록)');
   assert.equal(describeCall({ kind: 'write', path: 'c.py', content: 'a\nb' }), 'FILE c.py (2줄)');
 });
+
+test('Qwen 네이티브 tool_call 형식도 도구 호출로 해석', () => {
+  const text = `헤더를 확인하겠습니다.
+<tool_call>
+<function=read_file>
+<parameter=path>
+src/Header.tsx
+</parameter>
+</function>
+</tool_call>
+<tool_call>
+<function=str_replace>
+<parameter=path>
+src/Header.tsx
+</parameter>
+<parameter=old_str>
+  <ThemeToggle />
+</parameter>
+<parameter=new_str>
+</parameter>
+</function>
+</tool_call>
+<tool_call>
+<function=bash>
+<parameter=command>
+npm test
+</parameter>
+</function>
+</tool_call>`;
+  const calls = parseToolCalls(text);
+  assert.deepEqual(calls.map((c) => c.kind), ['read', 'edit', 'run']);
+  assert.equal((calls[0] as any).path, 'src/Header.tsx');
+  assert.deepEqual((calls[1] as any).blocks, [{ search: '  <ThemeToggle />', replace: '' }]);
+  assert.equal((calls[2] as any).command, 'npm test');
+  assert.equal(stripToolBlocks(text), '헤더를 확인하겠습니다.');
+});
+
+test('알 수 없는 네이티브 함수는 그대로 둔다', () => {
+  assert.equal(parseToolCalls('<function=unknown_tool><parameter=x>1</parameter></function>').length, 0);
+});
+
+test('인터넷·MCP 도구 파싱', () => {
+  const text = `<<<WEB flutter riverpod 2 사용법>>>
+<<<WEB image: pixel art cat>>>
+<<<FETCH https://docs.flutter.dev/x>>>
+<<<DOWNLOAD https://upload.wikimedia.org/a.png -> assets/cat.png>>>
+<<<MCP context7/query-docs
+{"libraryId": "/rrousselgit/riverpod", "query": "provider"}
+MCP>>>
+<<<MCP deepwiki/read_wiki_structure {"repoName": "fastapi/fastapi"}>>>`;
+  const c = parseToolCalls(text) as any[];
+  assert.deepEqual(c.map((x) => x.kind), ['web', 'web', 'fetch', 'download', 'mcp', 'mcp']);
+  assert.equal(c[0].images, false);
+  assert.equal(c[1].images, true);
+  assert.equal(c[1].query, 'pixel art cat');
+  assert.deepEqual([c[3].url, c[3].path], ['https://upload.wikimedia.org/a.png', 'assets/cat.png']);
+  assert.deepEqual([c[4].server, c[4].tool, JSON.parse(c[4].args).query], ['context7', 'query-docs', 'provider']);
+  assert.equal(JSON.parse(c[5].args).repoName, 'fastapi/fastapi');
+  assert.equal(stripToolBlocks(text), '');
+});

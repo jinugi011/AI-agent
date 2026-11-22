@@ -27,7 +27,10 @@ class Settings:
     qdrant_collection: str = os.getenv("QDRANT_COLLECTION", "project-style")
     code_collection: str = os.getenv("QDRANT_CODE_COLLECTION", "code-style")
     prefs_collection: str = os.getenv("QDRANT_PREFS_COLLECTION", "agent-preferences")
-    embedding_model: str = os.getenv("EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2")
+    embedding_model: str = os.getenv("EMBEDDING_MODEL", "intfloat/multilingual-e5-base")  # 다국어(한국어 질의 → 코드) · 768차원
+    # 리랭커: 하이브리드 검색 상위 후보를 질문과 함께 다시 평가 (비우면 끔)
+    reranker_model: str = os.getenv("RERANKER_MODEL", "")  # 기본 끔: 평가에서 순위가 오히려 낮아지고 3배 느림. 켜기: RERANKER_MODEL=BAAI/bge-reranker-v2-m3
+    rerank_candidates: int = int(os.getenv("RERANK_CANDIDATES", "20"))
     vector_store_path: str = os.getenv("VECTOR_STORE_PATH", str(_ROOT / "backend" / "data" / "style_samples"))
 
     # 에이전트 상태 (선호/제약, 레포 목록, 작업 로그) — 항상 디스크에 저장

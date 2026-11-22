@@ -44,6 +44,7 @@ CODE_EXTENSIONS = {
 # 색인이 관리하는 항목 종류 (재색인 때 사라진 파일의 것만 정리). history 등 다른 종류는 건드리지 않는다.
 INDEX_KINDS = ("code", "style-config", "methods")
 SKIP_DIRS = {
+    "vendor", "third_party", "thirdparty", "external", "llama_cpp", "llama.cpp", "ggml", "deps",  # 외부 라이브러리
     ".git", "node_modules", ".venv", "venv", "__pycache__", "dist", "build", "target", ".next", "Pods",
     ".dart_tool", ".gradle", ".idea", ".vscode", "coverage", ".pytest_cache", "DerivedData", "models",
 }
@@ -55,6 +56,43 @@ STYLE_CONFIG_FILES = [
 MAX_FILE_BYTES = 200_000
 CHUNK_LINES = 80
 EMBED_DIM = 384
+# 예전 기본 임베딩 모델(영어 전용). 이 모델의 컬렉션은 이름에 접미사가 없다.
+LEGACY_EMBED_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
+_WORD_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{2,}|[가-힣]{2,}|\d{3,}")
+_CAMEL_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|_")
+
+
+def _collection_suffix(model_name: str) -> str:
+    """임베딩 모델마다 다른 컬렉션을 쓴다 (서로 다른 모델의 벡터를 섞으면 검색이 엉망이 된다)."""
+    if model_name == LEGACY_EMBED_MODEL:
+        return ""
+    tag = re.sub(r"[^a-z0-9]+", "-", model_name.split("/")[-1].lower()).strip("-")
+    return f"__{tag}"
+
+
+def query_terms(query: str) -> List[str]:
+    """키워드 재순위용 검색어: 영문 식별자는 camelCase/snake_case 도 쪼갠다, 한글 단어(UI 문구·주석)도 포함."""
+    terms: List[str] = []
+    for w in _WORD_RE.findall(query):
+        terms.append(w.lower())
+        parts = [x.lower() for x in _CAMEL_RE.split(w) if len(x) >= 3]
+        if len(parts) > 1:
+            terms.extend(parts)
+    # 한국어 조사 떼기 (로그인을 → 로그인, 버튼이 → 버튼)
+    out = []
+    for t in terms:
+        if re.fullmatch(r"[가-힣]+", t) and len(t) >= 3 and t[-1] in "을를이가은는에의로와과도만":
+            t = t[:-1]
+        if t not in out:
+            out.append(t)
+    return out[:24]
+
+
+def keyword_score(terms: List[str], text: str) -> float:
+    if not terms:
+        return 0.0
+    low = text.lower()
+    return sum(1 for t in terms if t in low) / len(terms)
 
 
 def iter_source_files(root: Path) -> Iterable[Path]:
@@ -68,6 +106,59 @@ def iter_source_files(root: Path) -> Iterable[Path]:
 def chunk_text(text: str, lines_per_chunk: int = CHUNK_LINES) -> List[str]:
     lines = text.splitlines()
     return ["\n".join(lines[i : i + lines_per_chunk]) for i in range(0, len(lines), lines_per_chunk)] or [text]
+
+
+# 함수·클래스 등 정의가 시작되는 줄 (들여쓰기 4칸 이하 = 최상위·클래스 멤버)
+_DEF_RE = re.compile(
+    r"^[ \t]{0,4}(?:export\s+|public\s+|private\s+|protected\s+|internal\s+|static\s+|async\s+|abstract\s+|final\s+|override\s+|open\s+|data\s+|default\s+|pub(?:\([^)]*\))?\s+)*"
+    r"(?:def|class|function|fun|func|fn|interface|struct|enum|impl|trait|object|record|type|const|let|val|var|module|mixin|extension)\s+([A-Za-z_][\w$]*)"
+    r"|^[ \t]{0,4}(?:public|private|protected)?\s*(?:static\s+)?[\w<>\[\],\s]+\s+([A-Za-z_]\w*)\s*\([^;]*\)\s*(?:throws [\w., ]+)?\{?\s*$"
+    r"|^[ \t]{0,4}([A-Za-z_]\w*)\s*[:=]\s*(?:async\s*)?\([^)]*\)\s*=>"
+)
+_MD_RE = re.compile(r"^#{1,4}\s+(.+)$")
+CHUNK_MIN, CHUNK_TARGET, CHUNK_MAX, CHUNK_OVERLAP = 30, 60, 100, 8
+
+
+def _symbol(line: str, markdown: bool = False) -> Optional[str]:
+    m = (_MD_RE if markdown else _DEF_RE).match(line)
+    if not m:
+        return None
+    name = next((g for g in m.groups() if g), None)
+    if not name or name in {"if", "for", "while", "switch", "return", "catch", "new", "else", "int", "str", "await"}:
+        return None
+    return name.strip()[:60]
+
+
+def chunk_code(text: str, markdown: bool = False) -> List[Tuple[str, List[str]]]:
+    """구조 기반 청킹: 함수·클래스(마크다운은 제목) 경계에서 자르고, 앞 청크 끝 8줄을 겹친다.
+    반환: [(청크, 이 청크에 정의된 이름들)] — 이름은 임베딩 텍스트에 붙여 '로그인 함수' 같은 질의가 맞는 청크를 찾게 한다."""
+    lines = text.splitlines()
+    if not lines:
+        return [(text, [])]
+    bounds = [i for i, l in enumerate(lines) if _symbol(l, markdown)]
+    out: List[Tuple[str, List[str]]] = []
+    start = 0
+    while start < len(lines):
+        end = min(len(lines), start + CHUNK_MAX)
+        if end < len(lines):
+            # 목표 길이 근처의 정의 시작 줄에서 자른다 (없으면 최대 길이에서)
+            cands = [b for b in bounds if start + CHUNK_MIN <= b <= start + CHUNK_MAX]
+            if cands:
+                end = min(cands, key=lambda b: abs(b - (start + CHUNK_TARGET)))
+        part = lines[start:end]
+        syms = [x for x in (_symbol(l, markdown) for l in part) if x]
+        out.append(("\n".join(part), list(dict.fromkeys(syms))[:12]))
+        if end >= len(lines):
+            break
+        start = max(start + 1, end - CHUNK_OVERLAP)
+    return out
+
+
+def embed_text(project: str, rel: str, chunk: str, symbols: List[str]) -> str:
+    head = f"{project} {rel}"
+    if symbols:
+        head += f"\n정의: {', '.join(symbols)}"
+    return f"{head}\n{chunk[:2000]}"
 
 
 SourceDoc = Tuple[str, str]  # (레포 기준 상대경로, 내용)
@@ -168,11 +259,19 @@ def methods_to_text(project: str, methods: Dict[str, Any]) -> str:
 
 
 class CodeVectorStore:
+    # 하위 클래스(테스트용)가 __init__ 을 건너뛰어도 동작하도록 클래스 기본값
+    embedding_model = LEGACY_EMBED_MODEL
+    suffix = ""
+    _e5 = False
     def __init__(self, base_dir: Optional[str] = None):
         self.base_dir = Path(base_dir or settings.vector_store_path)
         self._model = None
         self.qdrant_client = None
         self.collection_name = settings.code_collection
+        self.embedding_model = settings.embedding_model
+        self.suffix = _collection_suffix(self.embedding_model)
+        # e5 계열은 질의/문서 앞에 표식을 붙여야 성능이 나온다
+        self._e5 = "e5" in self.embedding_model.lower()
         self._memory: Dict[str, List[Dict[str, Any]]] = {}  # Qdrant 불가 시 대체 저장소
         if settings.vector_backend.lower() == "qdrant" and QdrantClient is not None:
             try:
@@ -200,16 +299,32 @@ class CodeVectorStore:
                     self._model = SentenceTransformer(settings.embedding_model)
         return self._model
 
-    def embed(self, texts: List[str]) -> np.ndarray:
+    def embed(self, texts: List[str], query: bool = False) -> np.ndarray:
+        if self._e5:
+            texts = [("query: " if query else "passage: ") + t for t in texts]
         return self.model.encode(texts, convert_to_numpy=True, normalize_embeddings=True, batch_size=32)
 
+    _KNOWN_DIMS = {"all-minilm-l6-v2": 384, "multilingual-e5-small": 384, "multilingual-e5-base": 768,
+                   "multilingual-e5-large": 1024, "bge-m3": 1024}
+
+    @property
+    def dim(self) -> int:
+        """벡터 차원 (알려진 모델은 모델을 올리지 않고 바로)"""
+        known = self._KNOWN_DIMS.get(self.embedding_model.split("/")[-1].lower())
+        return known or int(self.model.get_sentence_embedding_dimension())
+
+    def _c(self, name: str) -> str:
+        """논리 컬렉션 이름 → 현재 임베딩 모델의 실제 컬렉션 이름"""
+        return name if name.endswith(self.suffix) else name + self.suffix
+
     def ensure_collection(self, name: str) -> None:
+        name = self._c(name)
         if self.qdrant_client is None:
             self._memory.setdefault(name, [])
             return
         if not self.qdrant_client.collection_exists(collection_name=name):
             self.qdrant_client.create_collection(
-                collection_name=name, vectors_config=VectorParams(size=EMBED_DIM, distance=Distance.COSINE)
+                collection_name=name, vectors_config=VectorParams(size=self.dim, distance=Distance.COSINE)
             )
 
     # ---- 범용 upsert/delete/search ------------------------------------------------
@@ -218,6 +333,7 @@ class CodeVectorStore:
         if not items:
             return 0
         self.ensure_collection(collection)
+        collection = self._c(collection)
         vectors = self.embed([it["text"] for it in items])
         ids = [str(uuid.uuid5(uuid.NAMESPACE_URL, it["id_key"])) for it in items]
         if self.qdrant_client is None:
@@ -239,6 +355,7 @@ class CodeVectorStore:
     def delete_ids(self, collection: str, ids: List[str]) -> None:
         if not ids:
             return
+        collection = self._c(collection)
         if self.qdrant_client is None:
             drop = set(ids)
             self._memory[collection] = [p for p in self._memory.get(collection, []) if p["id"] not in drop]
@@ -249,6 +366,7 @@ class CodeVectorStore:
     def existing_hashes(self, collection: str, project: str, sources: Optional[set] = None) -> Dict[str, Tuple[str, str]]:
         """프로젝트의 기존 항목: point id → (내용 해시, 종류). 재색인 때 바뀐 것만 다시 임베딩하려고."""
         out: Dict[str, Tuple[str, str]] = {}
+        collection = self._c(collection)
         if self.qdrant_client is None:
             for p in self._memory.get(collection, []):
                 if p["payload"].get("project") == project and (sources is None or p["payload"].get("source") in sources):
@@ -273,6 +391,7 @@ class CodeVectorStore:
                 return out
 
     def delete_where(self, collection: str, key: str, value: str) -> None:
+        collection = self._c(collection)
         if self.qdrant_client is None:
             self._memory[collection] = [p for p in self._memory.get(collection, []) if p["payload"].get(key) != value]
             return
@@ -284,7 +403,8 @@ class CodeVectorStore:
 
     def query(self, collection: str, text: str, top_k: int = 5, filters: Optional[Dict[str, str]] = None) -> List[Dict[str, Any]]:
         self.ensure_collection(collection)
-        vector = self.embed([text])[0]
+        collection = self._c(collection)
+        vector = self.embed([text], query=True)[0]
         filters = {k: v for k, v in (filters or {}).items() if v}
         if self.qdrant_client is None:
             points = [p for p in self._memory.get(collection, []) if all(p["payload"].get(k) == v for k, v in filters.items())]
@@ -334,9 +454,10 @@ class CodeVectorStore:
             if not text.strip():
                 continue
             lang = CODE_EXTENSIONS[Path(rel).suffix.lower()]
-            for i, chunk in enumerate(chunk_text(text)):
-                item = {"id_key": f"{project}:{rel}:{i}", "text": f"{project} {rel}\n{chunk[:2000]}",
-                        "payload": {"project": project, "source": rel, "language": lang, "kind": "code", "chunk": i, "content": chunk[:4000]}}
+            for i, (chunk, syms) in enumerate(chunk_code(text, markdown=rel.lower().endswith((".md", ".rst", ".adoc")))):
+                item = {"id_key": f"{project}:{rel}:{i}", "text": embed_text(project, rel, chunk, syms),
+                        "payload": {"project": project, "source": rel, "language": lang, "kind": "code", "chunk": i, "content": chunk[:4000],
+                                    "symbols": syms}}
                 item["payload"]["hash"] = hashlib.sha1(item["text"].encode("utf-8")).hexdigest()
                 items.append(item)
         ids = [str(uuid.uuid5(uuid.NAMESPACE_URL, it["id_key"])) for it in items]
@@ -357,11 +478,12 @@ class CodeVectorStore:
             if not text.strip():
                 continue
             lang = CODE_EXTENSIONS[Path(rel).suffix.lower()]
-            for i, chunk in enumerate(chunk_text(text)):
+            for i, (chunk, syms) in enumerate(chunk_code(text, markdown=rel.lower().endswith((".md", ".rst", ".adoc")))):
                 items.append({
                     "id_key": f"{project}:{rel}:{i}",
-                    "text": f"{project} {rel}\n{chunk[:2000]}",
-                    "payload": {"project": project, "source": rel, "language": lang, "kind": "code", "chunk": i, "content": chunk[:4000]},
+                    "text": embed_text(project, rel, chunk, syms),
+                    "payload": {"project": project, "source": rel, "language": lang, "kind": "code", "chunk": i, "content": chunk[:4000],
+                                "symbols": syms},
                 })
         for cfg, content in configs.items():
             items.append({
@@ -397,8 +519,108 @@ class CodeVectorStore:
         return self.index_repository(project_name, project_root)
 
     def search(self, query: str, top_k: int = 4, project: Optional[str] = None, kind: Optional[str] = None) -> List[Dict[str, Any]]:
-        hits = self.query(self.collection_name, query, top_k=top_k, filters={"project": project, "kind": kind})
+        """하이브리드 검색: 벡터 후보를 넉넉히 뽑은 뒤 식별자·UI 문구 키워드 일치로 재순위.
+        ('장바구니 버튼' → 코드 안의 '장바구니' 문자열, 'CartButton' 같은 이름을 가진 청크가 위로)"""
+        pool = max(top_k * 5, 20)
+        hits = self.query(self.collection_name, query, top_k=pool, filters={"project": project, "kind": kind})
+        terms = query_terms(query)
+        for h in hits:
+            h["vector_score"] = h["score"]
+            kw = keyword_score(terms, f"{h.get('source', '')}\n{h.get('content', '')}")
+            src_kw = keyword_score(terms, h.get("source", ""))
+            h["score"] = h["score"] + 0.25 * kw + 0.1 * src_kw
+        hits.sort(key=lambda h: -h["score"])
+        hits = self.rerank(query, hits[: max(top_k, settings.rerank_candidates)])
         return [
             {"score": h["score"], "source": h.get("source", ""), "project": h.get("project", ""), "kind": h.get("kind", ""), "content": h.get("content", "")[:1200]}
-            for h in hits
+            for h in hits[:top_k]
         ]
+
+    # ---- 리랭커 (2차 정밀 정렬) ------------------------------------------------------
+    _reranker = None
+    _reranker_failed = False
+    _reranker_lock = threading.Lock()
+
+    def _get_reranker(self):
+        if not settings.reranker_model or CodeVectorStore._reranker_failed:
+            return None
+        if CodeVectorStore._reranker is None:
+            with CodeVectorStore._reranker_lock:
+                if CodeVectorStore._reranker is None:
+                    try:
+                        from sentence_transformers import CrossEncoder
+                        CodeVectorStore._reranker = CrossEncoder(settings.reranker_model, max_length=512)
+                    except Exception as exc:  # noqa: BLE001 — 없으면 하이브리드 점수만 사용
+                        print(f"[vector] 리랭커를 쓸 수 없음 ({settings.reranker_model}): {exc}", flush=True)
+                        CodeVectorStore._reranker_failed = True
+                        return None
+        return CodeVectorStore._reranker
+
+    def rerank(self, query: str, hits: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """질문·청크 쌍을 크로스 인코더로 다시 평가해 정렬. 키워드 점수는 작은 가산점으로 남긴다."""
+        if len(hits) < 2:
+            return hits
+        model = self._get_reranker()
+        if model is None:
+            return hits
+        try:
+            pairs = [(query, f"{h.get('source', '')}\n{h.get('content', '')[:1500]}") for h in hits]
+            scores = model.predict(pairs, batch_size=16, show_progress_bar=False)
+        except Exception:  # noqa: BLE001
+            return hits
+        for h, sc in zip(hits, scores):
+            h["rerank_score"] = float(sc)
+            h["score"] = float(sc) + 0.1 * (h["score"] - h.get("vector_score", h["score"]))
+        return sorted(hits, key=lambda h: -h["score"])
+
+    # ---- 임베딩 모델 교체 시 이전 ----------------------------------------------------
+    @staticmethod
+    def _rebuild_text(base: str, payload: Dict[str, Any]) -> str:
+        """저장된 payload 로 색인 당시의 임베딩 텍스트를 다시 만든다 (해시가 같아 이후 증분 색인이 다시 계산하지 않음)."""
+        project, source, content = payload.get("project", ""), payload.get("source", ""), payload.get("content", "")
+        kind = payload.get("kind", "")
+        if base == settings.prefs_collection:
+            return f"[{payload.get('kind')}/{payload.get('scope')}:{payload.get('scope_value', '')}] {payload.get('text', '')}"
+        if kind == "attachment":
+            return f"{project} 첨부 {source}\n{content[:2000]}"
+        if kind == "code":
+            return f"{project} {source}\n{content[:2000]}"
+        if kind == "style-config":
+            return f"{project} style config {source}\n{content[:4000]}"
+        return content or payload.get("text", "")
+
+    def migrate_from_legacy(self) -> Dict[str, int]:
+        """새 임베딩 모델의 컬렉션이 비어 있으면, 예전(MiniLM) 컬렉션의 내용을 다시 임베딩해 옮긴다.
+        원격 PC 가 파일을 다시 올리지 않아도 바로 다국어 검색을 쓸 수 있게."""
+        moved: Dict[str, int] = {}
+        if self.qdrant_client is None or not self.suffix:
+            return moved
+        for base in (self.collection_name, settings.prefs_collection, f"{self.collection_name}-attachments"):
+            new = self._c(base)
+            if not self.qdrant_client.collection_exists(collection_name=base):
+                continue
+            self.ensure_collection(base)
+            if self.qdrant_client.count(collection_name=new, exact=True).count >= self.qdrant_client.count(collection_name=base, exact=True).count:
+                continue
+            # 중간에 끊겼어도 이어서: 새 컬렉션에 이미 있는 항목은 건너뛴다
+            have, off = set(), None
+            while True:
+                pts, off = self.qdrant_client.scroll(collection_name=new, limit=2048, offset=off, with_payload=False, with_vectors=False)
+                have.update(str(p.id) for p in pts)
+                if off is None:
+                    break
+            offset, n = None, 0
+            while True:
+                points, offset = self.qdrant_client.scroll(collection_name=base, limit=256, offset=offset,
+                                                           with_payload=True, with_vectors=False)
+                points = [p for p in points if str(p.id) not in have]
+                if points:
+                    payloads = [p.payload or {} for p in points]
+                    vectors = self.embed([self._rebuild_text(base, pl) for pl in payloads])
+                    self.qdrant_client.upsert(collection_name=new, points=[
+                        PointStruct(id=str(p.id), vector=v.tolist(), payload=pl) for p, v, pl in zip(points, vectors, payloads)])
+                    n += len(points)
+                if offset is None:
+                    break
+            moved[base] = n
+        return moved

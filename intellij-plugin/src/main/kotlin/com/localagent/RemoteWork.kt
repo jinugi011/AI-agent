@@ -95,6 +95,7 @@ class RemoteWorkInbox(
         runCatching { Clients.post("/api/remote/work/agents", mapOf("id" to id, "key" to key,
             "project" to RemoteIndex.projectName(root), "workspace" to root.toString(),
             "protocol_version" to 2,
+            "capabilities" to listOf("install-approval", "project-create", "auto-error-fix"),
             "label" to "JetBrains · ${runCatching { InetAddress.getLocalHost().hostName }.getOrDefault("PC")}"), 5) }
         maintainActive()
         if (active != null || busy() || !receiving.compareAndSet(false, true)) return

@@ -92,7 +92,7 @@ class ChatPanel(private val project: Project) : Disposable {
             swing = view
             component = view.component
             ready = true
-            scheduler.scheduleWithFixedDelay({ runCatching { pushStatus() } }, 1, 4, TimeUnit.SECONDS)
+            scheduler.scheduleWithFixedDelay({ runCatching { statusTick() } }, 1, 4, TimeUnit.SECONDS)
             if (AgentSettings.current.autoStartBackend)
                 pooled { BackendLauncher.ensureRunning(project.basePath)?.let { post(mapOf("type" to "notice", "level" to "warn", "text" to it)) } }
         } else {
@@ -106,7 +106,7 @@ class ChatPanel(private val project: Project) : Disposable {
             component = browser.component
             Disposer.register(this, browser)
             Disposer.register(this, query)
-            scheduler.scheduleWithFixedDelay({ runCatching { pushStatus() } }, 1, 4, TimeUnit.SECONDS)
+            scheduler.scheduleWithFixedDelay({ runCatching { statusTick() } }, 1, 4, TimeUnit.SECONDS)
             ApplicationManager.getApplication().messageBus.connect(this)
                 .subscribe(LafManagerListener.TOPIC, LafManagerListener { applyTheme() })
         }
@@ -148,10 +148,24 @@ class ChatPanel(private val project: Project) : Disposable {
         browser?.cefBrowser?.executeJavaScript(js, browser.cefBrowser.url, 0)
     }
 
-    private fun pushStatus() {
+    // 원격에서 4초마다 상태 요청 3개씩 보내던 것을 줄인다: 화면이 보일 때만 · 작업 중엔 쉼 · 원격은 약 16초 간격 ·
+    // 모델 목록은 다운로드 중일 때만 자주
+    private var statusN = 0
+    private var cachedModels: com.google.gson.JsonArray? = null
+    private fun downloading() = cachedModels?.any { it.isJsonObject && it.asJsonObject.get("downloading")?.asBoolean == true } == true
+
+    private fun statusTick() {
+        val k = statusN++
+        val every = if (Clients.remote) 4 else 1
+        if (!downloading() && k > 0 && (!component.isShowing || session.running || k % every != 0)) return
+        pushStatus(refreshModels = downloading() || cachedModels == null || k % (every * 5) == 0)
+    }
+
+    private fun pushStatus(refreshModels: Boolean = true) {
         val backendUp = Clients.backendAlive()
         val eng = Clients.engineHealth()?.getAsJsonObject("model")
-        val models = if (backendUp) runCatching { Clients.get("/api/models", 3).getAsJsonArray("catalog") }.getOrNull() else null
+        if (backendUp && refreshModels) runCatching { Clients.get("/api/models", 3).getAsJsonArray("catalog") }.getOrNull()?.let { cachedModels = it }
+        val models = if (backendUp) cachedModels else null
         val status = mapOf(
             "type" to "status",
             "backend" to backendUp,

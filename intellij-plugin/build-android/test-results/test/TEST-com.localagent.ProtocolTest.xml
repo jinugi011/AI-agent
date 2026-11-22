@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="com.localagent.ProtocolTest" tests="6" skipped="0" failures="0" errors="0" timestamp="2026-11-17T11:26:29.182Z" hostname="JinWookui-MacBookPro.local" time="0.003">
+  <properties/>
+  <testcase name="도구가 없으면 빈 목록" classname="com.localagent.ProtocolTest" time="0.0"/>
+  <testcase name="스트리밍 중 미완성 블록 숨김" classname="com.localagent.ProtocolTest" time="0.0"/>
+  <testcase name="SEARCH REPLACE 정확 일치, 중복 거부, 들여쓰기 차이 허용" classname="com.localagent.ProtocolTest" time="0.0"/>
+  <testcase name="여러 도구를 등장 순서대로 파싱하고 본문 안 태그는 무시" classname="com.localagent.ProtocolTest" time="0.001"/>
+  <testcase name="diff 통계" classname="com.localagent.ProtocolTest" time="0.001"/>
+  <testcase name="작업 로그 요약" classname="com.localagent.ProtocolTest" time="0.001"/>
+  <system-out><![CDATA[]]></system-out>
+  <system-err><![CDATA[]]></system-err>
+</testsuite>

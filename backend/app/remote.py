@@ -179,6 +179,41 @@ def _run_jobs(name: str) -> None:
                 _set(name, {"arch_status": "error", "arch_error": str(exc)[:300]})
 
 
+COALESCE_SECONDS = 0.04
+
+
+def _coalesce(first: str, q: "queue.Queue[Optional[str]]") -> "tuple[List[str], bool]":
+    """첫 줄이 토큰이면 COALESCE_SECONDS 동안 이어지는 토큰을 합친다. 토큰이 아닌 줄(done 등)이 오면 그대로 뒤에 붙인다.
+    반환: (보낼 줄들, 스트림 끝(None)을 만났는지)"""
+    try:
+        ev = json.loads(first)
+    except ValueError:
+        return [first], False
+    if not isinstance(ev, dict) or not isinstance(ev.get("token"), str) or len(ev) != 1:
+        return [first], False
+    text = [ev["token"]]
+    deadline = time.monotonic() + COALESCE_SECONDS
+    while True:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            break
+        try:
+            nxt = q.get(timeout=left)
+        except queue.Empty:
+            break
+        if nxt is None:
+            return [json.dumps({"token": "".join(text)}, ensure_ascii=False)], True
+        try:
+            ev = json.loads(nxt)
+        except ValueError:
+            ev = None
+        if isinstance(ev, dict) and isinstance(ev.get("token"), str) and len(ev) == 1:
+            text.append(ev["token"])
+            continue
+        return [json.dumps({"token": "".join(text)}, ensure_ascii=False), nxt], False
+    return [json.dumps({"token": "".join(text)}, ensure_ascii=False)], False
+
+
 def stream_generate(body: dict) -> Iterator[str]:
     """엔진 스트리밍 응답을 NDJSON 그대로 중계. 엔진이 다른 요청을 처리 중이거나 긴 프롬프트를 읽는 동안
     15초마다 {"ping":1} 을 보내 Cloudflare 의 응답 대기 시간 제한(100초)에 끊기지 않게 한다.
@@ -217,7 +252,12 @@ def stream_generate(body: dict) -> Iterator[str]:
                 continue
             if item is None:
                 break
-            yield item + "\n"
+            # 토큰을 짧은 시간(약 40ms) 모아 한 줄로 보낸다: 원격(Tailscale) 패킷 수가 1/5~1/10 로 줄어 끊김·지연 감소
+            merged, done_after = _coalesce(item, q)
+            for line in merged:
+                yield line + "\n"
+            if done_after:
+                break
     finally:
         stop.set()
         resp = holder.get("resp")

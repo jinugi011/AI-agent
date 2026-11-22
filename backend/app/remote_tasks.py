@@ -12,6 +12,7 @@ from pydantic import BaseModel, Field, field_validator
 
 LEASE_SECONDS = 90
 TERMINAL = {"completed", "rejected", "failed", "cancelled"}
+Capability = Literal["install-approval", "project-create", "auto-error-fix"]
 
 
 class Registration(BaseModel):
@@ -21,6 +22,7 @@ class Registration(BaseModel):
     workspace: str = Field(min_length=1, max_length=2000)
     label: str = Field(min_length=1, max_length=200)
     protocol_version: int = Field(default=1, ge=1, le=2)
+    capabilities: list[Capability] = Field(default_factory=list, max_length=3)
 
 
 class ClientKey(BaseModel):
@@ -31,6 +33,7 @@ class TaskRequest(BaseModel):
     agent_id: str = Field(pattern=r"^[0-9a-f]{32}$")
     task: str = Field(min_length=1, max_length=50000)
     mode: Literal["implementation", "harness"] = "harness"
+    required_capabilities: list[Capability] = Field(default_factory=list, max_length=3)
 
     @field_validator("task")
     @classmethod
@@ -108,6 +111,10 @@ def create_router():
             raise HTTPException(409, "연결 복구를 지원하는 최신 IDE 플러그인이 필요합니다.")
         return agent
 
+    def require_capabilities(agent, required):
+        if not set(required).issubset(agent.get("capabilities", [])):
+            raise HTTPException(409, "이 작업에는 설치 승인·프로젝트 생성·오류 수정을 지원하는 최신 IDE 플러그인이 필요합니다. 플러그인을 업데이트하세요.")
+
     @router.post("/agents")
     def register(data: Registration):
         with lock:
@@ -137,6 +144,7 @@ def create_router():
         with lock:
             expire()
             agent = online_agent(data.agent_id)
+            require_capabilities(agent, data.required_capabilities)
             for key in list(tasks):
                 if len(tasks) < 100:
                     break
@@ -161,6 +169,7 @@ def create_router():
                 return {"task": None}
             for task in tasks.values():
                 if task["agent_id"] == agent_id and task["status"] == "pending":
+                    require_capabilities(agents[agent_id], task.get("required_capabilities", []))
                     task.update(status="offered", detail="원격 IDE에서 작업 내용 확인 중", lease_token=uuid.uuid4().hex,
                                 last_response_at=time.time(), updated_at=time.time(), stopped_confirmed=False)
                     return {"task": deepcopy(task)}
@@ -205,6 +214,7 @@ def create_router():
             if not data.previous_execution_stopped:
                 raise HTTPException(409, "이전 IDE 실행과 하위 명령이 중단되었는지 먼저 확인하세요.")
             agent = online_agent(data.agent_id)
+            require_capabilities(agent, task.get("required_capabilities", []))
             if (agent["project"], agent["workspace"]) != (task["project"], task["workspace"]):
                 raise HTTPException(409, "재개는 동일한 프로젝트·폴더의 IDE에서만 가능합니다.")
             task.update(agent_id=data.agent_id, status="pending", attempt=task["attempt"] + 1, lease_token="",

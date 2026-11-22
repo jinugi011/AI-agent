@@ -80,7 +80,7 @@ class SwingChatView(private val send: (String) -> Unit) {
         emptyText.text = "요청을 입력하세요 (Enter 보내기 · Shift+Enter 줄바꿈 · /help)"
     }
     private val sendBtn = JButton("보내기")
-    private val workMode = javax.swing.JComboBox(arrayOf("일반 코딩", "자연어 하네스", "LangChain 구현", "LangChain 하네스")).apply { toolTipText = "작업 방식" }
+    private val workMode = javax.swing.JComboBox(arrayOf("일반 코딩", "자연어 하네스", "LangChain 구현", "LangChain 하네스", "오류 메시지 수정")).apply { toolTipText = "작업 방식" }
     private val stopBtn = JButton("중단").apply { isEnabled = false }
     private val assistants = HashMap<String, Pair<JEditorPane, StringBuilder>>()
     private val tools = HashMap<String, JEditorPane>()
@@ -97,6 +97,7 @@ class SwingChatView(private val send: (String) -> Unit) {
             add(JPanel(FlowLayout(FlowLayout.RIGHT, 4, 2)).apply {
                 add(JButton("첨부").apply { toolTipText = "이미지 · PDF · MD 파일 첨부"; addActionListener { msg("pickFiles") } })
                 add(JButton("새 대화").apply { addActionListener { msg("new") } })
+                add(JButton("새 프로젝트").apply { addActionListener { newProject() } })
                 add(stopBtn); add(sendBtn)
             }, BorderLayout.SOUTH)
         }
@@ -117,11 +118,42 @@ class SwingChatView(private val send: (String) -> Unit) {
 
     private fun msg(type: String, vararg kv: Pair<String, Any?>) = send(gson.toJson(mapOf("type" to type) + kv.toMap()))
 
+    private fun newProject() {
+        if (!sendBtn.isEnabled) return
+        val name = javax.swing.JTextField("my-project")
+        val type = javax.swing.JComboBox(ProjectCreation.types.keys.toTypedArray())
+        val language = javax.swing.JComboBox(ProjectCreation.types.values.first().toTypedArray())
+        val destination = javax.swing.JComboBox(arrayOf("현재 열린 빈 폴더", "프로젝트 이름으로 새 하위 폴더"))
+        val plan = JBTextArea(7, 36).apply { lineWrap = true; wrapStyleWord = true }
+        type.addActionListener {
+            language.removeAllItems()
+            ProjectCreation.types[type.selectedItem.toString()]?.forEach { language.addItem(it) }
+        }
+        val fields = JPanel().apply {
+            layout = javax.swing.BoxLayout(this, javax.swing.BoxLayout.Y_AXIS)
+            add(JLabel("프로젝트 이름")); add(name)
+            add(JLabel("프로젝트 유형")); add(type)
+            add(JLabel("사용 언어")); add(language)
+            add(JLabel("생성 위치")); add(destination)
+            add(JLabel("기획·필요한 기능")); add(JBScrollPane(plan))
+            add(JLabel("기존 파일은 먼저 확인하며 필요한 설치는 개별 승인받습니다."))
+        }
+        while (javax.swing.JOptionPane.showConfirmDialog(component, fields, "새 프로젝트 생성", javax.swing.JOptionPane.OK_CANCEL_OPTION, javax.swing.JOptionPane.PLAIN_MESSAGE) == javax.swing.JOptionPane.OK_OPTION) {
+            try {
+                val prompt = ProjectCreation.prompt(name.text.trim(), type.selectedItem.toString(), language.selectedItem.toString(), plan.text, destination.selectedIndex == 1)
+                msg("send", "text" to prompt, "attachments" to emptyList<String>())
+                return
+            } catch (e: IllegalArgumentException) {
+                javax.swing.JOptionPane.showMessageDialog(component, e.message, "입력 확인", javax.swing.JOptionPane.WARNING_MESSAGE)
+            }
+        }
+    }
+
     private fun submit() {
         val text = input.text.trim()
         if (text.isEmpty() && pendingAtts.isEmpty()) return
         input.text = ""
-        val prefix = if (text.startsWith("/")) "" else listOf("", "/harness ", "/langchain ", "/langchain 하네스 ")[workMode.selectedIndex]
+        val prefix = if (text.startsWith("/")) "" else listOf("", "/harness ", "/langchain ", "/langchain 하네스 ", "[오류 수정 요청]\n오류 메시지:\n")[workMode.selectedIndex]
         msg("send", "text" to prefix + text.ifEmpty { "첨부한 파일을 분석해서 무엇을 만들 수 있는지 정리해 주세요." }, "attachments" to pendingAtts.toList())
         pendingAtts.clear()
     }
@@ -188,7 +220,7 @@ class SwingChatView(private val send: (String) -> Unit) {
     }
 
     private fun approvalCard(reqId: String, kind: String, title: String, detail: String): JComponent {
-        val head = when (kind) { "run" -> "명령 실행 승인"; "files" -> "파일·폴더 삭제/이동 승인"; "index" -> "프로젝트 분석·임베딩 승인"; else -> "파일 수정 승인" }
+        val head = when (kind) { "install" -> "패키지·프로그램 설치 승인"; "run" -> "명령 실행 승인"; "files" -> "파일·폴더 삭제/이동 승인"; "index" -> "프로젝트 분석·임베딩 승인"; else -> "파일 수정 승인" }
         val card = object : JPanel(BorderLayout()) {
             override fun getMaximumSize(): Dimension = Dimension(Int.MAX_VALUE, preferredSize.height)
         }.apply {
@@ -206,7 +238,7 @@ class SwingChatView(private val send: (String) -> Unit) {
                 buttons.revalidate()
             }
         }
-        buttons.add(answer("allow", "허용")); buttons.add(answer("always", "항상 허용")); buttons.add(answer("deny", "거부"))
+        buttons.add(answer("allow", "허용")); if (kind != "install") buttons.add(answer("always", "항상 허용")); buttons.add(answer("deny", "거부"))
         card.add(buttons, BorderLayout.SOUTH)
         return card
     }

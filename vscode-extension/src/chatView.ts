@@ -1,4 +1,5 @@
 /** 사이드바 채팅 웹뷰 ↔ 에이전트 세션 연결. */
+import { ApprovalKind } from './agentWorkflow';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { AgentEvent, AgentLog, AgentSession, Attachment, EditorContext } from './agent';
@@ -64,7 +65,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   ) {
     this.session = new AgentSession(
       (ev) => this.post(ev),
-      (kind, title, detail) => this.askApproval(kind, title, detail),
+      (kind, title, detail, signal) => this.askApproval(kind, title, detail, signal),
       diffProvider,
       log,
     );
@@ -109,10 +110,22 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   // ---- 상태 폴링 (엔진/모델/다운로드 진행률) --------------------------------------
   private startStatus() {
     this.stopStatus();
+    // 원격에서는 4초마다 3개씩 묻던 상태 요청이 서버·네트워크를 계속 붙잡았다 → 화면이 보일 때만,
+    // 작업 중에는 쉬고, 모델 목록은 다운로드 중일 때만 자주 갱신한다.
+    let n = 0;
+    let models: any = null;
+    let busy = false;
     const tick = async () => {
+      if (busy) return;
+      const visible = this.view?.visible ?? false;
+      const downloading = (models?.catalog ?? []).some((m: any) => m.downloading);
+      const every = isRemote() ? 4 : 1; // 원격: 4번에 1번(약 16초)
+      const k = n++;
+      if (!downloading && k > 0 && (!visible || this.session.running || k % every !== 0)) return;
+      busy = true;
+      try {
       const [backendUp, eng] = await Promise.all([backend.alive(), engine.health()]);
-      let models: any = null;
-      if (backendUp) models = await backend.get('/api/models', 3000).catch(() => null);
+      if (backendUp && (downloading || !models || k % (every * 5) === 0)) models = await backend.get('/api/models', 3000).catch(() => models);
       this.post({
         type: 'status',
         backend: backendUp,
@@ -125,6 +138,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         defaultServer: getDefaultServer(),
         error: backendUp ? '' : lastBackendError,
       });
+      } finally { busy = false; }
     };
     void tick();
     this.statusTimer = setInterval(tick, 4000);
@@ -135,7 +149,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   }
 
   // ---- 승인 -------------------------------------------------------------------
-  private askApproval(kind: 'edit' | 'run' | 'files' | 'index', title: string, detail: string, signal?: AbortSignal): Promise<'allow' | 'always' | 'deny'> {
+  private askApproval(kind: ApprovalKind, title: string, detail: string, signal?: AbortSignal): Promise<'allow' | 'always' | 'deny'> {
     if (signal?.aborted) return Promise.resolve('deny');
     const reqId = `ap${Date.now()}${Math.random().toString(36).slice(2, 6)}`;
     void vscode.commands.executeCommand('localAgent.chat.focus');
@@ -224,7 +238,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     this.log.line(`▶ (직접 실행) ${describeCall(call)}`, 'tool');
     const result = await executeTool(call, {
       root, repoName: this.session.repoName, signal: ctrl.signal, checkpoint: new Checkpoint(),
-      approve: async () => true, emit: (ev) => this.post(ev),
+      approve: async (kind, title, detail) => kind === 'install' ? (await this.askApproval(kind, title, detail)) !== 'deny' : true, emit: (ev) => this.post(ev),
     }, this.diffProvider);
     this.log.line(result.split('\n').map((l) => '    ' + l).join('\n'), result.includes('오류') ? 'error' : 'result');
     this.post({ type: 'notice', level: result.includes('오류') ? 'error' : 'info', text: result.split('\n')[0] });

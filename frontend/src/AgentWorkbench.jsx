@@ -26,7 +26,7 @@ const CONNECT_MODES = [
     placeholder: 'https://github.com/me/app.git', help: '서버 맥에 clone 해서 연결합니다.' },
 ];
 
-export default function AgentWorkbench({ apiBase, initialTask = '' }) {
+export default function AgentWorkbench({ apiBase, initialTask = '', onOpenChat, onCreateProject }) {
   const [profiles, setProfiles] = useState([]);
   const [repos, setRepos] = useState([]);
   const [prefs, setPrefs] = useState([]);
@@ -191,6 +191,10 @@ export default function AgentWorkbench({ apiBase, initialTask = '' }) {
 
   return (
     <div className="aw-grid">
+      <section className="panel pc-entry">
+        <div><h3>프로젝트를 함께 이해하고 설계하기</h3><p className="aw-help">코드와 아키텍처를 참고해 질문하고, 구현 전에 화면과 요구사항을 구체화하세요.</p></div>
+        <div className="lc-actions"><button type="button" onClick={() => onCreateProject?.()}>기획으로 새 프로젝트 생성</button><button type="button" className="secondary" onClick={() => onOpenChat?.(selectedRepo)}>프로젝트 설계 채팅 열기</button></div>
+      </section>
       {error && <div className="aw-error" role="alert">{error}</div>}
 
       <section className="panel aw-card">

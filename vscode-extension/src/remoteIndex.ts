@@ -4,7 +4,7 @@ import * as vscode from 'vscode';
 import { AgentLog } from './agent';
 import { backend } from './clients';
 
-const EXCLUDE = '**/{node_modules,.git,dist,build,target,.venv,venv,__pycache__,.next,Pods,.dart_tool,.gradle,models,out,.idea,coverage}/**';
+const EXCLUDE = '**/{vendor,third_party,thirdparty,external,llama_cpp,llama.cpp,ggml,deps,node_modules,.git,dist,build,target,.venv,venv,__pycache__,.next,Pods,.dart_tool,.gradle,models,out,.idea,coverage}/**';
 const CODE_EXT = new Set([
   '.py', '.js', '.jsx', '.ts', '.tsx', '.java', '.kt', '.kts', '.dart', '.swift', '.go', '.rs', '.cpp', '.cc', '.hpp', '.h', '.c',
   '.sql', '.md', '.yaml', '.yml', '.json', '.toml', '.css',

@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="com.localagent.HarnessKitTest" tests="3" skipped="0" failures="0" errors="0" timestamp="2026-11-17T11:26:29.171Z" hostname="JinWookui-MacBookPro.local" time="0.004">
+  <properties/>
+  <testcase name="semanticWorkflowInput" classname="com.localagent.HarnessKitTest" time="0.002"/>
+  <testcase name="styleSibling" classname="com.localagent.HarnessKitTest" time="0.001"/>
+  <testcase name="testCommandAndChecklist" classname="com.localagent.HarnessKitTest" time="0.001"/>
+  <system-out><![CDATA[]]></system-out>
+  <system-err><![CDATA[]]></system-err>
+</testsuite>

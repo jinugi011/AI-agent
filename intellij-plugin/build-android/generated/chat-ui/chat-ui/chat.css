@@ -208,3 +208,38 @@ body.dragging #composer { outline: 2px dashed var(--vscode-focusBorder); outline
 /* Shared VS Code / JetBrains workflow selector */
 #composer select { max-width: 150px; padding: 5px 7px; border: 1px solid var(--vscode-widget-border, #445); border-radius: 5px; background: var(--vscode-input-background, #202838); color: var(--vscode-input-foreground, #eee); font: inherit; }
 #composer .row { flex-wrap: wrap; }
+.work-mode-trigger { max-width: 100%; }
+.work-mode-menu {
+  position: fixed;
+  z-index: 1000;
+  overflow-y: auto;
+  padding: 4px;
+  border: 1px solid var(--vscode-focusBorder);
+  border-radius: 5px;
+  background: var(--vscode-editorWidget-background);
+  box-shadow: 0 4px 16px #0005;
+}
+.work-mode-menu[hidden] { display: none; }
+.work-mode-menu button {
+  display: block;
+  width: 100%;
+  padding: 7px 10px;
+  text-align: left;
+  white-space: normal;
+  background: transparent;
+  color: var(--vscode-foreground);
+}
+.work-mode-menu button[aria-selected="true"] { font-weight: bold; }
+.work-mode-menu button:hover, .work-mode-menu button:focus {
+  background: var(--vscode-button-secondaryHoverBackground);
+  outline: 1px solid var(--vscode-focusBorder);
+  outline-offset: -1px;
+}
+/* Project creation form shared by VS Code and IntelliJ JCEF. */
+.project-wizard { margin: 8px 10px; padding: 9px 10px; border: 1px solid var(--vscode-panel-border, #3b4b65); border-radius: 8px; }
+.project-wizard summary { cursor: pointer; font-weight: 600; }
+.project-wizard[open] { max-height: 65vh; overflow-y: auto; flex-shrink: 0; }
+.project-wizard-form { display: grid; gap: 9px; margin-top: 12px; }
+.project-wizard-form label { display: grid; gap: 4px; }
+.project-wizard-form input, .project-wizard-form select, .project-wizard-form textarea { width: 100%; box-sizing: border-box; font: inherit; color: inherit; background: var(--vscode-input-background, #182336); border: 1px solid var(--vscode-input-border, #52627a); border-radius: 5px; padding: 7px; }
+.project-wizard-form small { opacity: .75; line-height: 1.5; }

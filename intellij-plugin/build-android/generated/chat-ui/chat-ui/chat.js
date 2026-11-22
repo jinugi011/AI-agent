@@ -15,10 +15,132 @@
   let busy = false;
   const workMode = document.createElement('select');
   workMode.setAttribute('aria-label', '작업 방식');
-  for (const [value, label] of [['', '일반 코딩'], ['/harness ', '자연어 하네스'], ['/langchain ', 'LangChain 구현'], ['/langchain 하네스 ', 'LangChain 하네스']]) {
+  for (const [value, label] of [['', '일반 코딩'], ['/harness ', '자연어 하네스'], ['/langchain ', 'LangChain 구현'], ['/langchain 하네스 ', 'LangChain 하네스'], ['[오류 수정 요청]\n오류 메시지:\n', '오류 메시지 수정']]) {
     const option = document.createElement('option'); option.value = value; option.textContent = label; workMode.appendChild(option);
   }
   sendBtn.parentElement?.insertBefore(workMode, sendBtn);
+  const projectTypes = [
+    ['React 웹', ['TypeScript', 'JavaScript']], ['Node.js 서버', ['TypeScript', 'JavaScript']],
+    ['FastAPI 서버', ['Python']], ['Spring Boot 서버', ['Java', 'Kotlin']],
+    ['Flutter 앱', ['Dart']], ['Go 서버', ['Go']], ['Rust 앱', ['Rust']],
+  ];
+  const wizard = document.createElement('details');
+  wizard.className = 'project-wizard';
+  wizard.innerHTML = `<summary>새 프로젝트 만들기 · 기획과 언어 선택</summary>
+    <form class="project-wizard-form">
+      <label>프로젝트 이름<input name="name" required pattern="[a-zA-Z][a-zA-Z0-9_-]{0,63}" placeholder="my-project" maxlength="64"></label>
+      <label>프로젝트 유형<select name="projectType"></select></label>
+      <label>사용 언어<select name="language"></select></label>
+      <label>생성 위치<select name="destination"><option value="root">현재 열린 빈 폴더</option><option value="child">프로젝트 이름으로 새 하위 폴더</option></select></label>
+      <label>기획·필요한 기능<textarea name="plan" required maxlength="12000" rows="4" placeholder="누가 사용하는 프로젝트인지, 화면과 핵심 기능, 데이터와 완료 조건을 적어주세요."></textarea></label>
+      <small>기존 파일을 먼저 확인합니다. 필요한 설치는 명령과 함께 승인 요청이 표시됩니다.</small>
+      <button type="submit">이 기획으로 생성 요청</button>
+    </form>`;
+  $('composer').before(wizard);
+  const wizardForm = /** @type {HTMLFormElement} */ (wizard.querySelector('form'));
+  const typeSelect = /** @type {HTMLSelectElement} */ (wizardForm.elements.namedItem('projectType'));
+  const languageSelect = /** @type {HTMLSelectElement} */ (wizardForm.elements.namedItem('language'));
+  projectTypes.forEach(([title], index) => { const option = document.createElement('option'); option.value = String(index); option.textContent = String(title); typeSelect.appendChild(option); });
+  function syncLanguage() {
+    languageSelect.replaceChildren();
+    const languages = /** @type {string[]} */ (projectTypes[Number(typeSelect.value)][1]);
+    languages.forEach((language) => { const option = document.createElement('option'); option.value = language; option.textContent = language; languageSelect.appendChild(option); });
+  }
+  typeSelect.addEventListener('change', syncLanguage);
+  syncLanguage();
+  wizardForm.addEventListener('submit', (event) => {
+    event.preventDefault();
+    if (busy || !wizardForm.reportValidity()) return;
+    const data = new FormData(wizardForm);
+    const name = String(data.get('name')).trim();
+    const plan = String(data.get('plan')).trim();
+    if (!plan) return;
+    vscode.postMessage({ type: 'send', text: `[새 프로젝트 생성]\n프로젝트 이름: ${name}\n프로젝트 유형: ${projectTypes[Number(typeSelect.value)][0]}\n사용 언어: ${languageSelect.value}\n대상: ${data.get('destination') === 'child' ? `현재 작업 폴더 아래 ${name}/` : '현재 열린 작업 폴더 자체'}\n\n기획:\n${plan}\n\nLIST로 대상 폴더가 비었는지 먼저 확인하고 기존 코드는 덮어쓰지 마세요. 선택한 유형과 언어로 실행 가능한 프로젝트·요구 기능·README를 실제 생성하세요. 필요한 설치는 이유와 명령을 설명하고 승인받으세요. 구현 후 테스트/빌드로 검증하고 실행 방법과 남은 항목을 알려주세요.`, attachments: [] });
+    wizard.open = false;
+  });
+  // Keep the JCEF menu inside the webview so adjacent IDE tool windows cannot cover it.
+  if (document.body.dataset.host === 'intellij') {
+    workMode.hidden = true;
+    const trigger = document.createElement('button');
+    trigger.type = 'button';
+    trigger.className = 'work-mode-trigger secondary';
+    trigger.setAttribute('aria-label', '작업 방식');
+    trigger.setAttribute('aria-haspopup', 'listbox');
+    trigger.setAttribute('aria-expanded', 'false');
+    trigger.setAttribute('aria-controls', 'work-mode-menu');
+    const menu = document.createElement('div');
+    menu.id = 'work-mode-menu';
+    menu.className = 'work-mode-menu';
+    menu.setAttribute('role', 'listbox');
+    menu.setAttribute('aria-label', '작업 방식');
+    menu.hidden = true;
+    const options = Array.from(workMode.options, (option, index) => {
+      const item = document.createElement('button');
+      item.type = 'button';
+      item.setAttribute('role', 'option');
+      item.tabIndex = -1;
+      item.textContent = option.textContent;
+      item.addEventListener('click', () => {
+        workMode.selectedIndex = index;
+        sync();
+        close(true);
+      });
+      menu.appendChild(item);
+      return item;
+    });
+    function sync() {
+      trigger.textContent = workMode.options[workMode.selectedIndex].textContent + ' ▴';
+      options.forEach((item, index) => item.setAttribute('aria-selected', String(index === workMode.selectedIndex)));
+    }
+    function close(restoreFocus = false) {
+      menu.hidden = true;
+      trigger.setAttribute('aria-expanded', 'false');
+      if (restoreFocus) trigger.focus();
+    }
+    function open(index = workMode.selectedIndex) {
+      const rect = trigger.getBoundingClientRect();
+      const gap = 6;
+      const width = Math.min(Math.max(rect.width, 190), window.innerWidth - gap * 2);
+      menu.style.width = `${width}px`;
+      menu.style.left = `${Math.max(gap, Math.min(rect.left, window.innerWidth - width - gap))}px`;
+      menu.style.bottom = `${window.innerHeight - rect.top + gap}px`;
+      menu.style.maxHeight = `${Math.max(0, rect.top - gap * 2)}px`;
+      menu.hidden = false;
+      trigger.setAttribute('aria-expanded', 'true');
+      options[index].focus();
+    }
+    trigger.addEventListener('click', () => menu.hidden ? open() : close());
+    trigger.addEventListener('keydown', (event) => {
+      if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+        event.preventDefault();
+        open();
+      }
+    });
+    menu.addEventListener('keydown', (event) => {
+      const index = options.indexOf(/** @type {HTMLButtonElement} */ (document.activeElement));
+      let next = index;
+      if (event.key === 'ArrowDown') next = (index + 1) % options.length;
+      else if (event.key === 'ArrowUp') next = (index - 1 + options.length) % options.length;
+      else if (event.key === 'Home') next = 0;
+      else if (event.key === 'End') next = options.length - 1;
+      else if (event.key === 'Escape') { event.preventDefault(); close(true); return; }
+      else if (event.key === 'Tab') { close(true); return; }
+      else return;
+      event.preventDefault();
+      options[next].focus();
+    });
+    document.addEventListener('pointerdown', (event) => {
+      if (!menu.contains(/** @type {Node} */ (event.target)) && !trigger.contains(/** @type {Node} */ (event.target))) close();
+    });
+    document.addEventListener('focusin', (event) => {
+      if (!menu.contains(/** @type {Node} */ (event.target)) && event.target !== trigger) close();
+    });
+    window.addEventListener('resize', () => close());
+    window.addEventListener('blur', () => close());
+    workMode.after(trigger);
+    document.body.appendChild(menu);
+    sync();
+  }
 
   // ---- 렌더링 유틸 ------------------------------------------------------------
   const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -63,6 +185,7 @@
 
   function setBusy(b) {
     busy = b;
+    wizardForm.querySelectorAll('input, textarea, select, button').forEach((field) => { /** @type {HTMLInputElement} */ (field).disabled = b; });
     stopBtn.hidden = !b;
     sendBtn.toggleAttribute('disabled', b);
     $('hint').textContent = b ? '작업 중… (중단 가능)' : '';
@@ -211,9 +334,9 @@
       case 'approval': {
         const card = add(div('approval'));
         card.dataset.req = m.reqId;
-        card.innerHTML = `<div><strong>${m.kind === 'run' ? '명령 실행 승인' : m.kind === 'files' ? '파일·폴더 삭제/이동 승인' : m.kind === 'index' ? '프로젝트 분석·임베딩 승인' : '파일 수정 승인'}</strong></div>
+        card.innerHTML = `<div><strong>${m.kind === 'install' ? '패키지·프로그램 설치 승인' : m.kind === 'run' ? '명령 실행 승인' : m.kind === 'files' ? '파일·폴더 삭제/이동 승인' : m.kind === 'index' ? '프로젝트 분석·임베딩 승인' : '파일 수정 승인'}</strong></div>
           <pre>${esc(m.kind === 'run' ? m.detail : `${m.title}  ${m.detail}`)}</pre>
-          <div class="buttons"><button data-answer="allow">허용</button><button class="secondary" data-answer="always">항상 허용</button><button class="secondary" data-answer="deny">거부</button></div>`;
+          <div class="buttons"><button data-answer="allow">허용</button>${m.kind === 'install' ? '' : '<button class="secondary" data-answer="always">항상 허용</button>'}<button class="secondary" data-answer="deny">거부</button></div>`;
         log.scrollTop = log.scrollHeight;
         return;
       }

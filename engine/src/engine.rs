@@ -47,6 +47,18 @@ pub struct GenerateRequest {
     /// 생각에 쓸 최대 토큰 (기본 6000)
     #[serde(default)]
     pub think_budget: Option<usize>,
+    /// 후보 토큰 수 제한 (기본 20 = Qwen3.x 권장)
+    #[serde(default)]
+    pub top_k: Option<i32>,
+    /// 최소 확률 컷 (기본 0 = Qwen3.x 권장)
+    #[serde(default)]
+    pub min_p: Option<f32>,
+    /// 이미 나온 토큰에 주는 벌점 (0 = 끔, 코딩은 0 권장 · 반복이 생기면 0.5~1.5)
+    #[serde(default)]
+    pub presence_penalty: Option<f32>,
+    /// 반복 벌점 (1.0 = 끔)
+    #[serde(default)]
+    pub repeat_penalty: Option<f32>,
 }
 
 fn default_max_tokens() -> usize {
@@ -245,9 +257,18 @@ impl<'m> Engine<'m> {
         if req.temperature <= 0.0 {
             chain.push(LlamaSampler::greedy());
         } else {
-            chain.push(LlamaSampler::top_k(40));
+            // Qwen3.x 권장: top_k 20 · min_p 0 (낮은 온도·greedy 는 같은 답을 되풀이하는 루프를 만든다)
+            let presence = req.presence_penalty.unwrap_or(0.0);
+            let repeat = req.repeat_penalty.unwrap_or(1.0);
+            if presence != 0.0 || repeat != 1.0 {
+                chain.push(LlamaSampler::penalties(self.model.n_vocab(), 256, repeat.max(0.01), 0.0, presence));
+            }
+            chain.push(LlamaSampler::top_k(req.top_k.unwrap_or(20).max(1)));
             chain.push(LlamaSampler::top_p(req.top_p, 1));
-            chain.push(LlamaSampler::min_p(0.05, 1));
+            let min_p = req.min_p.unwrap_or(0.0);
+            if min_p > 0.0 {
+                chain.push(LlamaSampler::min_p(min_p, 1));
+            }
             chain.push(LlamaSampler::temp(req.temperature));
             chain.push(LlamaSampler::dist(req.seed.unwrap_or(0xFFFF_FFFF)));
         }
@@ -314,17 +335,25 @@ impl<'m> Engine<'m> {
         let last = tokens.len() - 1;
         // 하이브리드 모델: 체크포인트는 마지막 "<|im_start|>"(답변 머리) 바로 앞에서 저장한다.
         // 다음 요청은 이 대화 + 답변 + 도구 결과라 거기까지는 같지만, 답변 머리 뒤(<think> 표식 등)는 다르게 렌더링된다.
-        let cp_at: Option<usize> = if self.hybrid {
+        // 추가로 시스템 메시지 끝(두 번째 "<|im_start|>" 앞)에도 저장한다: 같은 프로젝트의 새 대화는
+        // 시스템 프롬프트(약 1만 토큰)가 같으므로 처음부터 다시 계산하지 않고 여기서 이어 간다.
+        let (cp_at, sys_at): (Option<usize>, Option<usize>) = if self.hybrid {
             let im = vocab.tokenize(b"<|im_start|>", false, true);
-            if im.len() == 1 { tokens.iter().rposition(|t| *t == im[0]).filter(|&i| i > common) } else { None }
-                .or(Some(tokens.len()))
+            if im.len() == 1 {
+                let mut starts = tokens.iter().enumerate().filter(|(_, t)| **t == im[0]).map(|(i, _)| i);
+                let sys = starts.nth(1).filter(|&i| i > common);
+                let last = tokens.iter().rposition(|t| *t == im[0]).filter(|&i| i > common);
+                (last.or(Some(tokens.len())), sys.filter(|&s| Some(s) != last))
+            } else {
+                (Some(tokens.len()), None)
+            }
         } else {
-            None
+            (None, None)
         };
-        let bounds: Vec<usize> = match cp_at {
-            Some(c) if c < tokens.len() => vec![common, c, tokens.len()],
-            _ => vec![common, tokens.len()],
-        };
+        let mut bounds: Vec<usize> = vec![common];
+        if let Some(s) = sys_at { bounds.push(s); }
+        if let Some(c) = cp_at.filter(|&c| c < tokens.len()) { bounds.push(c); }
+        bounds.push(tokens.len());
         let step = self.n_batch.max(1);
         for w in bounds.windows(2) {
             let (a, b) = (w[0], w[1]);
@@ -338,13 +367,14 @@ impl<'m> Engine<'m> {
                 self.ctx.decode(&mut batch).map_err(|e| anyhow!("프롬프트 디코딩 실패: {e}"))?;
                 start = end;
             }
-            if cp_at == Some(b) {
+            if cp_at == Some(b) || sys_at == Some(b) {
                 // 순환 상태만 저장 (수십 MB) → 다음 요청이 여기서부터 이어 계산
                 if let Ok(state) = self.ctx.state_seq_get(0, LlamaStateSeqFlags::PARTIAL_ONLY) {
                     self.checkpoints.retain(|(p, _)| *p < b);
                     self.checkpoints.push((b, state));
-                    if self.checkpoints.len() > 4 {
-                        self.checkpoints.remove(0);
+                    if self.checkpoints.len() > 5 {
+                        // 가장 앞(시스템 프롬프트 끝) 체크포인트는 남기고 그다음 오래된 것을 버린다
+                        self.checkpoints.remove(1);
                     }
                 }
             }
@@ -384,7 +414,8 @@ impl<'m> Engine<'m> {
                 n_past += 1;
                 decoded.push(token);
                 if force_end {
-                    let close = vocab.tokenize("\n</think>\n\n".as_bytes(), false, true);
+                    // 갑자기 끊지 않고 '이제 실행한다'로 마무리해 답이 계획을 이어 가게 한다
+                    let close = vocab.tokenize("\n\nOkay, I have enough to act now. I'll do it step by step with the tools.\n</think>\n\n".as_bytes(), false, true);
                     for (k, t) in close.iter().enumerate() {
                         batch.add(*t, n_past as i32, &[0], k == close.len() - 1)?;
                         n_past += 1;

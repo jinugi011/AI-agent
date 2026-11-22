@@ -808,7 +808,7 @@ async function playFlutter(root: string, req: dk.PlayRequest, c: Collected, sign
   const seconds = req.seconds || dk.DEFAULT_SECONDS.flutter;
   c.started.push(`flutter run -d ${device} (빌드 후 ${seconds}초 관찰)`);
   const adb = String(device).startsWith('emulator') || /^[\w-]{6,}$/.test(device) ? await which('adb') : null;
-  const r = await longRun(flutter, ['run', '-d', device], {
+  const r = await longRun(flutter, ['run', '--no-pub', '-d', device], {
     cwd: root, env, seconds, signal, readyTimeoutMs: 420_000, stdinQuit: 'q',
     readyRe: /(Flutter run key commands|To hot reload|A Dart VM Service|Dart DevTools debugger)/,
     onReady: async () => {

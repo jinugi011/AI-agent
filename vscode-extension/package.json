@@ -2,7 +2,7 @@
   "name": "local-coding-agent",
   "displayName": "Yang Coding",
   "description": "Yang Coding — 로컬 코딩 모델(Rust + llama.cpp)로 자연어 채팅을 통해 코딩하는 에이전트",
-  "version": "0.9.1",
+  "version": "0.9.5",
   "publisher": "local",
   "license": "UNLICENSED",
   "private": true,
@@ -271,11 +271,19 @@
           },
           "localAgent.temperature": {
             "type": "number",
-            "default": 0.2,
-            "markdownDescription": "**온도** (0.0~1.0, 기본 0.2). 낮을수록 일관된 코드, 높을수록 다양한 답.",
+            "default": 0.6,
+            "markdownDescription": "**온도** (0.0~1.0, 기본 0.6 = Qwen3.6 코딩 권장값). 0.3 이하로 낮추면 같은 답을 되풀이하는 루프가 생길 수 있습니다.",
             "order": 31,
             "minimum": 0,
             "maximum": 1
+          },
+          "localAgent.thinkBudget": {
+            "type": "number",
+            "default": 1500,
+            "markdownDescription": "**생각(계획) 길이** (0~6000 토큰, 기본 1500). 요청을 받은 첫 단계와 수정이 실패한 직후에 모델이 먼저 계획을 세웁니다. 0 이면 끔 (빠르지만 자연어 요청을 잘못 이해하기 쉬움). 50 토큰 ≈ 1초.",
+            "order": 32,
+            "minimum": 0,
+            "maximum": 6000
           }
         }
       }

@@ -78,7 +78,7 @@ export class RemoteInbox {
     if (this.disposed) return;
     if (!target) { this.requestStop(); await this.maintainActive(); return; }
     try {
-      await backend.post('/api/remote/work/agents', { id: this.id, key: this.key, ...target, label: `VS Code · ${hostname()}`, protocol_version: 2 }, 5000);
+      await backend.post('/api/remote/work/agents', { id: this.id, key: this.key, ...target, label: `VS Code · ${hostname()}`, protocol_version: 2, capabilities: ['install-approval', 'project-create', 'auto-error-fix'] }, 5000);
     } catch { /* Still renew or stop the active execution when registration fails. */ }
     await this.maintainActive();
     try {

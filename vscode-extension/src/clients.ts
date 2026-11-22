@@ -5,6 +5,7 @@
  *           API 토큰(+선택: Cloudflare Access 서비스 토큰)은 VS Code SecretStorage 에 보관.
  */
 import * as vscode from 'vscode';
+import { gzipSync } from 'zlib';
 
 export interface ChatMessage {
   role: 'system' | 'user' | 'assistant';
@@ -77,6 +78,15 @@ function authHeaders(): Record<string, string> {
   return h;
 }
 
+/**
+ * 원격 모드에서 큰 요청 본문(대화 기록 수만 자 · 색인 업로드 수 MB)은 gzip 으로 보낸다 → 업로드 1/4~1/6.
+ * 서버(백엔드 GzipRequestMiddleware)가 풀어 준다. 작은 본문은 그대로.
+ */
+function encodeBody(body: string | undefined): { body?: BodyInit; headers: Record<string, string> } {
+  if (body === undefined || !isRemote() || body.length < 8_000) return { body, headers: {} };
+  return { body: gzipSync(Buffer.from(body, 'utf8'), { level: 5 }), headers: { 'Content-Encoding': 'gzip' } };
+}
+
 export class HttpError extends Error {
   constructor(public status: number, message: string) {
     super(message);
@@ -91,9 +101,11 @@ async function request<T>(base: string, path: string, init?: RequestInit & { tim
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), init?.timeoutMs ?? 30_000);
   try {
+    const enc = encodeBody(typeof init?.body === 'string' ? init.body : undefined);
     const res = await fetch(`${base}${path}`, {
       ...init,
-      headers: { 'Content-Type': 'application/json', ...authHeaders(), ...(init?.headers ?? {}) },
+      ...(enc.body !== undefined ? { body: enc.body } : {}),
+      headers: { 'Content-Type': 'application/json', ...authHeaders(), ...enc.headers, ...(init?.headers ?? {}) },
       signal: init?.signal ?? ctrl.signal,
     });
     const text = await res.text();
@@ -150,16 +162,20 @@ export const engine = {
   /** 토큰 스트리밍 생성. signal 로 중단하면 엔진도 생성을 멈춘다(연결 종료 감지). */
   async stream(
     messages: ChatMessage[],
-    opts: { maxTokens: number; temperature: number; signal: AbortSignal; think?: boolean; thinkBudget?: number },
+    opts: { maxTokens: number; temperature: number; signal: AbortSignal; think?: boolean; thinkBudget?: number; presencePenalty?: number },
     onToken: (t: string) => void,
   ): Promise<{ text: string; stats?: GenerateStats }> {
     const c = cfg();
     const url = c.remote ? `${c.backend}/api/llm/generate` : `${c.engine}/generate`;
+    // Qwen3.x 권장 샘플링: top_p 0.95 · top_k 20 · min_p 0 (생각 모드 코딩 기준)
+    const enc = encodeBody(JSON.stringify({ messages, max_tokens: opts.maxTokens, temperature: opts.temperature, top_p: 0.95, top_k: 20, min_p: 0,
+      stream: true,
+      ...(opts.presencePenalty ? { presence_penalty: opts.presencePenalty } : {}),
+      ...(opts.think !== undefined ? { think: opts.think, think_budget: opts.thinkBudget } : {}) }));
     const res = await fetch(url, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...authHeaders() },
-      body: JSON.stringify({ messages, max_tokens: opts.maxTokens, temperature: opts.temperature, stream: true,
-        ...(opts.think !== undefined ? { think: opts.think, think_budget: opts.thinkBudget } : {}) }),
+      headers: { 'Content-Type': 'application/json', ...authHeaders(), ...enc.headers },
+      body: enc.body,
       signal: opts.signal,
     });
     if (!res.ok || !res.body) {

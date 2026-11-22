@@ -40,6 +40,13 @@ def test_remote_langchain_and_ide_handoff_require_auth(client):
     assert client.post("/api/agent/run", headers=auth(), json={}).status_code == 403
 
 
+def test_project_design_chat_requires_remote_auth(client):
+    assert client.get("/api/project-chat/projects", headers=CF).status_code == 401
+    assert client.post("/api/project-chat/messages", headers=CF, json={}).status_code == 401
+    assert client.get("/api/project-chat/projects", headers=auth()).status_code == 200
+    assert client.post("/api/project-chat/messages", headers=auth(), json={}).status_code == 422
+
+
 def test_local_requests_need_no_token(client):
     assert client.get("/api/agent/jobs").status_code == 200
 

@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="com.localagent.SwingChatViewTest" tests="2" skipped="0" failures="0" errors="0" timestamp="2026-11-17T11:26:29.190Z" hostname="JinWookui-MacBookPro.local" time="1.071">
+  <properties/>
+  <testcase name="rendersChatEventsAndSendsMessages" classname="com.localagent.SwingChatViewTest" time="1.071"/>
+  <testcase name="markdownBasics" classname="com.localagent.SwingChatViewTest" time="0.0"/>
+  <system-out><![CDATA[]]></system-out>
+  <system-err><![CDATA[WARN: Attempt to load key 'ide.scroll.background.auto' for not yet loaded registry
+WARN: Attempt to load key 'idea.true.smooth.scrolling.debug' for not yet loaded registry
+]]></system-err>
+</testsuite>
