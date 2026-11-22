@@ -1,6 +1,6 @@
 /** 채팅 에이전트 루프: 사용자 메시지 → (모델 스트리밍 → 도구 실행 → 결과 피드백) 반복 → 최종 답변. */
 import * as vscode from 'vscode';
-import { AGENT_WORKFLOW_RULES, ApprovalKind, autoFixRequest, requestGuidance, shouldAskApproval, similar, verificationOutcome } from './agentWorkflow';
+import { AGENT_WORKFLOW_RULES, ApprovalKind, autoFixRequest, requestGuidance, shouldAskApproval, similar, verificationOutcome, announcesAction } from './agentWorkflow';
 import { folderTree, gitNow, gitStable } from './workspace';
 import { backend, ChatMessage, engine, isRemote } from './clients';
 import { ensureRemoteIndex, remoteProjectName, syncPendingProjects } from './remoteIndex';
@@ -370,6 +370,7 @@ export class AgentSession {
       let lastFailed = false;
       let thoughtAfterFail = 0;
       let loopHits = 0;
+      let announced = 0;
       const baseTemp = cfg.get<number>('temperature', 0.6);
       let temperature = baseTemp;
 
@@ -428,6 +429,15 @@ export class AgentSession {
         temperature = baseTemp;
 
         let calls = parseToolCalls(text);
+        if (calls.length === 0 && announcesAction(text) && announced < 2 && step < maxSteps - 1) {
+          // "파일을 작성하겠습니다"처럼 할 일을 말만 하고 도구 블록 없이 끝낸 경우 → 끝내지 말고 바로 실행하게 한다
+          announced++;
+          this.log.line('[실행 독촉] 할 일을 말만 하고 도구 블록이 없음 → 지금 도구로 실행하도록 요청', 'info');
+          this.history.push({ role: 'user', content: '[실행 독촉] 방금 "~하겠습니다"라고만 하고 도구 블록이 없어 아무것도 실행되지 않았습니다. ' +
+            '설명 없이 지금 바로 해당 도구 블록(FILE/EDIT/RUN 등)을 쓰세요. 파일 내용은 <<<FILE 경로 … FILE>>> 안에 전부 넣으세요.' });
+          lastFailed = true;
+          continue;
+        }
         if (calls.length === 0) {
           const nudge = step < maxSteps - 1 ? await this.finishGate(root, checkpoint, gate, verify, !!opts.debug) : '';
           if (nudge) {

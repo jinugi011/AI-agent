@@ -196,6 +196,15 @@ fn main() -> Result<()> {
         (Some(m), Some(p)) => Some((std::path::PathBuf::from(m), std::path::PathBuf::from(p))),
         _ => std::path::Path::new(&cfg.model_path).parent().and_then(vision::discover),
     };
+    // 비전 모델이 코딩 모델과 같은 파일(Qwen3.6 + mmproj)이면 둘을 동시에 올리지 않는다:
+    // 22GB 모델 두 벌은 36GB 메모리를 넘어 GPU 연산이 실패하고, 그 뒤 코딩 모델까지 망가졌다 (Decode Error -3).
+    let canon = |p: &std::path::Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let vision_shares_coder = vision_paths.as_ref()
+        .map(|(m, _)| canon(m) == canon(std::path::Path::new(&cfg.model_path)))
+        .unwrap_or(false);
+    if vision_shares_coder {
+        eprintln!("[engine] 비전 = 코딩 모델과 같은 파일 → 이미지 분석 동안 코딩 모델을 내렸다가 다음 생성 때 다시 올림");
+    }
     let mut vis = vision_paths.map(|(m, p)| {
         eprintln!("[engine] 비전 모델 사용 가능 (첫 요청 때 로드): {} + {}", m.display(), p.display());
         Vision::new(m, p, args.vision_ctx, args.threads, args.gpu_layers, args.vision_idle)
@@ -349,6 +358,10 @@ fn main() -> Result<()> {
                 let _ = reply.send(Event::Json(Ok(serde_json::json!({ "unloaded": unloaded }))));
             }
             Work::Vision(req) => {
+                if vision_shares_coder && coder.take().is_some() {
+                    coder_loaded.store(false, std::sync::atomic::Ordering::Relaxed);
+                    eprintln!("[engine] 이미지 분석 → 코딩 모델을 잠시 내림 (메모리 확보)");
+                }
                 let res = match vis.as_mut() {
                     None => Err("비전 모델이 없습니다. models/ 에 Qwen2.5-VL GGUF 와 mmproj 를 받아 두세요".to_string()),
                     Some(v) => v.describe(backend, &req).map_err(|e| format!("{e:#}")),
@@ -373,7 +386,9 @@ fn main() -> Result<()> {
             }
             Work::Generate(req) => {
                 // 코딩에 집중: 비전 모델(~6GB)이 같이 있으면 스왑으로 코딩이 느려진다 → 코드 생성이 오면 내린다
-                if vis.as_mut().map(|v| v.unload_if_idle(5)).unwrap_or(false) {
+                // 같은 모델 파일이면 기다리지 않고 바로 내린다 (두 벌이 동시에 올라가면 메모리 부족)
+                let idle = if vision_shares_coder { 0 } else { 5 };
+                if vis.as_mut().map(|v| v.unload_if_idle(idle)).unwrap_or(false) {
                     eprintln!("[engine] 코딩 요청 → 비전 모델을 내렸습니다");
                     if let Ok(mut w) = vision_state.write() { *w = vision_info(&vis); }
                 }
@@ -393,11 +408,34 @@ fn main() -> Result<()> {
                         }
                     }
                 }
-                let eng = coder.as_mut().unwrap().engine();
                 let streaming = req.stream;
-                let res = eng
+                let mut res = coder.as_mut().unwrap().engine()
                     .generate_with(&req, &mut |t| !streaming || reply.send(Event::Token(t.to_string())).is_ok())
                     .map_err(|e| format!("{e:#}"));
+                // GPU 디코딩 실패(메모리 부족 등) 뒤에는 컨텍스트가 망가진 채 남아 모든 요청이 실패했다 →
+                // 모델·컨텍스트를 새로 올리고, 프롬프트 단계(아직 토큰을 안 보냄) 실패면 한 번 다시 시도한다.
+                if let Err(msg) = &res {
+                    if msg.contains("디코딩 실패") {
+                        let retry = msg.contains("프롬프트 디코딩 실패");
+                        eprintln!("[engine] {msg} → 코딩 모델을 다시 올립니다{}", if retry { " (다시 시도)" } else { "" });
+                        coder = None;
+                        if let Some(v) = vis.as_mut() { v.unload(); }
+                        match Coder::load(backend, &cfg) {
+                            Ok(c) => {
+                                coder = Some(c);
+                                if retry {
+                                    res = coder.as_mut().unwrap().engine()
+                                        .generate_with(&req, &mut |t| !streaming || reply.send(Event::Token(t.to_string())).is_ok())
+                                        .map_err(|e| format!("{e:#}"));
+                                }
+                            }
+                            Err(e) => {
+                                coder_loaded.store(false, std::sync::atomic::Ordering::Relaxed);
+                                eprintln!("[engine] 다시 올리기 실패: {e:#}");
+                            }
+                        }
+                    }
+                }
                 if let Ok(r) = &res {
                     eprintln!(
                         "[engine] prompt {} (재사용 {}, 새로 계산 {} · {:.1}s) + gen {} tokens{} ({:.1} tok/s, {})",

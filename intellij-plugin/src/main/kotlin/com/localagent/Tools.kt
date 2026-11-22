@@ -165,6 +165,14 @@ object FileOps {
                 }
             })
         }
+        // 디스크에 실제로 써졌는지 확인: IDE 파일 시스템이 어긋나 있으면(밖에서 만든 파일 등) 직접 쓰고 IDE 에 알린다
+        if (runCatching { Files.readString(path).replace("\r\n", "\n") }.getOrNull() != text) {
+            Files.createDirectories(path.parent)
+            Files.writeString(path, text)
+            LocalFileSystem.getInstance().refreshAndFindFileByNioFile(path)?.refresh(false, false)
+            if (runCatching { Files.readString(path).replace("\r\n", "\n") }.getOrNull() != text)
+                throw IllegalStateException("파일 저장 실패: $path (권한·잠금·동기화 프로그램 확인)")
+        }
     }
 
     fun delete(project: Project, path: Path) {
@@ -315,15 +323,15 @@ fun executeTool(call: ToolCall, host: ToolHost): String {
                 val path = FileOps.resolveInRoot(host.root, rel)
                 val before = FileOps.read(path)
                 var warn = ""
+                var styleNote = ""
                 if (call is ToolCall.Write && before == null && host.checkpoint.styleChecked.add(rel.removePrefix("./"))) {
                     // 같은 스타일 강제: 새 파일인데 같은 역할의 기존 파일을 아직 안 읽었으면 한 번 멈추고 그 파일을 보여 준다
                     val files = WorkspaceInfo.walkFiles(host.root, 6000).map { host.root.relativize(it).toString().replace('\\', '/') }
                     val sib = WorkspaceInfo.pickStyleSibling(rel.removePrefix("./"), files)
                     if (sib != null && sib !in host.checkpoint.readPaths) {
                         val ex = FileOps.read(host.root.resolve(sib)).orEmpty().lines().take(80).joinToString("\n")
-                        emit("Style check $rel", "done", "기준 파일: $sib")
-                        return "[FILE $rel] 아직 만들지 않았습니다 — 같은 스타일로 만들기 위해 같은 역할의 기존 파일을 먼저 보세요.\n기준 파일: $sib\n```\n$ex\n```\n" +
-                            "위 파일의 구조·네이밍·어노테이션·예외 처리·주석 습관에 맞춰 FILE 을 다시 보내세요 (같은 내용이면 그대로 다시 보내도 됨)."
+                        // 저장을 막고 돌려보내면 모델이 '작성하겠습니다'만 하고 끝나 파일이 안 생기는 일이 있었다 → 저장하고 참고만 붙인다
+                        if (ex.isNotBlank()) styleNote = "\n\n(참고: 같은 역할의 기존 파일 $sib — 구조·네이밍·주석 습관이 다르면 EDIT 로 맞추세요)\n```\n${ex.lines().take(60).joinToString("\n")}\n```"
                     }
                 }
                 val after: String = if (call is ToolCall.Write) {
@@ -348,7 +356,8 @@ fun executeTool(call: ToolCall, host: ToolHost): String {
                 if (before != null) {
                     val kept = WorkspaceInfo.keptRatio(before, after)
                     val lines = before.lines().size
-                    if (lines > 15 && kept < 0.6 && host.checkpoint.overwriteOk.add(rel.removePrefix("./"))) {
+                    val madeNow = host.checkpoint.originals.containsKey(path.toString()) && host.checkpoint.originals[path.toString()] == null // 이번 요청에서 만든 파일
+                    if (!madeNow && lines > 15 && kept < 0.6 && host.checkpoint.overwriteOk.add(rel.removePrefix("./"))) {
                         val tag = if (call is ToolCall.Write) "FILE" else "EDIT"
                         emit("Overwrite check $rel", "done", "기존 코드 ${(kept * 100).toInt()}% 만 남음")
                         return "[$tag $rel] 적용하지 않았습니다 — 이 변경으로 기존 파일(${lines}줄)의 코드 ${((1 - kept) * 100).toInt()}% 가 사라집니다.\n" +
@@ -365,7 +374,7 @@ fun executeTool(call: ToolCall, host: ToolHost): String {
                 host.originals[id] = before ?: ""
                 FileOps.write(host.project, path, after)
                 emit(title, "done", id, mapOf("path" to rel, "added" to added, "removed" to removed))
-                "[$title] 완료 (+$added −$removed)$warn"
+                "[$title] 완료 (+$added −$removed)$warn$styleNote"
             }
 
             is ToolCall.Run -> {

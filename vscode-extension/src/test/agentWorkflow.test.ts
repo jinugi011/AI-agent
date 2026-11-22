@@ -40,3 +40,12 @@ test('반복 응답 감지', async () => {
   assert.equal(similar(a, a.replace('const x = 2;', 'const x = 3;')), false);
   assert.equal(similar('<<<READ a.ts>>>', '<<<READ b.ts>>>'), false);
 });
+
+test('말만 하고 도구 없이 끝낸 응답 감지', async () => {
+  const { announcesAction } = await import('../agentWorkflow');
+  assert.equal(announcesAction('FILE 도구를 사용하여 player.gd 파일에 코드를 작성하겠습니다.'), true);
+  assert.equal(announcesAction('파일이 생성되었습니다. 이제 파일에 내용을 작성하겠습니다.'), true);
+  assert.equal(announcesAction('이어서 총알, 적, 스테이지 매니저, 메인 스크립트 및 씬 파일을 생성하겠습니다.'), true);
+  assert.equal(announcesAction('수정 완료했습니다. 헤더 버튼을 제거했습니다.'), false);
+  assert.equal(announcesAction('어떤 방식으로 구현할까요?'), false);
+});

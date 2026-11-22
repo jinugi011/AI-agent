@@ -45,3 +45,13 @@ class InternetToolParseTest {
         assertEquals("", Protocol.stripToolBlocks(text))
     }
 }
+
+class AnnounceTest {
+    @Test
+    fun `말만 하고 도구 없이 끝낸 응답 감지`() {
+        assertTrue(AgentWorkflow.announcesAction("FILE 도구를 사용하여 player.gd 파일에 코드를 작성하겠습니다."))
+        assertTrue(AgentWorkflow.announcesAction("파일이 생성되었습니다. 이제 파일에 내용을 작성하겠습니다."))
+        assertFalse(AgentWorkflow.announcesAction("수정 완료했습니다. 헤더 버튼을 제거했습니다."))
+        assertFalse(AgentWorkflow.announcesAction("어떤 방식으로 구현할까요?"))
+    }
+}

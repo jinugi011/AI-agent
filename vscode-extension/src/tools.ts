@@ -107,18 +107,31 @@ export async function readText(uri: vscode.Uri): Promise<string | null> {
   }
 }
 
+/**
+ * 파일 쓰기: 에디터에 열린 문서와 어긋나지 않게 WorkspaceEdit 로 적용·저장한 뒤, 디스크 내용을 다시 읽어 확인한다.
+ * 예전에는 applyEdit/save 실패를 확인하지 않아 "완료"라고 하고도 파일이 비어 있거나 그대로인 일이 있었다
+ * (특히 새 파일: createFile 의 contents 가 무시되면 빈 파일만 생김) → 다르면 디스크에 직접 쓰고, 그래도 다르면 오류.
+ */
 async function writeDocument(uri: vscode.Uri, content: string): Promise<void> {
-  const exists = (await readText(uri)) !== null;
-  const edit = new vscode.WorkspaceEdit();
-  if (!exists) {
-    edit.createFile(uri, { overwrite: true, contents: new TextEncoder().encode(content) });
-    await vscode.workspace.applyEdit(edit);
-    return;
-  }
-  const doc = await vscode.workspace.openTextDocument(uri);
-  edit.replace(uri, new vscode.Range(doc.positionAt(0), doc.positionAt(doc.getText().length)), content);
-  await vscode.workspace.applyEdit(edit);
-  await doc.save();
+  const norm = (t: string | null) => (t ?? '').replace(/\r\n/g, '\n');
+  const want = norm(content);
+  try {
+    const exists = (await readText(uri)) !== null;
+    const edit = new vscode.WorkspaceEdit();
+    if (!exists) {
+      await vscode.workspace.fs.createDirectory(vscode.Uri.file(path.dirname(uri.fsPath)));
+      edit.createFile(uri, { overwrite: true, contents: new TextEncoder().encode(content) });
+      await vscode.workspace.applyEdit(edit);
+    } else {
+      const doc = await vscode.workspace.openTextDocument(uri);
+      edit.replace(uri, new vscode.Range(doc.positionAt(0), doc.positionAt(doc.getText().length)), content);
+      if (await vscode.workspace.applyEdit(edit)) await doc.save();
+    }
+  } catch { /* 아래에서 확인 후 직접 쓴다 */ }
+  if (norm(await readText(uri)) === want) return;
+  await vscode.workspace.fs.createDirectory(vscode.Uri.file(path.dirname(uri.fsPath)));
+  await vscode.workspace.fs.writeFile(uri, Buffer.from(content, 'utf8'));
+  if (norm(await readText(uri)) !== want) throw new Error(`파일 저장 실패: ${uri.fsPath} (권한·잠금·동기화 프로그램 확인)`);
 }
 
 function truncate(s: string, max = MAX_OUT): string {
@@ -239,6 +252,7 @@ export async function executeTool(call: ToolCall, host: ToolHost, diffProvider: 
         const before = await readText(uri);
         let after: string;
         let warn = '';
+        let styleNote = '';
         if (call.kind === 'write') {
           after = call.content.endsWith('\n') ? call.content : call.content + '\n';
           // 같은 스타일 강제: 새 파일인데 같은 역할의 기존 파일을 아직 안 읽었으면 한 번 멈추고 그 파일을 보여 준다
@@ -249,10 +263,12 @@ export async function executeTool(call: ToolCall, host: ToolHost, diffProvider: 
             const sib = pickStyleSibling(rel, files);
             if (sib && !host.checkpoint.readPaths.has(sib)) {
               const ex = (await readText(resolveInRoot(host.root, sib))) ?? '';
-              emit(`Style check ${call.path}`, 'done', { detail: `기준 파일: ${sib}` });
-              return `[FILE ${call.path}] 아직 만들지 않았습니다 — 같은 스타일로 만들기 위해 같은 역할의 기존 파일을 먼저 보세요.\n` +
-                `기준 파일: ${sib}\n\`\`\`\n${ex.split('\n').slice(0, 80).join('\n')}\n\`\`\`\n` +
-                '위 파일의 구조·네이밍·어노테이션·예외 처리·주석 습관에 맞춰 FILE 을 다시 보내세요 (같은 내용이면 그대로 다시 보내도 됨).';
+              // 예전에는 여기서 저장을 막고 "다시 보내라"고 돌려보냈는데, 모델이 '작성하겠습니다'라고만 하고 끝내
+              // 파일이 하나도 안 생기는 일이 있었다 → 저장은 하고, 스타일 기준 파일을 결과에 붙여 필요하면 EDIT 로 맞추게 한다.
+              if (ex.trim()) {
+                styleNote = `\n\n(참고: 같은 역할의 기존 파일 ${sib} — 구조·네이밍·주석 습관이 다르면 EDIT 로 맞추세요)\n` +
+                  `\`\`\`\n${ex.split('\n').slice(0, 60).join('\n')}\n\`\`\``;
+              }
             }
           }
         } else {
@@ -274,7 +290,8 @@ export async function executeTool(call: ToolCall, host: ToolHost, diffProvider: 
         if (before !== null) {
           const rel = call.path.replace(/^\.?\//, '');
           const kept = keptRatio(before, after);
-          if (before.split('\n').length > 15 && kept < 0.6 && !host.checkpoint.overwriteOk.has(rel)) {
+          const madeNow = host.checkpoint.originals.has(uri.fsPath) && host.checkpoint.originals.get(uri.fsPath) === null; // 이번 요청에서 만든 파일
+          if (!madeNow && before.split('\n').length > 15 && kept < 0.6 && !host.checkpoint.overwriteOk.has(rel)) {
             host.checkpoint.overwriteOk.add(rel);
             const tag = call.kind === 'write' ? 'FILE' : 'EDIT';
             emit(`Overwrite check ${call.path}`, 'done', { detail: `기존 코드 ${Math.round(kept * 100)}% 만 남음` });
@@ -294,7 +311,7 @@ export async function executeTool(call: ToolCall, host: ToolHost, diffProvider: 
         diffProvider.put(id, before ?? '');
         await writeDocument(uri, after);
         emit(title, 'done', { diff: { path: call.path, ...stats }, detail: id });
-        return `[${title}] 완료 (+${stats.added} −${stats.removed})${warn}`;
+        return `[${title}] 완료 (+${stats.added} −${stats.removed})${warn}${styleNote}`;
       }
 
       case 'run': {

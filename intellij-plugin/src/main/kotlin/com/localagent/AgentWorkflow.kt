@@ -2,6 +2,16 @@ package com.localagent
 
 /** No IDE dependencies: intent detection and installation approval policy. */
 object AgentWorkflow {
+    /** 할 일을 말로만 예고하고(도구 블록 없이) 끝낸 응답인지: "파일을 작성하겠습니다", "이제 수정합니다" 등 */
+    fun announcesAction(text: String): Boolean {
+        val tail = text.trim().lines().filter { it.isNotBlank() }.takeLast(3).joinToString(" ")
+        if (tail.isEmpty() || tail.length > 600) return false
+        val verb = Regex("(하겠습니다|할게요|할께요|하겠어요|진행합니다|시작합니다|작성합니다|생성합니다|만듭니다|수정합니다|추가합니다|적용합니다|실행합니다|드리겠습니다)\\s*[.!:]?\\s*$")
+        val what = Regex("(FILE|EDIT|RUN|파일|코드|스크립트|작성|생성|수정|추가|구현|만들|저장|실행|설치)")
+        val ask = Regex("(할까요|원하시나요|알려 ?주세요|선택해|확인해 ?주세요)\\s*\\??\\s*$")
+        return verb.containsMatchIn(tail) && what.containsMatchIn(tail) && !ask.containsMatchIn(tail)
+    }
+
     /** 두 응답이 사실상 같은지 (반복 루프 감지): 공백 무시 동일 또는 줄 집합 90% 이상 일치 */
     fun similar(a: String, b: String): Boolean {
         fun norm(s: String) = s.replace(Regex("\\s+"), " ").trim().take(4000)

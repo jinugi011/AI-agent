@@ -58,3 +58,12 @@ export function similar(a: string, b: string): boolean {
   const common = lb.filter((l) => la.has(l)).length;
   return common / Math.max(la.size, lb.length) >= 0.9;
 }
+
+/** 할 일을 말로만 예고하고(도구 블록 없이) 끝낸 응답인지: "파일을 작성하겠습니다", "이제 수정합니다" 등 */
+export function announcesAction(text: string): boolean {
+  const tail = text.trim().split('\n').filter((l) => l.trim()).slice(-3).join(' ');
+  if (!tail || tail.length > 600) return false;
+  const verb = /(하겠습니다|할게요|할께요|하겠어요|진행합니다|시작합니다|작성합니다|생성합니다|만듭니다|수정합니다|추가합니다|적용합니다|실행합니다|드리겠습니다)\s*[.!:]?\s*$/;
+  const what = /(FILE|EDIT|RUN|파일|코드|스크립트|작성|생성|수정|추가|구현|만들|저장|실행|설치)/;
+  return verb.test(tail) && what.test(tail) && !/(할까요|원하시나요|알려 ?주세요|선택해|확인해 ?주세요)\s*\??\s*$/.test(tail);
+}

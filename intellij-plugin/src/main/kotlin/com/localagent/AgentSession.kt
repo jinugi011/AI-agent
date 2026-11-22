@@ -348,6 +348,7 @@ $tree"""
             var lastFailed = false
             var thoughtAfterFail = 0
             var loopHits = 0
+            var announced = 0
             var temperature = s.temperature
 
             for (step in 0 until maxSteps) {
@@ -402,6 +403,15 @@ $tree"""
                 temperature = s.temperature
 
                 var calls = Protocol.parseToolCalls(text)
+                if (calls.isEmpty() && AgentWorkflow.announcesAction(text) && announced < 2 && step < maxSteps - 1) {
+                    // "파일을 작성하겠습니다"처럼 말만 하고 도구 블록 없이 끝낸 경우 → 끝내지 말고 바로 실행하게 한다
+                    announced++
+                    log.line("[실행 독촉] 할 일을 말만 하고 도구 블록이 없음 → 지금 도구로 실행하도록 요청")
+                    synchronized(history) { history += ChatMessage("user", "[실행 독촉] 방금 \"~하겠습니다\"라고만 하고 도구 블록이 없어 아무것도 실행되지 않았습니다. " +
+                        "설명 없이 지금 바로 해당 도구 블록(FILE/EDIT/RUN 등)을 쓰세요. 파일 내용은 <<<FILE 경로 … FILE>>> 안에 전부 넣으세요.") }
+                    lastFailed = true
+                    continue
+                }
                 if (calls.isEmpty()) {
                     val nudge = if (step < maxSteps - 1) finishGate(checkpoint, gate, s.verifyBeforeFinish || effectiveDebug || harness || creating, repair) else ""
                     if (nudge.isNotEmpty()) {
