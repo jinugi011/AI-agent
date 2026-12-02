@@ -295,8 +295,10 @@
     busy = b;
     wizardForm.querySelectorAll('input, textarea, select, button').forEach((field) => { /** @type {HTMLInputElement} */ (field).disabled = b; });
     stopBtn.hidden = !b;
-    sendBtn.toggleAttribute('disabled', b);
-    $('hint').textContent = b ? '작업 중… (중단 가능)' : '';
+    // 작업 중에도 입력 가능: 보내면 '끼어들기' — 지금 단계를 끊고 최우선 지시로 반영 (멈춘 RUN 도 풀림)
+    sendBtn.textContent = b ? '⚡ 끼어들기' : '보내기';
+    sendBtn.title = b ? '지금 하던 일(모델 응답·실행 중인 명령)을 끊고 이 지시를 최우선으로 반영한 뒤 이어서 진행합니다' : '';
+    $('hint').textContent = b ? '작업 중… 입력 후 Enter = ⚡ 끼어들기(최우선 지시) · 중단 = 작업 멈춤' : '';
   }
 
   // ---- 상태 / 설정 카드 ---------------------------------------------------------
@@ -410,7 +412,7 @@
       case 'status': return renderStatus(m);
       case 'user': {
         const files = (m.attachments || []).map((n) => `<span class="att-tag">📎 ${esc(n)}</span>`).join('');
-        add(div('msg user', markdown(m.text) + (files ? `<div class="att-tags">${files}</div>` : '')));
+        add(div(m.interject ? 'msg user interject' : 'msg user', markdown(m.text) + (files ? `<div class="att-tags">${files}</div>` : '')));
         log.scrollTop = log.scrollHeight;
         return;
       }
@@ -699,7 +701,13 @@
   // ---- 입력 ---------------------------------------------------------------------
   function send() {
     const text = input.value.trim();
-    if (busy) return;
+    if (busy) {
+      if (!text) return;
+      vscode.postMessage({ type: 'interject', text });
+      input.value = '';
+      autosize();
+      return;
+    }
     const ready = [...atts.values()].filter((a) => a.status === 'ready' && a.id);
     if (!text && !ready.length) return;
     if ([...atts.values()].some((a) => a.status === 'uploading')) {

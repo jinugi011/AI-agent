@@ -87,6 +87,10 @@ class AgentSession(
     private val alwaysAllowed = mutableSetOf<String>()
     private val indexDenied = mutableSetOf<String>() // 이번 세션에서 분석을 거절한 폴더
     private val cancelled = AtomicBoolean(false)
+    /** 지금 단계(모델 생성 · 도구 실행)만 끊는 신호 — 끼어들기 때 사용, 작업 전체는 계속 */
+    private val stepCancelled = AtomicBoolean(false)
+    /** 작업 도중 사용자가 끼워 넣은 메시지 (다음 단계 맨 앞에 최우선 지시로 들어감) */
+    private val interjections = java.util.concurrent.ConcurrentLinkedQueue<String>()
     private val streamHandle = AtomicReference<InputStream?>(null)
     @Volatile private var runningProcess: Process? = null
     @Volatile var running = false
@@ -161,8 +165,23 @@ class AgentSession(
         if (!running) return
         cancelled.set(true)
         runCatching { streamHandle.get()?.close() }
-        runningProcess?.destroyForcibly()
+        runningProcess?.let { p -> Thread { RunKit.killTree(p) }.start() }
     }
+
+    /** 작업 중 끼어들기: 지금 하던 생성/도구 실행(멈춘 RUN 포함)을 끊고, 이 메시지를 최우선 지시로 넣어 이어서 진행 */
+    fun interject(text: String): Boolean {
+        val t = text.trim()
+        if (!running || t.isEmpty()) return false
+        interjections += t
+        log.line("[끼어들기] ${t.take(300)} → 지금 단계를 끊고 최우선으로 반영", "head")
+        stepCancelled.set(true)
+        runCatching { streamHandle.get()?.close() }
+        runningProcess?.let { p -> Thread { RunKit.killTree(p) }.start() }
+        return true
+    }
+
+    /** 작업이 끝날 때까지 반영되지 못한 끼어들기 (새 요청으로 처리) */
+    fun drainInterjections(): List<String> = generateSequence { interjections.poll() }.toList()
 
     private fun approve(kind: String, title: String, detail: String): Boolean {
         val s = AgentSettings.current
@@ -181,7 +200,7 @@ class AgentSession(
         override val repoName = this@AgentSession.repoName
         override val checkpoint = checkpoint
         override val originals = this@AgentSession.originals
-        override fun isCancelled() = cancelled.get()
+        override fun isCancelled() = cancelled.get() || stepCancelled.get()
         override fun approve(kind: String, title: String, detail: String) = (autoApprove && kind != "install") || this@AgentSession.approve(kind, title, detail)
         private var lastDetail: Any? = null
         override fun emit(event: Map<String, Any?>) {
@@ -485,10 +504,20 @@ $tree"""
 
             Timeouts.refresh()
             var step = -1
+            var interrupted = "" // 끼어들기로 끊은 것 (다음 지시에 표시)
             while (++step < limit) {
                 directionState.step = step + 1
                 directionState.maxSteps = limit
                 if (cancelled.get()) break
+                // 단계마다 '단계 중단' 신호를 새로: 끼어들기는 이 단계만 끊고 작업은 이어 간다
+                stepCancelled.set(false)
+                if (interjections.isNotEmpty()) {
+                    val msg = RunKit.interjectionMessage(drainInterjections(), interrupted)
+                    synchronized(history) { history += ChatMessage("user", msg) }
+                    gate.request = (gate.request + "\n(추가 지시) " + (msg.lines().getOrNull(1) ?: "")).takeLast(1500)
+                    emit(mapOf("type" to "notice", "level" to "info", "text" to "⚡ 끼어들기 반영${if (interrupted.isNotEmpty()) " ($interrupted 끊음)" else ""} — 최우선으로 처리합니다"))
+                    interrupted = ""
+                }
                 val turnMin = Timeouts.current().turnMinutes
                 if (turnMin > 0 && System.currentTimeMillis() - started > turnMin * 60_000L) {
                     emit(mapOf("type" to "notice", "level" to "warn", "text" to "요청 시간 제한(${turnMin}분)에 도달해 멈췄습니다. \"계속\"이라고 입력하면 이어서 진행합니다. (/timeout 으로 변경)"))
@@ -513,7 +542,7 @@ $tree"""
                 var attempt = 0
                 while (gen == null) {
                     try {
-                        gen = Clients.stream(messages, maxTok, temperature, streamHandle, { cancelled.get() },
+                        gen = Clients.stream(messages, maxTok, temperature, streamHandle, { cancelled.get() || stepCancelled.get() },
                             think = think, thinkBudget = if (step == 0) thinkBudget else minOf(800, thinkBudget),
                             presencePenalty = if (loopHits > 0) 0.8 else null) { tok ->
                             raw.append(tok)
@@ -525,6 +554,7 @@ $tree"""
                             }
                         }
                     } catch (e: Exception) {
+                        if (stepCancelled.get() && !cancelled.get()) break // 끼어들기 → 이 응답은 버리고 다음 단계에서 반영
                         if (cancelled.get() || attempt >= tmo.retries || !Timeouts.retryable(e)) {
                             if (!cancelled.get() && Timeouts.retryable(e))
                                 throw RuntimeException("${e.message} — 자동 재시도 ${tmo.retries}회도 실패했습니다. \"계속\"이라고 입력하면 이어서 진행합니다. (시간 제한: /timeout 또는 웹 관리 페이지 → 서버 설정 → 시간 제한 · 세션)", e)
@@ -540,7 +570,13 @@ $tree"""
                         if (cancelled.get()) throw e
                     }
                 }
-                val (text, stats) = gen!!
+                if (gen == null || (stepCancelled.get() && !cancelled.get())) {
+                    interrupted = "모델 응답 생성 중"
+                    emit(mapOf("type" to "assistant-end", "id" to id, "stats" to "끼어들기로 중단"))
+                    log.line("\n[끼어들기] 생성 중인 응답을 버리고 새 지시를 반영합니다")
+                    continue
+                }
+                val (text, stats) = gen
                 emit(mapOf("type" to "assistant-end", "id" to id,
                     "stats" to stats?.let { "${it.completionTokens} tok · ${"%.1f".format(it.tokensPerSecond)} tok/s" }))
                 synchronized(history) { history += ChatMessage("assistant", text) }
@@ -602,6 +638,7 @@ $tree"""
                     lastFailed = true
                     continue
                 }
+                if (calls.isEmpty() && interjections.isNotEmpty()) continue // 끝내기 직전 끼어들기 → 반영하고 계속
                 if (calls.isEmpty()) {
                     val nudge = if (step < limit - 1) finishGate(checkpoint, gate, s.verifyBeforeFinish || effectiveDebug || harness || creating, repair) else ""
                     if (nudge.isNotEmpty()) {
@@ -628,8 +665,10 @@ $tree"""
                 log.line("[도구 계획] " + calls.joinToString(" | ") { Protocol.describeCall(it) } +
                     if (deferred > 0) "  (+수정/실행 ${deferred}개 보류: 조회 결과 확인 후 재요청)" else "", "tool")
                 val results = mutableListOf<String>()
-                for (call in calls) {
+                var skipped = 0
+                for ((ci, call) in calls.withIndex()) {
                     if (cancelled.get()) break
+                    if (stepCancelled.get()) { skipped = calls.size - ci; break }
                     val t0 = System.currentTimeMillis()
                     log.line("▶ " + Protocol.describeCall(call), "tool")
                     val key = if (call.readOnly && call !is ToolCall.Check) Protocol.describeCall(call) else ""
@@ -708,6 +747,10 @@ $tree"""
                     log.line(indent(result, if (call is ToolCall.Read) 3 else 40) + "\n    (${"%.1f".format((System.currentTimeMillis() - t0) / 1000.0)}s)", if (failed) "error" else "result")
                 }
                 if (truncNote.isNotEmpty()) results += truncNote
+                if (stepCancelled.get() && !cancelled.get()) {
+                    interrupted = "도구 실행 중"
+                    results += "(사용자 끼어들기로 실행 중이던 도구를 끊었습니다${if (skipped > 0) " · 남은 도구 ${skipped}개는 실행하지 않음" else ""})"
+                }
                 if (deferred > 0) results += "(주의: 같은 응답의 수정/실행 도구 ${deferred}개는 실행하지 않았습니다. 위 조회 결과를 확인한 뒤 필요한 수정만 다시 요청하세요.)"
                 if (imgDeferred > 0) results += "(주의: 그림은 한 번에 최대 ${MAX_IMAGES_PER_STEP}장만 만듭니다. 남은 IMAGE ${imgDeferred}개는 실행하지 않았습니다. 필요한 것만 다음 응답에서 다시 요청하세요.)"
                 // 실행으로 확인했는지 · CHECK 결과 기록

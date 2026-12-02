@@ -9,6 +9,7 @@ import { DEBUG_RULES } from './debugkit';
 import { runCheck } from './debugRunner';
 import { Checkpoint, cleanRel, executeTool, findUsages, loadLocalRules, OriginalContentProvider, preflightWrite, readText, resolveInRoot, saveLocalRule, ToolHost, UiEvent } from './tools';
 import { changedDefinitions, impactNote } from './impact';
+import { interjectionMessage } from './runkit';
 
 export type AgentEvent =
   | UiEvent
@@ -178,6 +179,10 @@ function editorBlock(editor: EditorContext): string {
 export class AgentSession {
   private history: ChatMessage[] = [];
   private abort?: AbortController;
+  /** 작업 도중 사용자가 끼워 넣은 메시지 (다음 단계 맨 앞에 최우선 지시로 들어감) */
+  private interjections: string[] = [];
+  /** 지금 단계(모델 생성 · 도구 실행)만 끊는 신호 — 끼어들기 때 사용, 작업 전체는 계속 */
+  private stepAbort?: AbortController;
   private approvalsAlways = new Set<ApprovalKind>();
   lastCheckpoint?: Checkpoint;
   repoName = '';
@@ -251,6 +256,20 @@ export class AgentSession {
 
   stop() {
     this.abort?.abort();
+  }
+
+  /** 작업 중 끼어들기: 지금 하던 생성/도구 실행(멈춘 RUN 포함)을 끊고, 이 메시지를 최우선 지시로 넣어 이어서 진행 */
+  interject(text: string): boolean {
+    if (!this.abort || !text.trim()) return false;
+    this.interjections.push(text.trim());
+    this.log.line(`[끼어들기] ${text.trim().slice(0, 300)} → 지금 단계를 끊고 최우선으로 반영`, 'head');
+    this.stepAbort?.abort();
+    return true;
+  }
+
+  /** 작업이 끝날 때까지 반영되지 못한 끼어들기 (새 요청으로 처리) */
+  drainInterjections(): string[] {
+    return this.interjections.splice(0);
   }
 
   /** 요청 다듬기: 자연어 요청을 목표·대상·바꿀 내용·지킬 것·영향 확인·완료 조건으로 정리해 돌려준다 (파일은 건드리지 않음) */
@@ -491,8 +510,10 @@ export class AgentSession {
       this.log.line(`[컨텍스트] 선호·제약 ${prefCount}개 · 코딩 방법 ${ctx?.methods ? '있음' : '없음'} · 관련 코드 ${(ctx?.hits ?? []).map((h: any) => h.source).join(', ') || '없음'}`, 'info');
       this.log.line(`[컨텍스트] 현재 파일 ${editor.file ?? '-'}${editor.selectionRange ? ` · 선택 ${editor.selectionRange}` : ''} · 시스템 프롬프트 ${system.length.toLocaleString()}자`, 'info');
       let lastDetail = '';
+      let stepSignal: AbortSignal = abort.signal; // 지금 단계의 신호 (끼어들기 · 중단)
+      let interrupted = '';                        // 끼어들기로 끊은 것 (다음 지시에 표시)
       const host: ToolHost = {
-        root, repoName: this.repoName, signal: abort.signal, checkpoint,
+        root, repoName: this.repoName, get signal() { return stepSignal; }, checkpoint,
         approve: (k, t, d) => this.approve(k, t, d),
         emit: (ev) => {
           // 하네스 등 오래 걸리는 도구의 진행 상황을 콘솔에도 표시
@@ -585,6 +606,16 @@ export class AgentSession {
           break;
         }
         steps = step + 1;
+        // 단계마다 새 '단계 중단' 신호: 끼어들기는 이 단계만 끊고 작업은 이어 간다
+        const stepCtl = (this.stepAbort = new AbortController());
+        stepSignal = AbortSignal.any([abort.signal, stepCtl.signal]);
+        if (this.interjections.length) {
+          const msg = interjectionMessage(this.interjections.splice(0), interrupted);
+          this.history.push({ role: 'user', content: msg });
+          gate.request = `${gate.request}\n(추가 지시) ${msg.split('\n')[1] ?? ''}`.slice(-1500);
+          this.emit({ type: 'notice', level: 'info', text: `⚡ 끼어들기 반영${interrupted ? ` (${interrupted} 끊음)` : ''} — 최우선으로 처리합니다` });
+          interrupted = '';
+        }
         const id = `a${Date.now()}`;
         this.emit({ type: 'assistant-start', id });
         let raw = '';
@@ -603,7 +634,7 @@ export class AgentSession {
           try {
             gen = await engine.stream(
           messages,
-          { maxTokens: maxTok, temperature, signal: abort.signal,
+          { maxTokens: maxTok, temperature, signal: stepSignal,
             // 반복 루프에 빠졌으면 이번 단계만 반복 벌점
             ...(loopHits ? { presencePenalty: 0.8 } : {}),
             // 첫 단계: 요청을 대상·결과·완료 조건으로 정리하고 계획 · 실패 직후: 원인을 다시 생각 (실패 때는 짧게)
@@ -619,6 +650,7 @@ export class AgentSession {
           },
             );
           } catch (e: any) {
+            if (stepCtl.signal.aborted && !abort.signal.aborted) break; // 끼어들기 → 이 응답은 버리고 다음 단계에서 반영
             if (abort.signal.aborted || attempt >= tmo.retries || !retryableError(e)) {
               if (!abort.signal.aborted && retryableError(e)) {
                 throw new Error(`${e?.message ?? e} — 자동 재시도 ${tmo.retries}회도 실패했습니다. "계속"이라고 입력하면 이어서 진행합니다. ` +
@@ -634,6 +666,12 @@ export class AgentSession {
             await new Promise((r) => setTimeout(r, wait));
             if (abort.signal.aborted) throw e;
           }
+        }
+        if (!gen) {
+          interrupted = '모델 응답 생성 중';
+          this.emit({ type: 'assistant-end', id, stats: '끼어들기로 중단' });
+          this.log.line('\n[끼어들기] 생성 중인 응답을 버리고 새 지시를 반영합니다', 'info');
+          continue;
         }
         const { text, stats } = gen;
         this.emit({ type: 'assistant-end', id, stats: stats ? `${stats.completion_tokens} tok · ${stats.tokens_per_second.toFixed(1)} tok/s` : undefined });
@@ -695,6 +733,7 @@ export class AgentSession {
           lastFailed = true;
           continue;
         }
+        if (calls.length === 0 && this.interjections.length) continue; // 끝내기 직전 끼어들기 → 반영하고 계속
         if (calls.length === 0) {
           const nudge = step < limit - 1 ? await this.finishGate(root, checkpoint, gate, verify, !!opts.debug) : '';
           if (nudge) {
@@ -721,8 +760,10 @@ export class AgentSession {
         if (deferred) calls = calls.slice(0, firstAction);
         this.log.line(`[도구 계획] ${calls.map(describeCall).join(' | ')}${deferred ? `  (+수정/실행 ${deferred}개 보류: 조회 결과 확인 후 재요청)` : ''}`, 'tool');
         const results: string[] = [];
-        for (const call of calls) {
+        let skipped = 0;
+        for (const [ci, call] of calls.entries()) {
           if (abort.signal.aborted) break;
+          if (stepCtl.signal.aborted) { skipped = calls.length - ci; break; }
           const t0 = Date.now();
           this.log.line(`▶ ${describeCall(call)}`, 'tool');
           lastDetail = '';
@@ -802,6 +843,10 @@ export class AgentSession {
           this.log.line(`${indent(result, call.kind === 'read' ? 3 : 40)}\n    (${((Date.now() - t0) / 1000).toFixed(1)}s)`, failed ? 'error' : 'result');
         }
         if (truncNote) results.push(truncNote);
+        if (stepCtl.signal.aborted && !abort.signal.aborted) {
+          interrupted = '도구 실행 중';
+          results.push(`(사용자 끼어들기로 실행 중이던 도구를 끊었습니다${skipped ? ` · 남은 도구 ${skipped}개는 실행하지 않음` : ''})`);
+        }
         if (deferred) {
           results.push(`(주의: 같은 응답의 수정/실행 도구 ${deferred}개는 실행하지 않았습니다. 위 조회 결과를 확인한 뒤 필요한 수정만 다시 요청하세요.)`);
         }
@@ -876,6 +921,7 @@ export class AgentSession {
       this.lastRun = { summary: finalText, steps, durationSec, outcome, toolLogs, testResults };
       this.log.line(`━━━━━━━━ ${outcome} · ${steps}단계 · 변경 파일 ${checkpoint.originals.size}개 · ${durationSec.toFixed(1)}s ━━━━━━━━\n`, outcome === '오류' ? 'error' : 'head');
       this.abort = undefined;
+      this.stepAbort = undefined;
       this.emit({ type: 'turn-end', changedFiles: checkpoint.originals.size });
       // 원격: 이번 요청의 작업 로그를 서버에 남긴다 (다른 PC 에서 생긴 문제를 서버에서 바로 확인)
       const turnLog = this.log.takeTurn?.() ?? '';

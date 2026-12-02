@@ -79,7 +79,9 @@ class SwingChatView(private val send: (String) -> Unit) {
         lineWrap = true; wrapStyleWord = true
         emptyText.text = "요청을 입력하세요 (Enter 보내기 · Shift+Enter 줄바꿈 · /help)"
     }
-    private val sendBtn = JButton("보내기")
+    private val sendLabel = "보내기"
+    private val sendBtn = JButton(sendLabel)
+    @Volatile private var busy = false
     private val workMode = javax.swing.JComboBox(arrayOf("일반 코딩", "코드·프로젝트 질문", "자연어 하네스", "LangChain 구현", "LangChain 하네스", "오류 메시지 수정")).apply { toolTipText = "작업 방식" }
     private val stopBtn = JButton("중단").apply { isEnabled = false }
     private val assistants = HashMap<String, Pair<JEditorPane, StringBuilder>>()
@@ -152,6 +154,12 @@ class SwingChatView(private val send: (String) -> Unit) {
 
     private fun submit() {
         val text = input.text.trim()
+        if (busy) { // 작업 중: 끼어들기 (지금 단계를 끊고 최우선 지시로 반영)
+            if (text.isEmpty()) return
+            input.text = ""
+            msg("interject", "text" to text)
+            return
+        }
         if (text.isEmpty() && pendingAtts.isEmpty()) return
         input.text = ""
         val prefix = if (text.startsWith("/")) "" else listOf("", "/ask ", "/harness ", "/langchain ", "/langchain 하네스 ", "[오류 수정 요청]\n오류 메시지:\n")[workMode.selectedIndex]
@@ -215,7 +223,13 @@ class SwingChatView(private val send: (String) -> Unit) {
                 val color = when (s("level")) { "error" -> "#d32f2f"; "warn" -> "#ef6c00"; else -> "gray" }
                 add(html("<div style='border-left:3px solid $color;padding-left:6px'>${md(s("text"))}</div>"))
             }
-            "busy" -> { val b = m["busy"] == true; stopBtn.isEnabled = b; sendBtn.isEnabled = !b }
+            "busy" -> {
+                val b = m["busy"] == true
+                busy = b
+                stopBtn.isEnabled = b
+                sendBtn.text = if (b) "⚡ 끼어들기" else sendLabel
+                sendBtn.toolTipText = if (b) "지금 하던 일(모델 응답·실행 중인 명령)을 끊고 이 지시를 최우선으로 반영한 뒤 이어서 진행" else null
+            }
             "directionData" -> showDirectionModal(m["data"] as? Map<*, *>)
             "cleared" -> { list.removeAll(); assistants.clear(); tools.clear(); list.revalidate(); list.repaint() }
         }

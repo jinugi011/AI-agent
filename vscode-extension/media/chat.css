@@ -339,3 +339,6 @@ body.dragging #composer { outline: 2px dashed var(--vscode-focusBorder); outline
 .dir-simple-list { margin: 4px 0 0; padding-left: 18px; font-size: 11px; display: flex; flex-direction: column; gap: 3px; }
 .dir-empty-box { padding: 8px 10px; border-radius: 6px; border: 1px dashed var(--border); font-size: 11px; line-height: 1.5; }
 .dir-empty-box p { margin: 0 0 4px; }
+
+/* 작업 중 끼어들기 */
+.msg.user.interject { border-left: 3px solid #f59e0b; }

@@ -1,6 +1,7 @@
 /** 도구 실행기: 모델이 요청한 도구를 VS Code 안에서 실행하고, 결과 텍스트를 모델에게 돌려준다. */
 import { ApprovalKind, LocalRule, needsInstallApproval } from './agentWorkflow';
-import { spawn } from 'child_process';
+import { isLongRunning } from './runkit';
+import { runServer, runShell } from './proc';
 import * as path from 'path';
 import { skipUsageFile } from './impact';
 import * as vscode from 'vscode';
@@ -237,40 +238,7 @@ function truncate(s: string, max = MAX_OUT): string {
 }
 
 /** 운영체제에 맞는 셸: Windows → PowerShell(UTF-8 출력), macOS/Linux → 로그인 셸 (PATH 를 제대로 잡기 위해) */
-export function shellCommand(command: string): [string, string[]] {
-  if (process.platform === 'win32') {
-    return ['powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command',
-      `[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; $OutputEncoding=[System.Text.Encoding]::UTF8; ${command}`]];
-  }
-  const sh = require('fs').existsSync('/bin/zsh') ? '/bin/zsh' : process.env.SHELL || '/bin/bash';
-  return [sh, ['-lc', command]];
-}
-
-function runShell(command: string, cwd: string, signal: AbortSignal, timeoutMs = 300_000): Promise<{ code: number | null; output: string }> {
-  return new Promise((resolve) => {
-    const [sh, args] = shellCommand(command);
-    const child = spawn(sh, args, { cwd, env: { ...process.env, CI: '1', FORCE_COLOR: '0' }, windowsHide: true });
-    let output = '';
-    const onData = (d: Buffer) => {
-      output += d.toString();
-      if (output.length > 200_000) output = output.slice(-100_000);
-    };
-    child.stdout.on('data', onData);
-    child.stderr.on('data', onData);
-    const kill = () => child.kill('SIGTERM');
-    const timer = setTimeout(() => {
-      output += `\n[시간 초과 ${timeoutMs / 1000}s — 종료됨]`;
-      kill();
-    }, timeoutMs);
-    signal.addEventListener('abort', kill, { once: true });
-    child.on('close', (code) => {
-      clearTimeout(timer);
-      signal.removeEventListener('abort', kill);
-      resolve({ code, output });
-    });
-    child.on('error', (err) => resolve({ code: -1, output: String(err) }));
-  });
-}
+export { shellCommand, stopAllServers, runningServers } from './proc';
 
 let seq = 0;
 
@@ -478,6 +446,11 @@ export async function executeTool(call: ToolCall, host: ToolHost, diffProvider: 
           return `[RUN ${call.command}] 사용자가 실행을 거부했습니다. 다른 방법을 제안하거나 이유를 물어보세요.`;
         }
         emit(title, 'running');
+        if (isLongRunning(call.command)) {
+          const r = await runServer(call.command, host.root.fsPath, host.signal, (d) => emit(title, 'running', { detail: d }));
+          emit(title, r.ok ? 'done' : 'error', { detail: r.text.slice(-3000) });
+          return truncate(r.text);
+        }
         const res = await runShell(call.command, host.root.fsPath, host.signal);
         const out = truncate(res.output.trim());
         emit(title, res.code === 0 ? 'done' : 'error', { detail: `exit ${res.code}\n${out.slice(-3000)}` });

@@ -313,6 +313,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         return this.uploadAttachment(String(m.key), String(m.name), String(m.data ?? ''));
       case 'attachUris':
         return this.attachUris(Array.isArray(m.uris) ? m.uris.map(String) : []);
+      case 'interject':
+        return this.interject(String(m.text ?? ''));
       case 'stop':
         this.workflowAbort?.abort();
         return this.session.stop();
@@ -578,6 +580,19 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       }
     }
     await this.session.send(text, this.editorContext(extraEditor), atts);
+    // 작업이 끝날 무렵 들어와 반영되지 못한 끼어들기 → 새 요청으로 이어서 처리
+    const left = this.session.drainInterjections();
+    if (left.length) await this.handleInput(left.join('\n\n'));
+  }
+
+  /** 작업 중 끼어들기 (실행 중이 아니면 일반 요청으로) */
+  private interject(text: string) {
+    const t = text.trim();
+    if (!t) return;
+    if (!this.session.running) return this.handleInput(t);
+    if (this.workflowAbort) return this.post({ type: 'notice', level: 'warn', text: '워크플로 실행 중에는 끼어들 수 없습니다. 중단한 뒤 보내 주세요.' });
+    this.post({ type: 'user', text: `⚡ ${t}`, interject: true });
+    this.session.interject(t);
   }
 
   private async loadLocalDocRefs(root: vscode.Uri, docRefs: string[]): Promise<{

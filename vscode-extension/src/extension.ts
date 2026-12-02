@@ -7,7 +7,7 @@ import { OutputAgentLog } from './agentLog';
 import { syncPendingProjects } from './remoteIndex';
 import { ChatViewProvider } from './chatView';
 import { backend, getDefaultServer, initClients, isRemote, SECRET_CF_ID, SECRET_CF_SECRET, SECRET_TOKEN, serverUrl, setDefaultServer, setSecret } from './clients';
-import { OriginalContentProvider } from './tools';
+import { OriginalContentProvider, stopAllServers } from './tools';
 
 let backendProc: ChildProcess | undefined;
 let output: vscode.OutputChannel;
@@ -203,5 +203,6 @@ export async function activate(ctx: vscode.ExtensionContext) {
 }
 
 export function deactivate() {
+  stopAllServers(); // RUN 으로 백그라운드에 띄운 서버 정리
   backendProc?.kill('SIGTERM'); // 확장이 직접 띄운 백엔드만 종료
 }

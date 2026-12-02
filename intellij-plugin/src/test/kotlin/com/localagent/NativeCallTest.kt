@@ -140,3 +140,36 @@ class NoteFailureTest {
         org.junit.Assert.assertEquals(12, list.size)
     }
 }
+
+class RunKitTest {
+    @org.junit.Test
+    fun detectsServersReadyFailAndInterjection() {
+        for (c in listOf("cd backend && ./gradlew bootRun", "mvn spring-boot:run", "npm run dev", "uvicorn app.main:app --reload", "python manage.py runserver", "docker compose up", "java -jar build/libs/app.jar", "gradlew.bat bootRun"))
+            org.junit.Assert.assertTrue(c, RunKit.isLongRunning(c))
+        for (c in listOf("./gradlew build", "./gradlew test", "npm run build", "npm test", "npm install", "docker compose up -d", "npm run dev &"))
+            org.junit.Assert.assertFalse(c, RunKit.isLongRunning(c))
+        org.junit.Assert.assertEquals("ready", RunKit.serverState("Started ShopApplication in 4.512 seconds (process running for 5.1)"))
+        org.junit.Assert.assertEquals("failed", RunKit.serverState("APPLICATION FAILED TO START"))
+        org.junit.Assert.assertEquals("starting", RunKit.serverState("> Task :compileJava"))
+        org.junit.Assert.assertEquals("http://localhost:8080", RunKit.serverUrl("Tomcat started on port 8080 (http)"))
+        org.junit.Assert.assertTrue(RunKit.interjectionMessage(listOf("포트를 8081 로 바꿔"), "도구 실행 중").startsWith("[사용자 끼어들기 — 최우선] (도구 실행 중)\n포트를 8081 로 바꿔"))
+    }
+
+    @org.junit.Test
+    fun serverReturnsWhenReadyAndKeepsRunning() {
+        if (System.getProperty("os.name").lowercase().contains("win")) return
+        val dir = java.nio.file.Files.createTempDirectory("runkit")
+        val cmd = "node -e \"setTimeout(()=>console.log('Tomcat started on port 18998 (http)'),500); setInterval(()=>{},1000)\""
+        val t0 = System.currentTimeMillis()
+        val (ok, text) = RunKit.runServer(cmd, Shell.command(cmd), dir, { false }, {}, 20)
+        org.junit.Assert.assertTrue(text, ok && text.contains("서버 시작됨") && text.contains("http://localhost:18998"))
+        org.junit.Assert.assertTrue(System.currentTimeMillis() - t0 < 6000)
+        org.junit.Assert.assertEquals(1, RunKit.runningServers().size)
+        RunKit.stopAllServers()
+        var interrupted = false
+        Thread { Thread.sleep(700); interrupted = true }.start()
+        val (_, waiting) = RunKit.runServer("node -e \"setInterval(()=>console.log('compiling...'),200)\"", Shell.command("node -e \"setInterval(()=>console.log('compiling...'),200)\""), dir, { interrupted }, {}, 20)
+        org.junit.Assert.assertTrue(waiting.contains("기다림을 멈춤"))
+        RunKit.stopAllServers()
+    }
+}

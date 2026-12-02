@@ -130,6 +130,7 @@ class ChatPanel(private val project: Project) : Disposable {
     }
 
     override fun dispose() {
+        RunKit.stopAllServers() // RUN 으로 백그라운드에 띄운 서버 정리
         workflowCancelled.set(true)
         remoteInbox?.close()
         instances.remove(project, this)
@@ -432,6 +433,7 @@ class ChatPanel(private val project: Project) : Disposable {
                     }
                 }
             }
+            "interject" -> interject(s("text"))
             "stop" -> { workflowCancelled.set(true); session.stop() }
             "hello" -> postPrefs()
             "refine" -> { val t = s("text"); pooled { refine(t) } }
@@ -749,7 +751,22 @@ class ChatPanel(private val project: Project) : Disposable {
             return
         }
         val ctx = editorContext()
-        pooled { session.send(text, ctx, atts) }
+        pooled {
+            session.send(text, ctx, atts)
+            // 작업이 끝날 무렵 들어와 반영되지 못한 끼어들기 → 새 요청으로 이어서 처리
+            val left = session.drainInterjections()
+            if (left.isNotEmpty()) ApplicationManager.getApplication().invokeLater { handleInput(left.joinToString("\n\n")) }
+        }
+    }
+
+    /** 작업 중 끼어들기 (실행 중이 아니면 일반 요청으로) */
+    private fun interject(text: String) {
+        val t = text.trim()
+        if (t.isEmpty()) return
+        if (workflowRunning.get()) return notice("워크플로 실행 중에는 끼어들 수 없습니다. 중단한 뒤 보내 주세요.")
+        if (!session.running) return handleInput(t)
+        post(mapOf("type" to "user", "text" to "⚡ $t", "interject" to true))
+        session.interject(t)
     }
 
     private fun loadLocalDocRefs(root: Path, docRefs: List<String>): Pair<String, List<Map<String, Any>>> {

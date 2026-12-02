@@ -287,7 +287,7 @@ fun runProcess(cmd: List<String>, cwd: Path, host: ToolHost, timeoutSec: Long = 
     val deadline = System.currentTimeMillis() + timeoutSec * 1000
     while (!p.waitFor(200, TimeUnit.MILLISECONDS)) {
         if (host.isCancelled() || System.currentTimeMillis() > deadline) {
-            p.destroyForcibly()
+            RunKit.killTree(p) // 셸 아래 gradle·java 같은 자식까지 종료 (안 그러면 출력 통로를 붙잡고 멈춤)
             synchronized(out) { out.appendLine(if (host.isCancelled()) "[중단됨]" else "[시간 초과 ${timeoutSec}s — 종료됨]") }
             break
         }
@@ -435,6 +435,12 @@ fun executeTool(call: ToolCall, host: ToolHost): String {
                     return "[RUN ${call.command}] 사용자가 실행을 거부했습니다. 다른 방법을 제안하거나 이유를 물어보세요."
                 }
                 emit(title, "running")
+                if (RunKit.isLongRunning(call.command)) {
+                    // 서버·개발 서버(bootRun, npm run dev …): 끝나기를 기다리지 않고 준비 완료/실패가 보이면 바로 돌아온다
+                    val (ok, text) = RunKit.runServer(call.command, Shell.command(call.command), host.root, { host.isCancelled() }, { d -> emit(title, "running", d) })
+                    emit(title, if (ok) "done" else "error", text.takeLast(3000))
+                    return truncate(text)
+                }
                 val (code, out) = runProcess(Shell.command(call.command), host.root, host)
                 val t = truncate(out.trim())
                 emit(title, if (code == 0) "done" else "error", "exit $code\n${t.takeLast(3000)}")
