@@ -19,6 +19,7 @@ import com.intellij.util.ui.UIUtil
 import java.awt.BorderLayout
 import java.awt.Color
 import java.nio.file.Files
+import java.nio.file.Path
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
@@ -47,6 +48,9 @@ private val HELP = """**사용법** — 자연어로 요청하면 됩니다. 예
 - 에이전트도 필요하면 스스로 ANALYZE(프로젝트 분석)를 요청합니다 (승인 창)
 
 **디버깅**
+- `/ask 질문` → 파일을 고치지 않고 코드·프로젝트에 대해 답변 (근거 파일:줄 포함) · 입력창 작업 방식에서 **코드·프로젝트 질문** 선택도 가능
+- `/refine 하고 싶은 일` → 요청을 목표·대상·지킬 것·영향 확인·완료 조건으로 정리해 입력창에 넣어 줌 (입력창의 ✨ 다듬기 버튼과 같음)
+- `/timeout` → 시간 제한 보기·바꾸기 (예: `/timeout idle 300` · `/timeout retry 3` · `/timeout reset`)
 - `/debug 증상` → 재현(실행) → 원인 위치 → 가설 → 임시 로그 → 수정 → 재검증 → 정리 순서로 버그 잡기
   예) `/debug 점프하면 캐릭터가 사라짐` · `/debug` (증상 없이: 실행해서 문제 찾기)
 - `/play [web|python|flutter|godot|unity|cmd] [대상] [초]` → 게임·앱을 실행해 오류·콘솔·리소스 실패·프레임·화면 분석
@@ -120,7 +124,7 @@ class ChatPanel(private val project: Project) : Disposable {
         projectRoot(project)?.let { root ->
             remoteInbox = RemoteWorkInbox(root, { session.running || workflowRunning.get() },
                 { text, cancelled -> askCancellableApproval("run", "웹에서 전달한 원격 작업", "$root\n\n$text", cancelled) != "deny" },
-                { text, harness -> runWorkflowTask(text, harness) },
+                { text, mode, docRefs -> runWorkflowTask(text, mode, false, docRefs) },
                 { if (workflowRunning.get()) { workflowCancelled.set(true); session.stop(); approvals.values.forEach { it.complete("deny") } } }, ::notice)
         }
     }
@@ -135,6 +139,135 @@ class ChatPanel(private val project: Project) : Disposable {
     }
 
     // ---- Kotlin → 웹뷰 -----------------------------------------------------------
+    /** 입력창 설정 (요청 다듬기 방식 · 정밀 모드) */
+    private fun postPrefs() = post(mapOf("type" to "prefs", "refine" to AgentSettings.current.refinePrompt, "thorough" to AgentSettings.current.thorough))
+
+    /** 요청 다듬기: 정리한 요청을 입력창에 돌려준다 (사용자가 고친 뒤 보냄) */
+    private fun refine(text: String) {
+        if (text.isBlank()) return post(mapOf("type" to "refined", "error" to "먼저 하고 싶은 일을 자연어로 적어 주세요."))
+        val ctx = runCatching { editorContext() }.getOrElse { EditorContext() } // editorContext 는 EDT 에서 읽어 옴 (pooled 스레드에서 호출)
+        try {
+            post(mapOf("type" to "refined", "text" to session.refine(text, ctx), "original" to text))
+        } catch (e: Exception) {
+            post(mapOf("type" to "refined", "error" to "요청 정리 실패: ${e.message}"))
+        }
+    }
+
+    /** 현재 프로젝트의 하네스 체크리스트와 코딩 방향성을 모아 모달로 전달한다. */
+    private fun sendDirection() {
+        val root = projectRoot(project)
+        val st = session.directionState
+        val s = AgentSettings.current
+        val data = mutableMapOf<String, Any?>(
+            "mode" to st.mode,
+            "isHarness" to st.isHarness,
+            "running" to st.running,
+            "step" to st.step,
+            "maxSteps" to if (st.goal.isBlank()) s.maxSteps else st.maxSteps,
+            "thorough" to if (st.goal.isBlank()) s.thorough else st.thorough,
+            "autoCheck" to if (st.goal.isBlank()) s.autoCheck else st.autoCheck,
+            "goal" to st.goal,
+            "recentRequests" to st.recentRequests,
+            "repoInfo" to st.repoInfo,
+            "gitBranch" to st.gitBranch,
+            "architecture" to st.architecture,
+            "preferences" to st.preferences,
+            "methods" to st.methods,
+            "filesRead" to st.filesRead,
+            "filesEdited" to st.filesEdited,
+            "pendingImpact" to st.pendingImpact,
+            "gateErrors" to st.gateErrors,
+        )
+        val harnesses = mutableListOf<Map<String, Any>>()
+        if (root != null) {
+            if ((data["repoInfo"] as? String).isNullOrBlank()) data["repoInfo"] = "${RemoteIndex.projectName(root)} · $root"
+
+            fun parseChecklist(relPath: String, text: String, canResume: Boolean): Map<String, Any> {
+                val lines = text.lines()
+                var title = relPath.substringAfterLast('/').replace(Regex("\\.(md|markdown|txt)$", RegexOption.IGNORE_CASE), "")
+                var testCmd = ""
+                var source = ""
+                for (l in lines.take(20)) {
+                    val t = l.trim()
+                    if (t.startsWith("#")) { title = t.trimStart('#').trim().ifBlank { title }; break }
+                }
+                for (l in lines.take(25)) {
+                    if (testCmd.isEmpty()) Regex("(?:테스트\\s*명령|test\\s*command)\\s*[:：]\\s*`?([^`\\n]+)`?", RegexOption.IGNORE_CASE).find(l)?.let { testCmd = it.groupValues[1].trim() }
+                    if (source.isEmpty()) Regex("(?:원본\\s*문서|참고\\s*문서|source)\\s*[:：]\\s*`?([^`\\n]+)`?", RegexOption.IGNORE_CASE).find(l)?.let { source = it.groupValues[1].trim() }
+                }
+                val items = lines.mapNotNull { l ->
+                    Regex("^\\s*[-*]\\s+\\[([ xX])\\]\\s+(.+)$").find(l)?.let { m ->
+                        mapOf("done" to (m.groupValues[1].lowercase() == "x"), "text" to m.groupValues[2].trim())
+                    }
+                }
+                val done = items.count { it["done"] == true }
+                val total = items.size
+                return mapOf(
+                    "path" to relPath, "title" to title, "testCmd" to testCmd, "source" to source,
+                    "done" to done, "total" to total, "percent" to if (total > 0) (done * 100 / total) else 0,
+                    "items" to items.take(30), "canResume" to canResume,
+                )
+            }
+
+            val hDir = root.resolve(".yang/harness")
+            if (Files.isDirectory(hDir)) {
+                runCatching {
+                    Files.list(hDir).use { stream ->
+                        stream.filter { Files.isRegularFile(it) && it.fileName.toString().endsWith(".md", ignoreCase = true) }
+                            .sorted(Comparator.comparingLong<Path> { Files.getLastModifiedTime(it).toMillis() }.reversed())
+                            .limit(12)
+                            .forEach { f ->
+                                val rel = "${HarnessKit.DIR}/${f.fileName}"
+                                runCatching { Files.readString(f) }.getOrNull()?.let { harnesses += parseChecklist(rel, it, true) }
+                            }
+                    }
+                }
+            }
+            val planFile = root.resolve(".yang/project-plan.md")
+            if (Files.isRegularFile(planFile)) {
+                runCatching { Files.readString(planFile) }.getOrNull()?.let { harnesses += parseChecklist(".yang/project-plan.md", it, false) }
+            }
+            val reqFile = root.resolve(".agent/harness/requirements.json")
+            if (Files.isRegularFile(reqFile)) {
+                runCatching {
+                    val arr = JsonParser.parseString(Files.readString(reqFile)).asJsonArray
+                    if (arr.size() > 0) {
+                        val items = arr.take(30).map { el ->
+                            val o = el.asJsonObject
+                            mapOf("done" to false, "text" to "${o.get("id")?.asString ?: "REQ"}: ${o.get("title")?.asString ?: ""}")
+                        }
+                        harnesses += mapOf(
+                            "path" to ".agent/harness/requirements.json", "title" to "서버 하네스 요구사항 (${arr.size()}개)",
+                            "testCmd" to "", "source" to ".agent/harness/tasks.md", "done" to 0, "total" to arr.size(),
+                            "percent" to 0, "items" to items, "canResume" to false,
+                        )
+                    }
+                }
+            }
+            if ((data["architecture"] as? String).isNullOrBlank()) {
+                val localArch = root.resolve(".yang/architecture.md")
+                if (Files.isRegularFile(localArch)) data["architecture"] = runCatching { Files.readString(localArch) }.getOrDefault("")
+            }
+            if ((data["architecture"] as? String).isNullOrBlank() || (data["preferences"] as? String).isNullOrBlank() || (data["methods"] as? String).isNullOrBlank()) {
+                runCatching {
+                    val body = if (Clients.remote) mapOf("query" to "", "project" to RemoteIndex.projectName(root), "attachment_project" to RemoteIndex.projectName(root), "top_k" to 1)
+                    else mapOf("query" to "", "workspace_path" to root.toString(), "attachment_project" to RemoteIndex.projectName(root), "top_k" to 1)
+                    val ctx = Clients.post("/api/context", body, 8)
+                    fun str(k: String) = ctx.get(k)?.takeIf { !it.isJsonNull }?.asString.orEmpty()
+                    if ((data["architecture"] as? String).isNullOrBlank()) data["architecture"] = str("architecture")
+                    if ((data["preferences"] as? String).isNullOrBlank()) data["preferences"] = str("preferences")
+                    if ((data["methods"] as? String).isNullOrBlank()) data["methods"] = str("methods")
+                    ctx.getAsJsonObject("repo")?.let { r ->
+                        val n = r.get("name")?.takeIf { !it.isJsonNull }?.asString.orEmpty()
+                        if (n.isNotBlank()) data["repoInfo"] = "$n · ${r.get("profile")?.takeIf { !it.isJsonNull }?.asString.orEmpty()} · ${r.get("language")?.takeIf { !it.isJsonNull }?.asString.orEmpty()} · $root"
+                    }
+                }
+            }
+        }
+        data["harnesses"] = harnesses
+        post(mapOf("type" to "directionData", "data" to data))
+    }
+
     private fun post(msg: Map<String, Any?>) {
         swing?.let { it.render(msg); return }
         val json = Clients.gson.toJson(msg)
@@ -300,6 +433,9 @@ class ChatPanel(private val project: Project) : Disposable {
                 }
             }
             "stop" -> { workflowCancelled.set(true); session.stop() }
+            "hello" -> postPrefs()
+            "refine" -> { val t = s("text"); pooled { refine(t) } }
+            "getDirection" -> pooled { sendDirection() }
             "new" -> newChat()
             "approval" -> approvals[s("reqId")]?.complete(s("answer"))
             "undo" -> pooled { undo() }
@@ -480,6 +616,35 @@ class ChatPanel(private val project: Project) : Disposable {
                     if (goal.isBlank()) notice("/langchain 원하는 기능 · /langchain 하네스 목표와 완료 조건")
                     else runCatching { runWorkflowTask(goal, harness, generate = true) }.onFailure { notice("워크플로 오류: ${it.message}") }
                 }
+                "/refine", "/다듬기" -> if (arg.isBlank()) notice("/refine 하고 싶은 일 — 예) /refine BIZALERT 등록하면 담당자한테 알림 보내줘 → 정리한 요청을 입력창에 넣어 드립니다")
+                    else { post(mapOf("type" to "refining")); pooled { refine(arg) } }
+                "/timeout", "/시간" -> pooled {
+                    // /timeout · /timeout idle 300 · /timeout reset (IDE 설정에 저장 · -1 = 서버 값)
+                    val st = AgentSettings.current
+                    val parts = arg.split(Regex("\\s+")).filter { it.isNotBlank() }
+                    val k = parts.getOrNull(0); val n = parts.getOrNull(1)?.toIntOrNull()
+                    when {
+                        k == null -> Timeouts.refresh(force = true)
+                        k == "reset" -> { st.timeoutIdle = -1; st.timeoutGeneration = -1; st.timeoutTurnMinutes = -1; st.timeoutRetries = -1; st.timeoutRequest = -1; Timeouts.refresh(force = true) }
+                        n == null || n < 0 -> return@pooled notice("숫자를 입력하세요 — 예) /timeout idle 300 (항목: idle · gen · turn · retry · request · reset)")
+                        k == "idle" -> st.timeoutIdle = maxOf(20, n)
+                        k == "gen" -> st.timeoutGeneration = n
+                        k == "turn" -> st.timeoutTurnMinutes = n
+                        k == "retry" -> st.timeoutRetries = minOf(5, n)
+                        k == "request" -> st.timeoutRequest = maxOf(5, n)
+                        else -> return@pooled notice("알 수 없는 항목: $k (idle · gen · turn · retry · request · reset)")
+                    }
+                    val t = Timeouts.current()
+                    notice("시간 제한 (PC = 이 IDE 설정 · 서버 = 웹 관리 페이지 · 기본)\n" +
+                        "- idle · 응답 없음 제한(초): ${t.streamIdle} (${t.source["streamIdle"]})\n" +
+                        "- gen · 모델 1회 생성 최대(초, 0=무제한): ${t.generation} (${t.source["generation"]})\n" +
+                        "- turn · 요청 1건 전체 최대(분, 0=무제한): ${t.turnMinutes} (${t.source["turnMinutes"]})\n" +
+                        "- retry · 끊김 자동 재시도(회): ${t.retries} (${t.source["retries"]})\n" +
+                        "- request · 일반 서버 요청(초): ${t.request} (${t.source["request"]})\n" +
+                        "바꾸기: /timeout idle 300 · 서버 값으로 되돌리기: /timeout reset")
+                }
+                "/ask", "/질문" -> if (arg.isBlank()) notice("/ask 질문 — 예) /ask 로그인 흐름이 어떻게 돼? · /ask WidgetGrid 의 편집 모드는 어디서 저장해?")
+                    else { val ctx = editorContext(); pooled { session.send(arg, ctx, atts, ask = true) } }
                 "/debug" -> { val ctx = editorContext(); pooled { session.send(DebugKit.debugPrompt(arg), ctx, atts, debug = true) } }
                 "/check" -> pooled { notice(direct(ToolCall.Check)) }
                 "/art" -> pooled {
@@ -587,18 +752,116 @@ class ChatPanel(private val project: Project) : Disposable {
         pooled { session.send(text, ctx, atts) }
     }
 
-    private fun runWorkflowTask(text: String, harness: Boolean, generate: Boolean = false) {
+    private fun loadLocalDocRefs(root: Path, docRefs: List<String>): Pair<String, List<Map<String, Any>>> {
+        val used = mutableListOf<Map<String, Any>>()
+        val parts = mutableListOf<String>()
+        var budget = 24_000
+        for (raw in docRefs) {
+            val ref = raw.trim()
+            if (ref.isEmpty()) continue
+            if (Regex("^https?://", RegexOption.IGNORE_CASE).containsMatchIn(ref)) {
+                used += mapOf("source" to ref, "status" to "server_remote_url", "note" to "서버에서 가져와 명세에 반영됨")
+                continue
+            }
+            val target = runCatching {
+                val p = Path.of(ref)
+                if (p.isAbsolute) p else root.resolve(ref).normalize()
+            }.getOrNull()
+            if (target == null || !java.nio.file.Files.isRegularFile(target)) {
+                used += mapOf("source" to ref, "status" to "not_found", "note" to "이 PC에서 파일을 찾지 못함")
+                continue
+            }
+            try {
+                val bytes = java.nio.file.Files.readAllBytes(target)
+                if (bytes.take(4000).any { it == 0.toByte() }) {
+                    used += mapOf("source" to ref, "status" to "skipped", "note" to "바이너리 파일")
+                    continue
+                }
+                val limit = maxOf(1500, minOf(12_000, budget))
+                val text = bytes.toString(Charsets.UTF_8).take(limit)
+                budget = maxOf(0, budget - text.length)
+                parts += "### 로컬 참고 문서: $ref\n$text"
+                used += mapOf("source" to ref, "status" to "loaded_local", "chars" to text.length)
+            } catch (_: Exception) {
+                used += mapOf("source" to ref, "status" to "not_found", "note" to "읽기 실패")
+            }
+        }
+        val section = if (parts.isNotEmpty()) "## 이 PC에서 직접 읽은 참고 문서\n" + parts.joinToString("\n\n") else ""
+        return section to used
+    }
+
+    private fun collectExecutionReport(root: Path, docsUsed: List<Map<String, Any>>): Map<String, Any> {
+        val cp = session.lastCheckpoint
+        val run = session.lastRun
+        val changedFiles = mutableListOf<Map<String, Any>>()
+        var totalContentBudget = 160_000
+        if (cp != null) {
+            for ((absPath, before) in cp.originals) {
+                if (changedFiles.size >= 60) break
+                val p = Path.of(absPath)
+                val rel = runCatching { root.relativize(p).toString().replace('\\', '/') }.getOrDefault(absPath)
+                if (cp.binaries.containsKey(absPath)) {
+                    changedFiles += mapOf("path" to rel, "action" to if (before == null) "created" else "modified",
+                        "added" to 0, "removed" to 0, "diff" to "(바이너리 파일)", "content" to "")
+                    continue
+                }
+                val after = runCatching { FileOps.read(p) }.getOrNull()
+                val action = when { before == null -> "created"; after == null -> "deleted"; else -> "modified" }
+                val (added, removed) = Protocol.lineDiffStats(before ?: "", after ?: "")
+                val diff = Workflow.buildUnifiedDiff(before, after, rel)
+                val cap = minOf(40_000, maxOf(0, totalContentBudget))
+                val content = after?.take(cap) ?: ""
+                totalContentBudget = maxOf(0, totalContentBudget - content.length)
+                changedFiles += mapOf("path" to rel, "action" to action, "added" to added, "removed" to removed, "diff" to diff, "content" to content)
+            }
+            for ((from, to) in cp.moves) {
+                val relTo = runCatching { root.relativize(Path.of(to)).toString().replace('\\', '/') }.getOrDefault(to)
+                val relFrom = runCatching { root.relativize(Path.of(from)).toString().replace('\\', '/') }.getOrDefault(from)
+                if (changedFiles.none { it["path"] == relTo }) {
+                    changedFiles += mapOf("path" to relTo, "action" to "moved", "added" to 0, "removed" to 0, "diff" to "rename $relFrom -> $relTo", "content" to "")
+                }
+            }
+        }
+        return mapOf(
+            "summary" to (run?.summary ?: "").take(12_000),
+            "steps" to (run?.steps ?: 0),
+            "duration_sec" to (run?.durationSec ?: 0.0),
+            "outcome" to (run?.outcome ?: "완료"),
+            "changed_files" to changedFiles,
+            "test_results" to (run?.testResults ?: emptyList()),
+            "tool_logs" to (run?.toolLogs ?: emptyList()),
+            "docs_used" to docsUsed.take(30),
+        )
+    }
+
+    private fun runWorkflowTask(text: String, harness: Boolean, generate: Boolean = false): Map<String, Any> =
+        runWorkflowTask(text, if (harness) "harness" else "implementation", generate, emptyList())
+
+    private fun runWorkflowTask(text: String, mode: String, generate: Boolean = false, docRefs: List<String> = emptyList()): Map<String, Any> {
         if (session.running || !workflowRunning.compareAndSet(false, true)) error("다른 작업이 실행 중입니다")
         workflowCancelled.set(false)
         post(mapOf("type" to "busy", "busy" to true))
         try {
             val root = projectRoot(project) ?: error("프로젝트 폴더를 먼저 여세요")
+            val harness = mode == "harness"
             val task = if (generate) Workflow.generate(text, RemoteIndex.projectName(root), harness, { workflowCancelled.get() }, ::notice) else text
             if (workflowCancelled.get()) error("중단됨")
+            val (docsSection, docsUsed) = loadLocalDocRefs(root, docRefs)
             val files = if (harness) WorkspaceInfo.walkFiles(root, 4000).map { root.relativize(it).toString().replace('\\', '/') } else emptyList()
-            val prompt = if (harness) HarnessKit.fromRequest(task, "${HarnessKit.DIR}/workflow-${System.currentTimeMillis()}.md", HarnessKit.detectTestCommand(files, Shell.isWindows)) else task
+            val prompt = when (mode) {
+                "harness" -> {
+                    val target = "${HarnessKit.DIR}/workflow-${System.currentTimeMillis()}.md"
+                    val testCmd = HarnessKit.detectTestCommand(files, Shell.isWindows)
+                    val combined = if (docsSection.isNotBlank()) "$docsSection\n\n$task" else task
+                    if (docRefs.isNotEmpty()) HarnessKit.prompt("참고 문서 (${docRefs.joinToString(", ")})", combined, target, testCmd, false)
+                    else HarnessKit.fromRequest(combined, target, testCmd)
+                }
+                "change" -> Workflow.changePrompt(task, docsSection)
+                else -> if (docsSection.isNotBlank()) "$docsSection\n\n$task" else task
+            }
             session.send(prompt, editorContext(), harness = harness)
             if (workflowCancelled.get()) error("사용자가 중단했습니다")
+            return collectExecutionReport(root, docsUsed)
         } finally { workflowRunning.set(false); post(mapOf("type" to "busy", "busy" to false)) }
     }
 }

@@ -1,13 +1,14 @@
 /** 채팅 에이전트 루프: 사용자 메시지 → (모델 스트리밍 → 도구 실행 → 결과 피드백) 반복 → 최종 답변. */
 import * as vscode from 'vscode';
-import { AGENT_WORKFLOW_RULES, ApprovalKind, autoFixRequest, requestGuidance, shouldAskApproval, similar, verificationOutcome, announcesAction } from './agentWorkflow';
+import { AGENT_WORKFLOW_RULES, ApprovalKind, autoFixRequest, detectFeedbackRule, mergePreferencesText, requestGuidance, shouldAskApproval, similar, verificationOutcome, announcesAction, wantsChange, unclosedBlock, markdownOnlyFiles, THOROUGH_GUIDE, blindEditMessage, newProblems, REFINE_SYSTEM, refineUserMessage, cleanRefined, noteFailure } from './agentWorkflow';
 import { folderTree, gitNow, gitStable } from './workspace';
-import { backend, ChatMessage, engine, isRemote } from './clients';
+import { backend, ChatMessage, engine, isRemote, refreshServerTimeouts, retryableError, timeouts } from './clients';
 import { ensureRemoteIndex, remoteProjectName, syncPendingProjects } from './remoteIndex';
 import { describeCall, parseToolCalls, stripToolBlocks, TOOL_DOCS } from './protocol';
 import { DEBUG_RULES } from './debugkit';
 import { runCheck } from './debugRunner';
-import { Checkpoint, executeTool, OriginalContentProvider, readText, ToolHost, UiEvent } from './tools';
+import { Checkpoint, cleanRel, executeTool, findUsages, loadLocalRules, OriginalContentProvider, preflightWrite, readText, resolveInRoot, saveLocalRule, ToolHost, UiEvent } from './tools';
+import { changedDefinitions, impactNote } from './impact';
 
 export type AgentEvent =
   | UiEvent
@@ -79,7 +80,7 @@ const MAX_IMAGES_PER_STEP = 4;       // 한 응답에서 그림은 최대 4장 (
 
 // 시스템 프롬프트는 대화 중 바뀌지 않는 내용만 담는다 → 엔진 KV 캐시 재사용으로 다음 요청이 빨라짐.
 // 자주 바뀌는 에디터 상태·관련 코드는 사용자 메시지에 붙인다(editorBlock).
-function systemPrompt(ctx: any, repoInfo: string, tree: string, rootPath: string, gitInfo: string): string {
+export function systemPrompt(ctx: any, repoInfo: string, tree: string, rootPath: string, gitInfo: string): string {
   return `당신은 "Yang Coding" — 사용자의 VS Code 안에서 동작하는 로컬 코딩 에이전트입니다 (Claude Code 와 유사). 이름을 물으면 Yang Coding 이라고 답한다.
 사용자 PC 운영체제: ${process.platform === 'win32' ? 'Windows (RUN 은 PowerShell 로 실행됨: rm/mv 대신 DELETE/MOVE 도구, 경로 구분은 / 로 써도 됨)' : process.platform === 'darwin' ? 'macOS' : 'Linux'}
 사용자의 자연어 요청을 이해해 코드를 읽고, 수정하고, 명령을 실행해 작업을 끝까지 완료합니다.
@@ -94,7 +95,7 @@ function systemPrompt(ctx: any, repoInfo: string, tree: string, rootPath: string
   모순될 때만 테스트를 고치고, 그 이유를 답변에 명시한다. 테스트를 약화시켜 통과시키는 것은 금지.
 - 완료라고 말하기 전에 사용자 요청을 항목별로 다시 대조하고, 빠진 것이 있으면 계속 작업한다.
 - 큰 기능(여러 파일, 명확한 요구사항)은 HARNESS 로 테스트 우선 구현을 수행해도 된다.
-- 사용자가 "기억해", "앞으로는", "항상" 같은 말로 스타일/선호/제약을 알려주면 REMEMBER 로 저장한다.
+- 사용자가 "기억해", "앞으로는", "항상", "제약사항" 등으로 스타일/선호/제약을 알려주거나 잘못된 점·실수를 지적하면 즉시 REMEMBER (constraint 또는 mistake, 프로젝트 범위)로 영구 저장해 세션이 끊겨도 같은 실수를 반복하지 않는다.
 - 사용자가 모델 다운로드/교체/엔진 관련 요청을 하면 MODEL 도구를 쓴다.
 - 프로젝트에 필요한 그림(캐릭터·배경·아이콘·UI)은 기본적으로 IMAGE 로 생성한다. 사용자가 인터넷 이미지·실제 사진을 원하면 WEB image: 로 자유 라이선스 이미지를 찾아 DOWNLOAD 한다.
 - 모르는 라이브러리 사용법·오류 메시지·최신 정보가 필요하면 추측하지 말고 WEB → FETCH (또는 MCP 문서 도구)로 확인한다. prompt 는 영어로 쓴다. 생성한 경로를 코드에서 정확히 불러온다.
@@ -159,6 +160,7 @@ export interface AgentLog {
   line(text: string, level?: 'info' | 'head' | 'tool' | 'result' | 'error'): void;
   raw(text: string): void; // 모델 토큰 스트림 (줄바꿈 없이 이어 붙임)
   show(): void; // 포커스를 뺏지 않고 콘솔 표시
+  takeTurn?(): string; // 이번 요청의 로그 (서버로 보내 원격 PC 문제를 진단)
 }
 
 const clock = () => new Date().toTimeString().slice(0, 8);
@@ -181,6 +183,53 @@ export class AgentSession {
   repoName = '';
   private indexDenied = new Set<string>();
   private recentRequests: string[] = []; // 검색어 재작성용 (같은 대화의 이전 요청)
+  lastRun?: {
+    summary: string;
+    steps: number;
+    durationSec: number;
+    outcome: string;
+    toolLogs: string[];
+    testResults: { command: string; passed: boolean; output: string }[];
+  };
+  directionState: {
+    mode: string;
+    isHarness: boolean;
+    running: boolean;
+    step: number;
+    maxSteps: number;
+    thorough: boolean;
+    autoCheck: boolean;
+    goal: string;
+    recentRequests: string[];
+    repoInfo: string;
+    gitBranch: string;
+    architecture: string;
+    preferences: string;
+    methods: string;
+    filesRead: string[];
+    filesEdited: string[];
+    pendingImpact: string[];
+    gateErrors: number;
+  } = {
+    mode: '일반 프롬프트 코딩',
+    isHarness: false,
+    running: false,
+    step: 0,
+    maxSteps: 30,
+    thorough: true,
+    autoCheck: true,
+    goal: '',
+    recentRequests: [],
+    repoInfo: '',
+    gitBranch: '',
+    architecture: '',
+    preferences: '',
+    methods: '',
+    filesRead: [],
+    filesEdited: [],
+    pendingImpact: [],
+    gateErrors: 0,
+  };
 
   constructor(
     private readonly emit: (ev: AgentEvent) => void,
@@ -204,8 +253,54 @@ export class AgentSession {
     this.abort?.abort();
   }
 
+  /** 요청 다듬기: 자연어 요청을 목표·대상·바꿀 내용·지킬 것·영향 확인·완료 조건으로 정리해 돌려준다 (파일은 건드리지 않음) */
+  async refine(text: string, editor: EditorContext, signal?: AbortSignal): Promise<string> {
+    const root = this.root();
+    const info: Parameters<typeof refineUserMessage>[1] = { file: editor.file, previous: this.recentRequests.slice(-2) };
+    if (root) {
+      try {
+        const body = isRemote()
+          ? { query: text, project: remoteProjectName(root), top_k: 6 }
+          : { query: text, workspace_path: root.fsPath, top_k: 6 };
+        const ctx: any = await backend.post('/api/context', body, 30_000);
+        const hits: any[] = ctx?.hits ?? [];
+        info.project = ctx?.repo?.name ?? remoteProjectName(root);
+        info.stack = ctx?.repo?.stack;
+        info.files = [...new Set(hits.map((h) => String(h.source)))].slice(0, 8);
+        info.snippets = hits.slice(0, 4).map((h) => `--- ${h.source} ---\n${String(h.content).slice(0, 500)}`).join('\n');
+      } catch { /* 자료 없이도 정리 */ }
+    }
+    const ctrl = new AbortController();
+    signal?.addEventListener('abort', () => ctrl.abort(), { once: true });
+    const { text: out } = await engine.stream(
+      [{ role: 'system', content: REFINE_SYSTEM }, { role: 'user', content: refineUserMessage(text, info) }],
+      { maxTokens: 900, temperature: 0.3, signal: ctrl.signal, think: false }, () => undefined);
+    const refined = cleanRefined(out);
+    if (!refined) throw new Error('요청을 정리하지 못했습니다. 다시 시도하거나 그대로 보내세요.');
+    this.log.line(`[요청 다듬기] ${text.slice(0, 80)} → ${refined.split('\n')[0]}`, 'info');
+    return refined;
+  }
+
+  private writeOk = new Set<string>(); // 쓰기 확인을 마친 작업 폴더
+
   private root(): vscode.Uri | undefined {
-    return vscode.workspace.workspaceFolders?.[0]?.uri;
+    // 폴더를 여러 개 열었으면 지금 보고 있는 파일이 속한 폴더를 쓴다 (첫 폴더로 엉뚱한 프로젝트에 쓰지 않게)
+    const active = vscode.window.activeTextEditor?.document.uri;
+    const own = active ? vscode.workspace.getWorkspaceFolder(active) : undefined;
+    return (own ?? vscode.workspace.workspaceFolders?.[0])?.uri;
+  }
+
+  /** 요청에 적힌 경로·프로젝트 이름이 지금 작업 폴더와 다르면 경고 문구 (다른 프로젝트에 파일이 써지는 것 방지) */
+  private async folderMismatch(root: vscode.Uri, text: string): Promise<string> {
+    const here = root.fsPath.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+    const paths = [...text.matchAll(/(?:[a-zA-Z]:[\\/]|\/(?:Users|home)\/)[^\s'"`,)]+/g)].map((m) => m[0].replace(/\\/g, '/').replace(/\/+$/, ''));
+    const other = paths.find((p) => !p.toLowerCase().startsWith(here) && !here.startsWith(p.toLowerCase()));
+    if (other) return other;
+    const known: any = isRemote() ? await backend.get('/api/remote/projects', 5000).catch(() => null) : null;
+    const names = Object.values(known?.projects ?? {}).map((p: any) => String(p.name ?? '')).filter((n) => n.length >= 4);
+    const cur = remoteProjectName(root).toLowerCase();
+    const hit = names.find((n) => n.toLowerCase() !== cur && new RegExp(`(^|[^a-z0-9])${n.replace(/[-_]/g, '[-_ ]?')}([^a-z0-9]|$)`, 'i').test(text));
+    return hit ?? '';
   }
 
   private async approve(kind: ApprovalKind, title: string, detail: string): Promise<boolean> {
@@ -240,9 +335,13 @@ export class AgentSession {
     return true;
   }
 
-  async send(userText: string, editor: EditorContext, attachments: Attachment[] = [], opts: { debug?: boolean; harness?: boolean } = {}): Promise<void> {
+  async send(userText: string, editor: EditorContext, attachments: Attachment[] = [], opts: { debug?: boolean; harness?: boolean; ask?: boolean } = {}): Promise<void> {
     if (this.running) return;
-    const repair = autoFixRequest(userText);
+    const repair = !opts.ask && autoFixRequest(userText);
+    // "계속" 같은 짧은 요청: 무엇을 이어서 할지 모델이 잊지 않게 직전 요청을 함께 넣는다
+    const CONT_RE = /^\s*(계속|이어서|진행|마저|continue|go on)/i;
+    const isCont = CONT_RE.test(userText) && userText.length < 30;
+    const prevRequest = isCont ? [...this.recentRequests].reverse().find((r) => !CONT_RE.test(r)) ?? '' : '';
     const creating = userText.includes('[새 프로젝트 생성]');
     opts = { ...opts, debug: opts.debug || repair };
     const root = this.root();
@@ -253,7 +352,12 @@ export class AgentSession {
     let steps = 0;
     let outcome = '완료';
     let finalText = '';
+    const toolLogs: string[] = [];
+    const testResults: { command: string; passed: boolean; output: string }[] = [];
+    const failures: string[] = []; // 이번 작업의 실패 신호 → 끝나면 서버가 재발 방지 교훈으로 정리
+    this.lastRun = undefined;
     this.log.show();
+    this.log.takeTurn?.();
     this.log.line(`━━━━━━━━ [${clock()}] 요청 ━━━━━━━━`, 'head');
     this.log.line(userText.length > 500 ? userText.slice(0, 500) + '…' : userText, 'info');
 
@@ -262,12 +366,29 @@ export class AgentSession {
         this.emit({ type: 'notice', level: 'warn', text: '폴더(워크스페이스)를 먼저 열어주세요.' });
         return;
       }
+      // 작업 폴더 확인: 요청이 다른 프로젝트(경로·이름)를 가리키면 엉뚱한 폴더에 쓰지 않도록 먼저 묻는다
+      const mismatch = await this.folderMismatch(root, userText).catch(() => '');
+      this.log.line(`[작업 폴더] ${root.fsPath}${(vscode.workspace.workspaceFolders?.length ?? 0) > 1 ? ` (열린 폴더 ${vscode.workspace.workspaceFolders!.length}개 중)` : ''}`, 'info');
+      if (this.history.length === 0) this.emit({ type: 'notice', level: 'info', text: `작업 폴더: ${root.fsPath} — 파일은 이 폴더에 만들어집니다` });
+      if (mismatch && !opts.ask) {
+        this.log.line(`[작업 폴더 확인] 요청의 '${mismatch}' ≠ 열린 폴더 ${root.fsPath}`, 'error');
+        const ok = 'deny' !== await this.requestApproval('files', `작업 폴더 확인: ${remoteProjectName(root)}`,
+          `요청에 '${mismatch}' 가 있지만 지금 VS Code 에 열린 작업 폴더는 ${root.fsPath} 입니다. 파일은 이 폴더에 써집니다.\n` +
+          `계속할까요? (다른 프로젝트에 쓰려면 '거부' 후 파일 → 폴더 열기로 그 폴더를 여세요)`, abort.signal);
+        if (!ok) {
+          this.emit({ type: 'notice', level: 'warn', text: `작업 폴더가 달라 멈췄습니다. 지금 열린 폴더: ${root.fsPath} — 파일 → 폴더 열기로 '${mismatch}' 를 연 뒤 다시 요청하세요.` });
+          return;
+        }
+      }
       if (!(await engine.health())) {
         this.log.line('[엔진] 꺼져 있음 → 설정 요청만 처리', 'info');
         await this.handleOffline(userText);
         return;
       }
 
+      // 정밀 모드: 느려도 전체를 확인하고 다른 코드에 영향이 없게 (설정 localAgent.thorough · 기본 켬)
+      const thorough = !opts.ask && vscode.workspace.getConfiguration('localAgent').get<boolean>('thorough', true);
+      const baseline = thorough ? projectProblems(root) : [];
       let ctx: any = null;
       try {
         if (isRemote()) {
@@ -282,9 +403,9 @@ export class AgentSession {
           }
           // 원격: 이 PC 의 파일을 서버로 올려 벡터화(처음/6시간마다) 후 프로젝트 이름으로 컨텍스트 조회
           if (!this.indexDenied.has(root.fsPath)) await ensureRemoteIndex(root, this.log).catch((e) => this.log.line(`[원격 색인] 실패: ${e.message}`, 'error'));
-          ctx = await backend.post('/api/context', { query: userText, project: remoteProjectName(root), attachment_project: remoteProjectName(root), top_k: 6, recent: this.recentRequests.slice(-3) }, 60_000);
+          ctx = await backend.post('/api/context', { query: prevRequest || userText, project: remoteProjectName(root), attachment_project: remoteProjectName(root), top_k: 6, recent: this.recentRequests.slice(-3) }, 60_000);
         } else {
-          ctx = await backend.post('/api/context', { query: userText, workspace_path: root.fsPath, attachment_project: remoteProjectName(root), top_k: 6, recent: this.recentRequests.slice(-3) }, 600_000);
+          ctx = await backend.post('/api/context', { query: prevRequest || userText, workspace_path: root.fsPath, attachment_project: remoteProjectName(root), top_k: 6, recent: this.recentRequests.slice(-3) }, 600_000);
         }
         this.repoName = ctx.repo?.name ?? '';
         if (ctx.search_query && ctx.search_query !== userText) this.log.line(`[검색어 재작성] ${ctx.search_query}`, 'info');
@@ -298,7 +419,7 @@ export class AgentSession {
         this.log.line(`[컨텍스트] 실패: ${e.message}`, 'error');
       }
       const repoInfo = ctx?.repo
-        ? `${ctx.repo.name} · ${ctx.repo.profile} · ${ctx.repo.language} · ${root.fsPath}`
+        ? `${ctx.repo.name} · ${ctx.repo.profile} · ${ctx.repo.language}${ctx.repo.stack ? ` · 구성 ${ctx.repo.stack}` : ''} · ${root.fsPath}`
         : isRemote()
           ? `${remoteProjectName(root)} · 원격 PC 작업 폴더 (서버 색인 진행 중 — 도구는 모두 정상 사용 가능, CONNECT 불필요)`
           : `${root.fsPath} (벡터 색인 전 — 도구는 모두 정상 사용 가능)`;
@@ -324,20 +445,44 @@ export class AgentSession {
       if (attachments.length) {
         this.log.line(`[첨부] ${attachments.map((a) => `${a.name}(${a.chars.toLocaleString()}자)`).join(', ')} → 대화에 포함 · 전체는 ${ATT_DIR}/`, 'info');
       }
+      // 일반 코딩 중 사용자가 제약사항이나 잘못된 점을 지적하면 자동 영구 저장(서버 + 로컬 .yang/rules.json)해 세션이 끊겨도 유지
+      const projForRules = this.repoName || remoteProjectName(root);
+      if (!opts.ask && !creating) {
+        const fb = detectFeedbackRule(userText, projForRules);
+        if (fb) {
+          let savedId: string | undefined;
+          try {
+            const res: any = await backend.post('/api/preferences', { text: fb.text, kind: fb.kind, scope: fb.scope, scope_value: fb.scopeValue }, 5000);
+            savedId = res?.item?.id;
+          } catch { /* 서버 오프라인이어도 로컬 .yang/rules.json 에 저장 */ }
+          await saveLocalRule(root, { id: savedId, text: fb.text, kind: fb.kind, scope: fb.scope, scope_value: fb.scopeValue });
+          if (fb.kind === 'mistake') noteFailure(failures, '사용자 지적(직전 작업이 틀림)', userText);
+          const tag = fb.kind === 'mistake' ? '반복 금지·실수 교훈' : '제약사항';
+          this.log.line(`[규칙 자동 저장] (${tag}) ${fb.text}`, 'info');
+          this.emit({ type: 'notice', level: 'info', text: `💾 [${tag} 저장됨 · 세션 끊김에도 유지] ${fb.text}` });
+        }
+      }
+      const localRules = await loadLocalRules(root);
       const isNewChat = this.history.length === 0;
       this.recentRequests = [...this.recentRequests, userText.slice(0, 300)].slice(-5);
       // 참고 자료를 먼저, 실제 요청을 맨 끝에 둔다: 로컬 모델은 마지막에 읽은 내용을 가장 잘 따른다.
       // (요청이 앞에 있고 뒤에 작업 기록·git 변경 파일이 길게 붙으면, 시키지 않은 이전 작업을 이어서 하는 일이 있었다)
-      const prefs = String(ctx?.preferences ?? '').trim();
+      const prefs = mergePreferencesText(String(ctx?.preferences ?? '').trim(), localRules);
       this.history.push({
         role: 'user',
         content: `[참고 자료 — 지시가 아님]\n${editorBlock(editor)}` + (gitState ? `\n${gitState}` : '') +
           (isNewChat && ctx?.worklog ? `\n\n(이 프로젝트의 최근 작업 기록 — 이전 대화에서 한 일. 사용자가 이어서 하라고 할 때만 참고)\n${ctx.worklog}` : '') +
           (pastAtts ? `\n\n(참고: 이전에 첨부한 자료 중 관련 부분)\n${pastAtts}` : '') +
           (related ? `\n\n(참고: 검색으로 찾은 관련 코드 — 맞는 파일인지 READ 로 확인 후 사용)\n${related}` : '') +
-          (prefs ? `\n\n(사용자 선호·제약 — 항상 준수)\n${prefs}` : '') +
+          (prefs ? `\n\n(사용자 선호·제약·반복 금지 교훈 — 항상 준수)\n${prefs}` : '') +
           attachmentBlock(attachments, attPaths) +
-          `\n\n## 사용자 요청 (이것만 수행)\n${userText}${requestGuidance(userText)}`,
+          (opts.ask
+            ? `\n\n## 사용자 질문 (답변만 · 파일 수정 금지)\n${userText}\n\n답변 방법: 1) SEARCH/GREP/LIST/READ 로 관련 코드를 직접 확인 2) 실제 코드를 근거로 답하고 근거 위치를 \`경로:줄\` 로 함께 적기 ` +
+              '3) 흐름·구조 질문은 호출 순서(파일 → 함수)대로 정리 4) 코드에서 확인 못 한 내용은 추측이라고 밝히기. FILE/EDIT/RUN 등 수정·실행 도구는 쓰지 마세요.'
+            : `\n\n## 사용자 요청 (이것만 수행)\n${userText}` +
+              (prevRequest ? `\n(이어서 할 작업 — 직전 요청: "${prevRequest}"\n이미 끝낸 부분은 건너뛰고 남은 부분을 끝까지 수행하세요. 파일 요약이나 "무엇을 할까요?"로 끝내지 마세요.)` : '') +
+              requestGuidance(prevRequest || userText) +
+              (thorough && wantsChange(prevRequest || userText) ? THOROUGH_GUIDE : '')),
       });
       // 같은 대화에서 시스템 프롬프트가 그대로면 엔진이 앞부분을 재사용한다
       const system = systemPrompt(ctx, repoInfo, tree, root.fsPath, gitInfo);
@@ -358,23 +503,87 @@ export class AgentSession {
           this.emit(ev);
         },
       };
+      // 운영체제별 쓰기 확인: 작업 폴더에 실제로 쓸 수 있는지 (막혀 있으면 승인 받아 권한 복구)
+      if (!opts.ask && !this.writeOk.has(root.fsPath)) {
+        const problem = await preflightWrite(host);
+        if (problem) {
+          this.log.line(`[쓰기 확인] ${problem}`, 'error');
+          this.emit({ type: 'notice', level: 'error', text: problem });
+        } else {
+          this.writeOk.add(root.fsPath);
+          this.log.line(`[쓰기 확인] ${process.platform} · ${root.fsPath} · 쓰기 가능`, 'info');
+        }
+      }
       const cfg = vscode.workspace.getConfiguration('localAgent');
       // 디버그 모드는 재현 → 계측 → 수정 → 재검증으로 단계가 많아 두 배까지 허용
-      const maxSteps = opts.debug || opts.harness || creating ? Math.max(24, cfg.get<number>('maxSteps', 16) * 2) : cfg.get<number>('maxSteps', 16);
-      const autoCheck = repair || creating || cfg.get<boolean>('autoCheck', true);
+      const maxSteps = opts.ask ? Math.min(14, cfg.get<number>('maxSteps', 30)) : opts.debug || opts.harness || creating ? Math.max(24, cfg.get<number>('maxSteps', 30) * 2) : cfg.get<number>('maxSteps', 30);
+      // 진행 중(최근 단계에서 파일을 고침)이면 한도에 닿아도 두 번까지 자동 연장
+      let limit = maxSteps;
+      let extended = 0;
+      let lastEditStep = -1;
+      // 같은 조회(READ/GREP/LIST…)를 또 하면 다시 실행하지 않고 바로 다음 단계로 가게 한다 (파일을 고치면 초기화)
+      const seen = new Set<string>();
+      const doneEdits = new Set<string>(); // 이미 적용한 똑같은 FILE/EDIT
+      let dupHits = 0;
+      // "계속" 같은 짧은 요청은 직전 요청의 의도를 따른다
+      const intentText = prevRequest || userText;
+      const autoCheck = !opts.ask && (repair || creating || cfg.get<boolean>('autoCheck', true));
       const verify = cfg.get<boolean>('verifyBeforeFinish', false) || !!opts.harness || repair || creating; // 기본 끔: 매 턴 모델 호출이 한 번 더 늘어 느려짐 (/debug 에서는 항상 켬)
       // 완료 관문 상태: 남은 오류 · 실행 확인 여부 · 같은 독촉을 반복하지 않기 위한 횟수
-      const gate = { errors: 0, errorText: '', ran: false, codeChanged: false, nudges: { errors: 0, markers: 0, verify: 0, intent: 0 } };
+      const gate = { errors: 0, errorText: '', ran: false, codeChanged: false, edited: false, wants: false, request: '', impact: new Map<string, string[]>(), thorough, baseline, nudges: { errors: 0, markers: 0, verify: 0, intent: 0, change: 0, impact: 0, project: 0 } };
+      const touched = new Set<string>(); // 이번 요청에서 READ·수정한 파일
+      const impactFiles = new Set<string>(); // 다음 자동 검사에 함께 넣을 사용처 파일
       // 생각(계획): 요청의 첫 단계와, 바로 앞 단계가 실패했을 때(EDIT 불일치·검사 오류·명령 실패) 다시 계획하게 한다
       const thinkBudget = Math.max(0, Math.min(6000, cfg.get<number>('thinkBudget', 1500)));
       let lastFailed = false;
       let thoughtAfterFail = 0;
       let loopHits = 0;
       let announced = 0;
+      let truncFixes = 0;
+      let mdFixes = 0;
+      const baseMaxTok = vscode.workspace.getConfiguration('localAgent').get<number>('maxTokens', 8192);
+      let maxTok = baseMaxTok;
       const baseTemp = cfg.get<number>('temperature', 0.6);
       let temperature = baseTemp;
 
-      for (let step = 0; step < maxSteps && !abort.signal.aborted; step++) {
+      gate.wants = !opts.debug && !opts.ask && wantsChange(intentText);
+      gate.request = intentText.slice(0, 300);
+      const modeLabel = opts.harness ? '하네스 모드 (TDD)'
+        : opts.ask ? '코드·프로젝트 질문'
+          : opts.debug ? '디버그·오류 수정'
+            : userText.includes('[기존 코드 수정 모드]') ? '기존 코드 수정'
+              : '일반 프롬프트 코딩';
+      const branchLine = (gitState || '').split('\n')[0]?.replace(/^\(git\)\s*/, '').split(' · ')[0] ?? '';
+      this.directionState = {
+        mode: modeLabel,
+        isHarness: !!opts.harness,
+        running: true,
+        step: 0,
+        maxSteps: limit,
+        thorough,
+        autoCheck,
+        goal: intentText.slice(0, 600),
+        recentRequests: this.recentRequests.slice(-5),
+        repoInfo,
+        gitBranch: branchLine,
+        architecture: String(ctx?.architecture ?? ''),
+        preferences: prefs,
+        methods: String(ctx?.methods ?? ''),
+        filesRead: [],
+        filesEdited: [],
+        pendingImpact: [],
+        gateErrors: 0,
+      };
+      void refreshServerTimeouts();
+      for (let step = 0; step < limit && !abort.signal.aborted; step++) {
+        this.directionState.step = step + 1;
+        this.directionState.maxSteps = limit;
+        const turnMin = timeouts().turnMinutes;
+        if (turnMin > 0 && Date.now() - started > turnMin * 60_000) {
+          this.emit({ type: 'notice', level: 'warn', text: `요청 시간 제한(${turnMin}분)에 도달해 멈췄습니다. "계속"이라고 입력하면 이어서 진행합니다. (/timeout 으로 변경)` });
+          this.log.line(`[시간 제한] 요청 전체 ${turnMin}분 초과 → 멈춤`, 'info');
+          break;
+        }
         steps = step + 1;
         const id = `a${Date.now()}`;
         this.emit({ type: 'assistant-start', id });
@@ -387,9 +596,14 @@ export class AgentSession {
         this.log.line(`[모델 #${steps}] 생성 시작 · 메시지 ${messages.length}개 · ${chars.toLocaleString()}자`, 'head');
         const think = thinkBudget > 0 && (step === 0 || (lastFailed && thoughtAfterFail < 3));
         if (think && step > 0) thoughtAfterFail++;
-        const { text, stats } = await engine.stream(
+        // 연결 끊김·응답 없음·엔진 재시작: 같은 단계를 다시 시도 (시간 제한·횟수는 설정 · 웹 관리 페이지)
+        const tmo = timeouts();
+        let gen: Awaited<ReturnType<typeof engine.stream>> | undefined;
+        for (let attempt = 0; !gen; attempt++) {
+          try {
+            gen = await engine.stream(
           messages,
-          { maxTokens: cfg.get<number>('maxTokens', 4096), temperature, signal: abort.signal,
+          { maxTokens: maxTok, temperature, signal: abort.signal,
             // 반복 루프에 빠졌으면 이번 단계만 반복 벌점
             ...(loopHits ? { presencePenalty: 0.8 } : {}),
             // 첫 단계: 요청을 대상·결과·완료 조건으로 정리하고 계획 · 실패 직후: 원인을 다시 생각 (실패 때는 짧게)
@@ -403,7 +617,25 @@ export class AgentSession {
               this.emit({ type: 'assistant-delta', id, text: shown });
             }
           },
-        );
+            );
+          } catch (e: any) {
+            if (abort.signal.aborted || attempt >= tmo.retries || !retryableError(e)) {
+              if (!abort.signal.aborted && retryableError(e)) {
+                throw new Error(`${e?.message ?? e} — 자동 재시도 ${tmo.retries}회도 실패했습니다. "계속"이라고 입력하면 이어서 진행합니다. ` +
+                  `(시간 제한: /timeout 또는 웹 관리 페이지 → 서버 설정 → 시간 제한 · 세션)`);
+              }
+              throw e;
+            }
+            const wait = 3000 * (attempt + 1);
+            this.log.line(`\n[연결 끊김] ${e?.message ?? e} → ${wait / 1000}초 뒤 이 단계를 다시 시도합니다 (${attempt + 1}/${tmo.retries})`, 'error');
+            this.emit({ type: 'notice', level: 'warn', text: `모델 연결이 끊겨 다시 시도합니다 (${attempt + 1}/${tmo.retries}) · ${e?.message ?? e}` });
+            raw = ''; lastShown = '';
+            this.emit({ type: 'assistant-delta', id, text: '' });
+            await new Promise((r) => setTimeout(r, wait));
+            if (abort.signal.aborted) throw e;
+          }
+        }
+        const { text, stats } = gen;
         this.emit({ type: 'assistant-end', id, stats: stats ? `${stats.completion_tokens} tok · ${stats.tokens_per_second.toFixed(1)} tok/s` : undefined });
         this.history.push({ role: 'assistant', content: text });
         this.log.raw('\n');
@@ -429,7 +661,32 @@ export class AgentSession {
         temperature = baseTemp;
 
         let calls = parseToolCalls(text);
-        if (calls.length === 0 && announcesAction(text) && announced < 2 && step < maxSteps - 1) {
+        // 최대 길이에서 잘려 FILE/EDIT 의 끝(FILE>>>)이 없으면 그 블록은 저장되지 않는다 → 다음 단계는 길이를 늘리고 다시 보내게 한다
+        const cut = stats?.finish_reason === 'length' || !calls.length ? unclosedBlock(text) : null;
+        let truncNote = '';
+        if (cut && truncFixes < 3) {
+          truncFixes++;
+          maxTok = Math.min(16384, Math.max(maxTok, baseMaxTok) * 2);
+          truncNote = `[출력 잘림] ${cut} 블록이 최대 길이에서 잘려 끝(${cut.split(' ')[0]}>>>)이 없어 저장되지 않았습니다. ` +
+            '설명 없이 그 블록만 처음부터 다시 보내세요 (한 응답에 FILE 하나). 파일이 길면(250줄 이상) 앞부분만 FILE 로 저장하고, 나머지는 다음 응답에서 EDIT 로 덧붙이세요.';
+          this.log.line(`[출력 잘림] ${cut} → 저장 안 됨 · 다음 단계 최대 길이 ${maxTok} 토큰으로 다시 요청`, 'error');
+          if (!calls.length) {
+            this.history.push({ role: 'user', content: truncNote });
+            lastFailed = true;
+            continue;
+          }
+        } else if (!cut) maxTok = baseMaxTok;
+        // 코드를 마크다운 코드블록으로만 보여 주고 FILE 을 안 쓴 경우 → 저장 안 됨을 알리고 FILE 로 다시 보내게 한다
+        const mdOnly = calls.length === 0 && !opts.ask ? markdownOnlyFiles(text) : [];
+        if (mdOnly.length && mdFixes < 2 && step < limit - 1) {
+          mdFixes++;
+          this.log.line(`[저장 안 됨] 코드블록(\`\`\`)으로만 보여 줌: ${mdOnly.join(', ')} → FILE 로 다시 요청`, 'error');
+          this.history.push({ role: 'user', content: `[저장 안 됨] ${mdOnly.join(', ')} 코드를 마크다운 코드블록(\`\`\`)으로만 보여 줘서 파일에 아무것도 저장되지 않았습니다. ` +
+            '설명 없이 같은 내용을 <<<FILE 경로 … FILE>>> 블록으로 보내세요 (기존 파일 일부 수정이면 EDIT).' });
+          lastFailed = true;
+          continue;
+        }
+        if (calls.length === 0 && announcesAction(text) && announced < 2 && step < limit - 1) {
           // "파일을 작성하겠습니다"처럼 할 일을 말만 하고 도구 블록 없이 끝낸 경우 → 끝내지 말고 바로 실행하게 한다
           announced++;
           this.log.line('[실행 독촉] 할 일을 말만 하고 도구 블록이 없음 → 지금 도구로 실행하도록 요청', 'info');
@@ -439,8 +696,9 @@ export class AgentSession {
           continue;
         }
         if (calls.length === 0) {
-          const nudge = step < maxSteps - 1 ? await this.finishGate(root, checkpoint, gate, verify, !!opts.debug) : '';
+          const nudge = step < limit - 1 ? await this.finishGate(root, checkpoint, gate, verify, !!opts.debug) : '';
           if (nudge) {
+            noteFailure(failures, '완료 관문', nudge);
             this.log.line(`[완료 관문] ${nudge.split('\n')[0]}`, 'info');
             this.history.push({ role: 'user', content: nudge });
             continue;
@@ -468,11 +726,82 @@ export class AgentSession {
           const t0 = Date.now();
           this.log.line(`▶ ${describeCall(call)}`, 'tool');
           lastDetail = '';
+          const key = READ_ONLY.has(call.kind) && call.kind !== 'check' ? describeCall(call) : '';
+          if (key && seen.has(key)) {
+            dupHits++;
+            const r = `[이미 조회함] ${key} — 앞에서 같은 조회를 했고 그 뒤 파일이 바뀌지 않아 결과가 같습니다. 위의 도구 결과를 그대로 쓰고, 다시 조회하지 말고 바로 다음 단계(EDIT/FILE 수정)로 진행하세요.`;
+            results.push(r);
+            this.log.line(`    ${r.split(' — ')[0]} (건너뜀)`, 'info');
+            continue;
+          }
+          if (key) seen.add(key);
+          if (opts.ask && !READ_ONLY.has(call.kind)) {
+            results.push(`[질문 모드] ${describeCall(call)} 는 실행하지 않았습니다. 질문 모드에서는 파일을 고치거나 명령을 실행하지 않습니다. 지금까지 확인한 코드로 답변하세요.`);
+            continue;
+          }
+          const editKey = call.kind === 'write' || call.kind === 'edit' ? JSON.stringify(call) : '';
+          if (editKey && doneEdits.has(editKey)) {
+            dupHits++;
+            const r = `[이미 적용함] ${describeCall(call)} — 똑같은 수정을 앞에서 이미 적용했습니다. 다시 보내지 마세요. 요청이 끝났으면 결과를 한두 줄로 보고하고 끝내고, 남은 일이 있으면 그 다음 일을 하세요.`;
+            results.push(r);
+            this.log.line(`    ${r.split(' — ')[0]} (건너뜀)`, 'info');
+            continue;
+          }
+          // 영향 범위: 고치기 전 내용을 잡아 두었다가 공개 정의(시그니처·필드·경로)가 바뀌면 사용처를 찾아 알려 준다
+          const relPath = editKey || call.kind === 'read' ? cleanRel(root.fsPath, (call as any).path ?? '') : '';
+          const beforeText = editKey ? await readText(resolveInRoot(root, relPath)).catch(() => null) : null;
+          if (thorough && editKey && beforeText !== null && !touched.has(relPath)) {
+            const r = blindEditMessage(call.kind as 'write' | 'edit', relPath);
+            results.push(r);
+            this.log.line(`    ${r.split(' 이라 ')[0]} → 먼저 READ 요청 (건너뜀)`, 'info');
+            continue;
+          }
           const result = await executeTool(call, host, this.diffProvider);
+          let impact = '';
+          if (relPath && !/오류\]|실패|찾지 못|없습니다/.test(result.split('\n')[0])) gate.impact.delete(relPath); // 사용처 파일을 확인함
+          if ((call.kind === 'write' || call.kind === 'edit') && !/오류\]|실패|거부|찾지 못|형식 오류|여러 곳과 일치|취소/.test(result.split('\n')[0])) {
+            gate.edited = true;
+            lastEditStep = step;
+            doneEdits.add(editKey);
+            seen.clear();
+            if (beforeText && !abort.signal.aborted) {
+              try {
+                const afterText = (await readText(resolveInRoot(root, relPath))) ?? '';
+                const defs = changedDefinitions(beforeText, afterText, relPath);
+                if (defs.length) {
+                  const ti = Date.now();
+                  const usages = await findUsages(root, defs.map((d) => d.name), relPath, abort.signal);
+                  impact = impactNote(relPath, defs, usages);
+                  const files = new Set([...usages.values()].flat().map((u) => u.split(':')[0]));
+                  for (const f of files) if (!touched.has(f)) gate.impact.set(f, [...new Set([...(gate.impact.get(f) ?? []), ...defs.filter((d) => usages.get(d.name)?.some((u) => u.startsWith(f + ':'))).map((d) => d.name)])]);
+                  for (const f of files) impactFiles.add(f);
+                  this.log.line(`    [영향 범위] 바뀐 정의 ${defs.map((d) => d.name).join(', ')} · 사용처 파일 ${files.size}개 (${((Date.now() - ti) / 1000).toFixed(1)}s)`, files.size ? 'info' : 'result');
+                }
+              } catch (e: any) { this.log.line(`    [영향 범위] 분석 실패: ${e?.message ?? e}`, 'info'); }
+            }
+          }
+          if (relPath) touched.add(relPath);
           results.push(result);
-          const failed = /오류\]|실패|거부|exit code [1-9]/.test(result.split('\n')[0]);
+          if (impact) { results.push(impact); noteFailure(failures, '영향 범위(다른 파일이 쓰는 정의를 바꿈)', impact.split('\n').slice(1).join('\n')); }
+          const firstLine = result.split('\n')[0] ?? '';
+          const failed = /오류\]|실패|거부|exit code [1-9]/.test(firstLine);
+          if (toolLogs.length < 120) toolLogs.push(`${describeCall(call)} → ${firstLine.slice(0, 180)}`);
+          if (call.kind === 'run') {
+            const verified = verificationOutcome(call.command, result);
+            if (verified === false) noteFailure(failures, `실행 실패 (${call.command.slice(0, 80)})`, result.split('\n').filter((l) => /error|오류|fail|exception/i.test(l)).slice(0, 4).join('\n') || firstLine);
+            if (verified !== undefined && testResults.length < 30) {
+              testResults.push({ command: call.command, passed: verified, output: result.slice(0, 4000) });
+            }
+          } else if (call.kind === 'check' && testResults.length < 30) {
+            const errs = Number(/오류 (\d+)개/.exec(result)?.[1] ?? 0);
+            testResults.push({ command: 'CHECK (정적 검사)', passed: errs === 0, output: result.slice(0, 4000) });
+          } else if (call.kind === 'play' && testResults.length < 30) {
+            const ok = !/거부|실패|오류\]|오류 [1-9]|찾지 못|실행하지|없습니다|not found|unavailable/.test(result);
+            testResults.push({ command: describeCall(call), passed: ok, output: result.slice(0, 4000) });
+          }
           this.log.line(`${indent(result, call.kind === 'read' ? 3 : 40)}\n    (${((Date.now() - t0) / 1000).toFixed(1)}s)`, failed ? 'error' : 'result');
         }
+        if (truncNote) results.push(truncNote);
         if (deferred) {
           results.push(`(주의: 같은 응답의 수정/실행 도구 ${deferred}개는 실행하지 않았습니다. 위 조회 결과를 확인한 뒤 필요한 수정만 다시 요청하세요.)`);
         }
@@ -487,6 +816,7 @@ export class AgentSession {
           if (c.kind === 'check') {
             gate.errors = Number(/오류 (\d+)개/.exec(results[i] ?? '')?.[1] ?? 0);
             gate.errorText = gate.errors ? results[i] : '';
+            if (gate.errors) noteFailure(failures, 'CHECK 오류', results[i]);
           }
         });
         // 수정 직후 자동 검사: 문법·타입·IDE 오류·리소스 경로를 바로 돌려줘 다음 단계에서 고치게 한다
@@ -495,18 +825,37 @@ export class AgentSession {
           gate.codeChanged ||= changed.some((f) => /\.(py|m?jsx?|cjs|tsx?|dart|gd|cs|html?|kt|java|rs|go|lua|vue|svelte)$/i.test(f));
           if (autoCheck && !abort.signal.aborted) {
             const t0 = Date.now();
-            const rep = await runCheck(root, changed).catch((e) => ({ errors: 0, warnings: 0, problems: [], text: `[자동 검사] 실패: ${e.message}` }));
+            // 바뀐 파일 + 그 파일의 정의를 쓰는 다른 코드 파일도 함께 검사 (다른 곳에서 터지는 오류를 바로 잡도록)
+            const deps = [...impactFiles].filter((f) => !changed.includes(f) && /\.(py|m?jsx?|cjs|tsx?|dart|gd|cs|kt|java|rs|go|vue|svelte)$/i.test(f)).slice(0, 15);
+            impactFiles.clear();
+            const rep = await runCheck(root, [...changed, ...deps]).catch((e) => ({ errors: 0, warnings: 0, problems: [], text: `[자동 검사] 실패: ${e.message}` }));
             gate.errors = rep.errors;
             gate.errorText = rep.errors ? rep.text : '';
             results.push(rep.text);
+            if (rep.errors) noteFailure(failures, '수정 직후 자동 검사 오류', rep.text);
             this.log.line(`${indent(rep.text, 30)}\n    (${((Date.now() - t0) / 1000).toFixed(1)}s)`, rep.errors ? 'error' : 'result');
             if (rep.errors || rep.warnings) this.emit({ type: 'tool', id: `chk${Date.now()}`, title: `자동 검사: 오류 ${rep.errors} · 경고 ${rep.warnings}`, status: rep.errors ? 'error' : 'done', detail: rep.text.slice(0, 3000) });
           }
         }
         lastFailed = gate.errors > 0 || results.some((r) => /찾지 못했습니다|EDIT 형식 오류|여러 곳과 일치|exit code [1-9]|^\[?오류/m.test(r.split('\n').slice(0, 3).join('\n')));
+        this.directionState.filesRead = [...checkpoint.readPaths].slice(0, 20);
+        this.directionState.filesEdited = [...checkpoint.originals.keys()].map((f) => vscode.workspace.asRelativePath(f, false).split('\\').join('/')).slice(0, 20);
+        this.directionState.pendingImpact = [...gate.impact.keys()].slice(0, 15);
+        this.directionState.gateErrors = gate.errors;
         this.history.push({ role: 'user', content: `[도구 결과]\n${results.join('\n\n')}` });
-        if (step === maxSteps - 1) {
-          this.emit({ type: 'notice', level: 'warn', text: `최대 단계(${maxSteps})에 도달해 멈췄습니다. "계속"이라고 입력하면 이어서 진행합니다.` });
+        if (dupHits >= 3) {
+          dupHits = 0;
+          this.history.push({ role: 'user', content: `[반복 경고] 같은 조회·같은 수정을 계속 반복하고 있습니다. 필요한 내용은 이미 위에 있습니다. 원래 요청: "${gate.request}" — 아직 안 한 부분만 EDIT/FILE 로 수정하고, 다 했으면 결과를 보고하고 끝내세요.` });
+          this.log.line('[반복 감지] 같은 조회/수정 반복 → 다음 단계로 가도록 요청', 'info');
+        }
+        if (step === limit - 1) {
+          if (extended < 2 && lastEditStep >= step - 3 && loopHits < 2) {
+            extended++;
+            limit += Math.max(8, Math.round(maxSteps / 2));
+            this.log.line(`[단계 연장] 파일을 고치며 진행 중이라 한도를 ${limit}단계로 늘립니다`, 'info');
+          } else {
+            this.emit({ type: 'notice', level: 'warn', text: `최대 단계(${limit})에 도달해 멈췄습니다. "계속"이라고 입력하면 이어서 진행합니다. (설정 localAgent.maxSteps 로 늘릴 수 있습니다)` });
+          }
         }
       }
     } catch (e: any) {
@@ -520,9 +869,20 @@ export class AgentSession {
       }
     } finally {
       if (abort.signal.aborted) outcome = '중단';
-      this.log.line(`━━━━━━━━ ${outcome} · ${steps}단계 · 변경 파일 ${checkpoint.originals.size}개 · ${((Date.now() - started) / 1000).toFixed(1)}s ━━━━━━━━\n`, outcome === '오류' ? 'error' : 'head');
+      this.directionState.running = false;
+      this.directionState.filesRead = [...checkpoint.readPaths].slice(0, 20);
+      this.directionState.filesEdited = [...checkpoint.originals.keys()].map((f) => vscode.workspace.asRelativePath(f, false).split('\\').join('/')).slice(0, 20);
+      const durationSec = Math.round(((Date.now() - started) / 1000) * 10) / 10;
+      this.lastRun = { summary: finalText, steps, durationSec, outcome, toolLogs, testResults };
+      this.log.line(`━━━━━━━━ ${outcome} · ${steps}단계 · 변경 파일 ${checkpoint.originals.size}개 · ${durationSec.toFixed(1)}s ━━━━━━━━\n`, outcome === '오류' ? 'error' : 'head');
       this.abort = undefined;
       this.emit({ type: 'turn-end', changedFiles: checkpoint.originals.size });
+      // 원격: 이번 요청의 작업 로그를 서버에 남긴다 (다른 PC 에서 생긴 문제를 서버에서 바로 확인)
+      const turnLog = this.log.takeTurn?.() ?? '';
+      if (root && isRemote() && turnLog) {
+        const ver = vscode.extensions.getExtension('local.local-coding-agent')?.packageJSON?.version ?? '?';
+        void backend.post('/api/agentlog', { project: remoteProjectName(root), client: `vscode ${ver} · ${process.platform} · ${root.fsPath}`, text: turnLog.slice(-300_000) }, 20_000).catch(() => undefined);
+      }
       // 고친 파일만 바로 재색인 (다음 요청의 관련 코드 검색이 옛 코드를 주지 않게) — 서버는 바뀐 청크만 계산
       if (root && isRemote() && (checkpoint.originals.size || checkpoint.moves.length)) {
         const paths = new Set<string>([...checkpoint.originals.keys(), ...checkpoint.moves.flat()]);
@@ -537,6 +897,15 @@ export class AgentSession {
           }
           await backend.post('/api/remote/index', { project: remoteProjectName(root), files, deleted, partial: true }, 60_000).catch(() => undefined);
         })();
+      }
+      // 자동 반성: 이번 작업에서 실패/지적이 있었으면 서버(코딩 모델)가 재발 방지 규칙 한 줄을 실수 교훈으로 저장 → 다음 작업 프롬프트에 들어감
+      if (root && !opts.ask && outcome === '완료' && failures.length && (checkpoint.originals.size || failures.some((f) => f.startsWith('사용자 지적')))
+        && vscode.workspace.getConfiguration('localAgent').get<boolean>('learnFromMistakes', true)) {
+        const files = [...checkpoint.originals.keys()].map((f) => vscode.workspace.asRelativePath(f, false).split('\\').join('/'));
+        const log = this.log;
+        void backend.post('/api/lessons/reflect', { project: this.repoName || remoteProjectName(root), request: userText.slice(0, 500), failures, files, resolved: !this.directionState.gateErrors }, 120_000)
+          .then((res: any) => { if (res?.saved) { log.line(`[실수 교훈 저장] ${res.item?.text} (반복 ${res.item?.hits ?? 1}회)`, 'info'); this.emit({ type: 'notice', level: 'info', text: `🧠 [실수 교훈 저장 · 다음 작업부터 반영] ${res.item?.text}` }); } })
+          .catch(() => undefined);
       }
       // 작업 기록: 새 대화에서도 "어디까지 했는지" 알고 이어서 작업하도록 서버에 남긴다
       if (root && finalText && outcome === '완료') {
@@ -553,7 +922,36 @@ export class AgentSession {
    * 같은 독촉은 정해진 횟수까지만 (무한 반복 방지). 돌려줄 말이 없으면 '' → 정상 종료.
    */
   private async finishGate(root: vscode.Uri, checkpoint: Checkpoint, gate: { errors: number; errorText: string; ran: boolean; codeChanged: boolean;
-    nudges: { errors: number; markers: number; verify: number; intent: number } }, verify: boolean, debug: boolean): Promise<string> {
+    edited: boolean; wants: boolean; request: string;
+    impact: Map<string, string[]>; thorough: boolean; baseline: string[];
+    nudges: { errors: number; markers: number; verify: number; intent: number; change: number; impact: number; project: number } }, verify: boolean, debug: boolean): Promise<string> {
+    if (gate.impact.size && gate.nudges.impact < (gate.thorough ? 2 : 1)) {
+      gate.nudges.impact++;
+      const list = [...gate.impact.entries()].slice(0, 12).map(([f, n]) => `- ${f} (${n.join(', ')})`).join('\n');
+      return `[영향 범위 확인] 이번에 바꾼 정의를 쓰는 아래 파일을 아직 확인하지 않았습니다:\n${list}\n` +
+        `각 파일을 READ(또는 GREP)해서 바뀐 시그니처·필드·경로와 맞는지 확인하고, 안 맞으면 EDIT 로 함께 고치세요. ` +
+        `모두 그대로 동작한다면(예: 선택 인자 추가) 그 이유를 한 줄로 말하고 끝내세요.`;
+    }
+    // 정밀 모드: 프로젝트 전체 진단을 요청 시작 때와 비교 → 이번 수정으로 다른 파일에 새로 생긴 오류
+    if (gate.thorough && gate.codeChanged && gate.nudges.project < 2) {
+      await new Promise((r) => setTimeout(r, 2500)); // 언어 서버가 다시 분석할 시간
+      const fresh = newProblems(gate.baseline, projectProblems(root));
+      if (fresh.length) {
+        gate.nudges.project++;
+        this.log.line(`[전체 확인] 이번 수정 뒤 프로젝트에 새 오류 ${fresh.length}개`, 'error');
+        return `[전체 확인] 이번 수정 뒤 프로젝트 전체에서 새로 생긴 오류가 ${fresh.length}개 있습니다 (요청 전에는 없던 오류):\n` +
+          fresh.slice(0, 20).map((p) => `- ${p}`).join('\n') + (fresh.length > 20 ? `\n…외 ${fresh.length - 20}개` : '') +
+          `\n이번 수정이 원인이면 해당 파일을 READ 해서 고치세요. 이번 수정과 무관하면 그 이유를 한 줄로 말하고 끝내세요.`;
+      }
+      if (gate.nudges.project === 0) this.log.line('[전체 확인] 프로젝트 전체 진단: 새 오류 없음 ✓', 'result');
+      gate.nudges.project = 2;
+    }
+    if (gate.wants && !gate.edited && gate.nudges.change < 2) {
+      // 수정 요청인데 파일 내용 요약·"다음 작업을 알려 주세요"로 끝내려는 경우
+      gate.nudges.change++;
+      return `[요청 확인] 사용자 요청은 코드를 바꾸는 것입니다: "${gate.request}"\n아직 파일을 하나도 고치지 않았습니다. 파일 설명·요약이나 "무엇을 할까요?"로 끝내지 말고, 이미 읽은 내용으로 지금 EDIT/FILE 을 써서 수정하세요. ` +
+        '정말 수정할 수 없으면(대상을 찾을 수 없음 등) 그 이유와 필요한 정보를 한 줄로 말하고 끝내세요.';
+    }
     if (debug && !gate.codeChanged && gate.nudges.intent < 1) {
       gate.nudges.intent++;
       return '[오류 수정 확인] 오류 요청에 설명만 하고 끝내지 마세요. READ/GREP/CHECK로 원인 코드를 확인하고 수정한 뒤 원래 실패 동작을 검증하세요. 코드 변경이 불필요하거나 설치 승인/추가 정보가 필요하면 구체적인 근거와 필요한 조치를 설명하세요.';
@@ -619,4 +1017,18 @@ export class AgentSession {
       say('로컬 모델 엔진이 꺼져 있어 아직 코딩할 수 없습니다.\n- "30B 모델 다운로드해줘" → 권장 모델(18.6GB) 받기\n- "엔진 시작해줘" → 받아둔 모델로 엔진 실행\n- "모델 상태 알려줘"');
     }
   }
+}
+
+
+/** 프로젝트 전체 오류 진단 (IDE 언어 서버 기준 · 이 작업 폴더 안 · 오류만) → "경로:줄: 메시지" */
+function projectProblems(root: vscode.Uri): string[] {
+  const out: string[] = [];
+  const base = root.fsPath.replace(/\\/g, '/');
+  for (const [uri, diags] of vscode.languages.getDiagnostics()) {
+    const f = uri.fsPath.replace(/\\/g, '/');
+    if (!f.startsWith(base + '/') || /\/(node_modules|dist|build|out|target|\.git)\//.test(f)) continue;
+    const rel = f.slice(base.length + 1);
+    for (const d of diags) if (d.severity === vscode.DiagnosticSeverity.Error) out.push(`${rel}:${d.range.start.line + 1}: ${d.message.split('\n')[0].slice(0, 200)}`);
+  }
+  return out;
 }

@@ -19,6 +19,7 @@ interface AgentLog {
     fun line(text: String, level: String = "info") // info | head | tool | result | error
     fun raw(text: String) // 모델 토큰 스트림
     fun show()
+    fun takeTurn(): String = "" // 이번 요청의 로그 (서버로 보내 원격 PC 문제를 진단)
 }
 
 const val LOG_TOOL_WINDOW_ID = "Yang Coding 로그"
@@ -38,7 +39,12 @@ class AgentLogService(private val project: Project) : AgentLog, Disposable {
         else -> ConsoleViewContentType.NORMAL_OUTPUT
     }
 
+    private val turn = StringBuilder()
+
+    override fun takeTurn(): String = synchronized(turn) { val t = turn.toString(); turn.setLength(0); t }
+
     private fun print(text: String, type: ConsoleViewContentType) {
+        synchronized(turn) { turn.append(text); if (turn.length > 400_000) turn.delete(0, turn.length - 300_000) }
         val c = console
         if (c == null) synchronized(pending) { pending += text to type } else c.print(text, type)
     }

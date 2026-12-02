@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { Fragment, useCallback, useEffect, useRef, useState } from 'react';
+import RemoteAccess from './RemoteAccess.jsx';
 
 async function api(base, path, options = {}) {
   const res = await fetch(`${base}${path}`, { headers: { 'Content-Type': 'application/json' }, ...options });
@@ -119,6 +120,8 @@ export default function ServerAdmin({ apiBase }) {
       {error && <div className="aw-error" role="alert">{error}</div>}
       {msg && <div className="sa-msg">{msg}</div>}
 
+      <RemoteAccess apiBase={apiBase} />
+
       <section className="panel aw-card">
         <div className="panel-header"><div><p className="eyebrow">상태</p><h3>서비스</h3></div>
           <button type="button" className="secondary aw-small" onClick={refresh}>새로고침</button></div>
@@ -184,8 +187,10 @@ export default function ServerAdmin({ apiBase }) {
           <>
             {!cfg.launchd && <p className="aw-error">서비스 실행기가 아직 예전 방식입니다. 맥에서 <code>./scripts/server-mode.sh on</code> 을 한 번 실행해야 엔진 설정이 적용됩니다.</p>}
             <div className="sa-fields">
-              {cfg.fields.map((f) => (
-                <label key={f.key} className="field">
+              {cfg.fields.map((f, i) => (
+                <Fragment key={f.key}>
+                {f.group && f.group !== cfg.fields[i - 1]?.group && <h4 className="sa-group">{f.group}{f.group_help && <small>{f.group_help}</small>}</h4>}
+                <label className="field">
                   <span>{f.label}{f.service === 'engine' ? <em className="sa-tag">엔진 재시작</em> : <em className="sa-tag now">바로 적용</em>}</span>
                   {f.type === 'select' ? (
                     <select value={draft[f.key] ?? ''} onChange={(ev) => setDraft({ ...draft, [f.key]: ev.target.value })}>
@@ -196,6 +201,7 @@ export default function ServerAdmin({ apiBase }) {
                   )}
                   <small>{f.help}</small>
                 </label>
+                </Fragment>
               ))}
             </div>
             <div className="sa-actions">

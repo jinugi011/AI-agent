@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import RemoteDispatch from './RemoteDispatch';
 
-const KIND_LABELS = { constraint: '제약', style: '스타일', preference: '선호' };
+const KIND_LABELS = { constraint: '제약', style: '스타일', preference: '선호', mistake: '실수 교훈' };
+const SOURCE_LABELS = { user: '사용자 지적', auto: '자동 반성', manual: '직접 입력' };
 const SCOPE_LABELS = { global: '전체', language: '언어', profile: '프로젝트 유형', project: '프로젝트' };
 const ACTIVE = new Set(['queued', 'running']);
 
@@ -160,8 +162,11 @@ export default function AgentWorkbench({ apiBase, initialTask = '', onOpenChat, 
     await refresh();
   });
 
+  // 대상이 원격 PC 프로젝트면(파일이 그 PC 에 있음) 서버에서 실행하지 않고 그 PC 의 IDE 로 전달한다
+  const remoteSel = selectedRepo.startsWith('remote:') ? remoteProjects[selectedRepo.slice(7)] || { name: selectedRepo.slice(7) } : null;
   const startJob = (e) => {
     e.preventDefault();
+    if (remoteSel) return;
     run('job', async () => {
       const data = await api(apiBase, '/api/agent/run', {
         method: 'POST',
@@ -271,8 +276,8 @@ export default function AgentWorkbench({ apiBase, initialTask = '', onOpenChat, 
         <h4 className="aw-subhead">원격 PC 프로젝트</h4>
         <ul className="aw-list">
           {Object.values(remoteProjects).map((p) => (
-            <li key={p.name}>
-              <button type="button" className="aw-link" onClick={() => openArch(p.name)}>
+            <li key={p.name} className={selectedRepo === `remote:${p.name}` ? 'selected' : ''}>
+              <button type="button" className="aw-link" onClick={() => { setSelectedRepo(`remote:${p.name}`); openArch(p.name); }}>
                 <strong>{p.name}</strong>
                 <small>
                   {p.status === 'waiting-pc' ? `PC 대기 · ${p.client_path}` : `${p.profile || '?'} · 파일 ${p.files ?? '?'} · ${p.chunks ?? 0} chunks · ${p.status}`}
@@ -331,8 +336,18 @@ export default function AgentWorkbench({ apiBase, initialTask = '', onOpenChat, 
           <label className="field">
             <span>대상 레포</span>
             <select value={selectedRepo} onChange={(e) => setSelectedRepo(e.target.value)} required>
-              {repos.map((r) => <option key={r.name} value={r.name}>{r.name} ({r.profile})</option>)}
+              <optgroup label="이 맥의 레포 — 서버에서 바로 실행">
+                {repos.map((r) => <option key={r.name} value={r.name}>{r.name} ({r.profile})</option>)}
+              </optgroup>
+              <optgroup label="원격 PC 프로젝트 — 그 PC 의 IDE 로 전달해 실행">
+                {Object.values(remoteProjects).map((p) => (
+                  <option key={`remote:${p.name}`} value={`remote:${p.name}`}>
+                    {p.name} ({p.profile || '?'} · {p.status === 'waiting-pc' ? 'PC 대기' : `파일 ${p.files ?? '?'}`}{p.client_path ? ` · ${String(p.client_path).split(/[\\/]/).filter(Boolean).slice(-2).join('/')}` : ''})
+                  </option>
+                ))}
+              </optgroup>
             </select>
+            {remoteSel && <small className="aw-hint">파일이 원격 PC({remoteSel.client_path || '?'})에 있는 프로젝트입니다. 아래에서 그 프로젝트를 연 IDE 를 골라 전달하면, 그 PC 의 Yang Coding 이 확인 후 코드를 고칩니다.</small>}
           </label>
           <label className="field">
             <span>만들 기능 / 요구사항</span>
@@ -344,7 +359,7 @@ export default function AgentWorkbench({ apiBase, initialTask = '', onOpenChat, 
               onChange={(e) => setTask(e.target.value)}
             />
           </label>
-          <div className="aw-row aw-row-end">
+          {!remoteSel && <div className="aw-row aw-row-end">
             <label className="field">
               <span>최대 반복</span>
               <input type="number" min={1} max={10} value={iterations} onChange={(e) => setIterations(e.target.value)} />
@@ -352,8 +367,11 @@ export default function AgentWorkbench({ apiBase, initialTask = '', onOpenChat, 
             <button type="submit" disabled={!selectedRepo || busy === 'job' || ACTIVE.has(activeJob?.status)}>
               {ACTIVE.has(activeJob?.status) ? '실행 중…' : '에이전트 실행'}
             </button>
-          </div>
+          </div>}
         </form>
+        {remoteSel && (
+          <RemoteDispatch key={selectedRepo} apiBase={apiBase} runId={`workbench-${remoteSel.name}`} task={task} mode="implementation" preferProject={remoteSel.name} />
+        )}
 
         {activeJob && (
           <div className="aw-job">
@@ -445,7 +463,7 @@ export default function AgentWorkbench({ apiBase, initialTask = '', onOpenChat, 
           <button type="submit" disabled={busy === 'pref'}>저장</button>
         </form>
         <ul className="aw-prefs">
-          {prefs.map((p) => (
+          {prefs.filter((p) => p.kind !== 'mistake').map((p) => (
             <li key={p.id}>
               <span className={`aw-kind ${p.kind}`}>{KIND_LABELS[p.kind]}</span>
               <span className="aw-pref-text">
@@ -455,6 +473,24 @@ export default function AgentWorkbench({ apiBase, initialTask = '', onOpenChat, 
               <button type="button" className="secondary aw-small" aria-label="삭제" onClick={() => deletePref(p.id)}>×</button>
             </li>
           ))}
+        </ul>
+        <div className="aw-lessons-head">
+          <h4>실수 교훈 · 자동 학습 ({prefs.filter((p) => p.kind === 'mistake').length}개)</h4>
+          <small>작업 중 오류·영향 범위 경고·사용자 지적이 있으면 끝난 뒤 재발 방지 규칙을 저장합니다. 작업마다 관련 있는 것만 최대 5개 들어가고, 3회 이상 반복된 실수는 하네스 규칙으로 만들 후보입니다.</small>
+        </div>
+        <ul className="aw-prefs">
+          {prefs.filter((p) => p.kind === 'mistake')
+            .sort((a, b) => (b.hits || 1) - (a.hits || 1) || String(b.last_seen || b.created_at).localeCompare(String(a.last_seen || a.created_at)))
+            .map((p) => (
+              <li key={p.id}>
+                <span className={`aw-kind mistake${(p.hits || 1) >= 3 ? ' hot' : ''}`} title={(p.hits || 1) >= 3 ? '자주 반복됨 → 하네스 규칙 후보' : ''}>{(p.hits || 1)}회</span>
+                <span className="aw-pref-text">
+                  {p.text}
+                  <small> · {SOURCE_LABELS[p.source] || '직접 입력'}{p.scope !== 'global' ? ` · ${SCOPE_LABELS[p.scope]}: ${p.scope_value}` : ''}{p.last_seen ? ` · 최근 ${String(p.last_seen).slice(0, 10)}` : ''}</small>
+                </span>
+                <button type="button" className="secondary aw-small" aria-label="삭제" onClick={() => deletePref(p.id)}>×</button>
+              </li>
+            ))}
         </ul>
       </section>
     </div>

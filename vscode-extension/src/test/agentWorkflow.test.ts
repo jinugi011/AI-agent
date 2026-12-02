@@ -49,3 +49,36 @@ test('말만 하고 도구 없이 끝낸 응답 감지', async () => {
   assert.equal(announcesAction('수정 완료했습니다. 헤더 버튼을 제거했습니다.'), false);
   assert.equal(announcesAction('어떤 방식으로 구현할까요?'), false);
 });
+
+test('wantsChange: 수정 요청과 질문 구분', async () => {
+  const { wantsChange } = await import('../agentWorkflow');
+  assert.equal(wantsChange('편집중 이전상태 되돌리기버튼이야 그리고 밑에 텍스트 리셋을 빼'), true);
+  assert.equal(wantsChange('방금 만든 버튼이 동작안해'), true);
+  assert.equal(wantsChange('수정하지말고 색상값만 알려달라고'), false);
+  assert.equal(wantsChange('현재 모든 모달의 리스트를 알려줘'), false);
+});
+
+test('잘린 FILE 블록과 마크다운으로만 보여 준 코드 감지', async () => {
+  const { unclosedBlock, markdownOnlyFiles } = await import('../agentWorkflow');
+  assert.equal(unclosedBlock('작성합니다\n<<<FILE scripts/game_manager.gd\nextends Node\nfunc _ready():\n'), 'FILE scripts/game_manager.gd');
+  assert.equal(unclosedBlock('<<<FILE a.gd\nx\nFILE>>>\n'), null);
+  assert.deepEqual(markdownOnlyFiles('### scripts/player.gd\n```gdscript\nextends Node\nvar a = 1\nvar b = 2\nfunc _ready():\n\tpass\n```'), ['scripts/player.gd']);
+  assert.deepEqual(markdownOnlyFiles('예시:\n```\na\n```'), []);
+});
+
+import { newProblems, cleanRefined, refineUserMessage, blindEditMessage } from '../agentWorkflow';
+
+test('정밀 모드: 요청 전부터 있던 오류는 빼고 새 오류만 (줄 번호 이동 무시)', () => {
+  const before = ['a.ts:10: Cannot find name x', 'b.java:3: missing ;'];
+  const after = ['a.ts:12: Cannot find name x', 'c.tsx:5: Property userName does not exist', 'b.java:3: missing ;'];
+  assert.deepEqual(newProblems(before, after), ['c.tsx:5: Property userName does not exist']);
+  assert.deepEqual(newProblems([], []), []);
+  assert.match(blindEditMessage('write', 'src/a.ts'), /READ/);
+});
+
+test('요청 다듬기: 군말·생각 태그 제거, 자료 포함', () => {
+  assert.equal(cleanRefined('<think>음</think>정리했습니다.\n[목표] 알림 추가\n[대상] BIZALERT'), '[목표] 알림 추가\n[대상] BIZALERT');
+  assert.equal(cleanRefined('```\n[목표] x\n```'), '[목표] x');
+  const msg = refineUserMessage('알림 넣어줘', { project: 'gehs', files: ['a/BizAlert.tsx'], file: 'x.java' });
+  assert.match(msg, /gehs[\s\S]*BizAlert\.tsx[\s\S]*알림 넣어줘/);
+});

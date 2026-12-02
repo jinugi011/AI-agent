@@ -18,10 +18,15 @@ from . import archinfo
 from .vector_store import STYLE_CONFIG_FILES, CodeVectorStore
 
 REGISTRY = Path(settings.state_dir) / "remote_projects.json"
-MAX_FILES = 3000
+MAX_FILES = 8000
 MAX_FILE_BYTES = 200_000
-MAX_TOTAL_BYTES = 30_000_000
+MAX_TOTAL_BYTES = 60_000_000
 HEARTBEAT_SECONDS = 15
+
+
+def _heartbeat() -> int:
+    from .sysadmin import env_int
+    return env_int("REMOTE_HEARTBEAT") or HEARTBEAT_SECONDS
 _lock = threading.Lock()
 _jobs_guard = threading.Lock()
 _project_locks: Dict[str, threading.Lock] = {}
@@ -95,6 +100,41 @@ def _clean_rel(path: str) -> Optional[str]:
     return str(p)
 
 
+_LANG_EXT = {".ts": "typescript", ".tsx": "typescript", ".js": "javascript", ".jsx": "javascript", ".java": "java", ".kt": "kotlin",
+             ".py": "python", ".dart": "dart", ".swift": "swift", ".go": "go", ".rs": "rust", ".cpp": "cpp", ".cc": "cpp", ".c": "c",
+             ".gd": "gdscript", ".cs": "csharp", ".vue": "vue", ".lua": "lua"}
+
+
+def main_languages(docs: Dict[str, str]) -> str:
+    """실제 파일 수로 주 언어를 정한다 (루트에 build.gradle 만 있다고 kotlin 으로 보지 않게). 10% 넘는 언어를 많은 순으로."""
+    cnt: Dict[str, int] = {}
+    for rel in docs:
+        lang = _LANG_EXT.get(Path(rel).suffix.lower())
+        if lang:
+            cnt[lang] = cnt.get(lang, 0) + 1
+    total = sum(cnt.values())
+    if not total:
+        return ""
+    return ", ".join(k for k, v in sorted(cnt.items(), key=lambda x: -x[1]) if v / total >= 0.1)[:60]
+
+
+def detect_stack(docs: Dict[str, str]) -> str:
+    """모노레포: 하위 폴더(2단계까지)의 프로젝트 마커마다 '폴더: 프로필' 로 정리 (예: 'frontend: react-web · .: spring-boot')"""
+    roots: Dict[str, Dict[str, str]] = {}
+    for rel in docs:
+        parts = rel.split("/")
+        if len(parts) <= 3 and parts[-1] in {"package.json", "pubspec.yaml", "build.gradle", "build.gradle.kts", "pom.xml", "Cargo.toml", "go.mod", "pyproject.toml", "requirements.txt"}:
+            roots.setdefault("/".join(parts[:-1]) or ".", {})
+    out = []
+    for base in sorted(roots, key=lambda b: (b != ".", b)):
+        pre = "" if base == "." else base + "/"
+        prof = detect_profile_from(lambda n, p=pre: (p + n) in docs, lambda n, p=pre: docs.get(p + n))
+        parent_same = any(k == prof.key and (b == "." or base.startswith(b + "/")) for b, k in (o.split(": ", 1) for o in out)) if prof else True
+        if prof and not parent_same:
+            out.append(f"{base}: {prof.key}")
+    return " · ".join(out[:6])
+
+
 def start_index(store: CodeVectorStore, project: str, files: List[dict], language: str = "", arch: str = "auto",
                 client_path: str = "") -> dict:
     """업로드 파일 검증 → 프로필 감지 → 백그라운드 색인 (Cloudflare 100초 응답 제한 회피)."""
@@ -112,14 +152,15 @@ def start_index(store: CodeVectorStore, project: str, files: List[dict], languag
             continue
         total += len(content)
         if total > MAX_TOTAL_BYTES:
-            raise ValueError("업로드 용량이 너무 큽니다 (최대 30MB)")
+            raise ValueError("업로드 용량이 너무 큽니다 (최대 60MB)")
         docs[rel] = content
 
     profile = detect_profile_from(lambda n: n in docs, lambda n: docs.get(n))
     record = {
         "name": name,
         "profile": profile.key if profile else "",
-        "language": language or (profile.language if profile else ""),
+        "language": language or main_languages(docs) or (profile.language if profile else ""),
+        "stack": detect_stack(docs),
         "files": len(docs),
         "status": "indexing",
         "requested_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
@@ -170,7 +211,7 @@ def _run_jobs(name: str) -> None:
         update["last_job_id"] = job_id
         _set(name, update)
         # 아키텍처 분석 (큰 프로젝트의 레이어·패턴·코딩 규칙) — 없거나 오래됐을 때만, 코딩 모델로 1분 정도
-        if ok and not newer and (arch == "force" or (arch == "auto" and not archinfo.is_fresh(name))):
+        if ok and not newer and (arch == "force" or (arch == "auto" and not archinfo.is_fresh(name, len(docs)))):
             _set(name, {"arch_status": "analyzing"})
             try:
                 archinfo.analyze(name, docs)
@@ -246,7 +287,7 @@ def stream_generate(body: dict) -> Iterator[str]:
         yield json.dumps({"ping": 1}) + "\n"  # 즉시 첫 바이트 전송
         while True:
             try:
-                item = q.get(timeout=HEARTBEAT_SECONDS)
+                item = q.get(timeout=_heartbeat())
             except queue.Empty:
                 yield json.dumps({"ping": 1}) + "\n"
                 continue

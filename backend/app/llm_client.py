@@ -69,7 +69,7 @@ def chat(
                 "grammar": grammar,
                 "stop": stop or [],
             },
-            settings.engine_timeout,
+            float(__import__("os").environ.get("ENGINE_TIMEOUT") or settings.engine_timeout),
         )
         return LLMResult(
             text=res["text"],

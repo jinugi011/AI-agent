@@ -78,7 +78,17 @@ class Checkpoint {
 }
 
 object FileOps {
-    fun resolveInRoot(root: Path, rel: String): Path {
+    /** 모델이 쓴 경로를 작업 폴더 기준 상대 경로로 정리: Godot 의 res:// · 앞의 / · 작업 폴더 절대 경로 · 역슬래시 · 따옴표 */
+    fun cleanRel(rootPath: String, rel: String): String {
+        var r = rel.trim().trim('`', '\'', '"').replace(Regex("^(res|user)://", RegexOption.IGNORE_CASE), "").replace('\\', '/')
+        val rootN = rootPath.replace('\\', '/').trimEnd('/')
+        r = if (r.lowercase().startsWith(rootN.lowercase() + "/")) r.substring(rootN.length + 1)
+            else if (!Regex("^[a-zA-Z]:/").containsMatchIn(r)) r.replace(Regex("^(\\./|/)+"), "") else r
+        return r.ifEmpty { "." }
+    }
+
+    fun resolveInRoot(root: Path, rel0: String): Path {
+        val rel = cleanRel(root.toString(), rel0)
         val abs = root.resolve(rel).normalize()
         require(abs.startsWith(root.normalize())) { "프로젝트 밖 경로는 사용할 수 없습니다: $rel" }
         require(".git" !in abs.relativeTo(root).map { it.name }) { ".git 내부는 수정할 수 없습니다" }
@@ -149,9 +159,37 @@ object FileOps {
         }
     }
 
-    fun write(project: Project, path: Path, content: String) {
+    private val permAsked = mutableSetOf<String>()
+    private val osName get() = System.getProperty("os.name").let { if (it.startsWith("Windows")) "Windows" else if (it.startsWith("Mac")) "macOS" else "Linux" }
+
+    fun permissionHelp(code: String): String = if (osName == "Windows")
+        "Windows 에서 쓰기가 막혔습니다 ($code). 확인할 것: ① 파일/폴더 '읽기 전용' 속성 ② Windows 보안 → 랜섬웨어 방지 → '제어된 폴더 액세스'에서 IDE 허용 ③ 백신·OneDrive 가 파일을 잠그는지 ④ 폴더가 다른 계정(관리자) 소유인지"
+        else "$osName 에서 쓰기가 막혔습니다 ($code). 폴더 소유자·권한(ls -l)을 확인하세요" + if (osName == "macOS") " · 시스템 설정 → 개인정보 보호 및 보안 → 전체 디스크 접근 권한에 IDE 추가" else ""
+
+    /** 운영체제별 권한 부여 명령을 사용자 승인 후 실행 (폴더마다 한 번) */
+    fun fixPermission(path: Path, code: String, approve: ((String, String) -> Boolean)?): Boolean {
+        val dir = path.parent.toString()
+        if (approve == null || !permAsked.add(dir)) return false
+        val cmd = if (osName == "Windows")
+            listOf("powershell.exe", "-NoProfile", "-Command", "if (Test-Path -LiteralPath '$path') { attrib -R '$path' }; attrib -R '$dir'; icacls '$dir' /grant \"$(${'$'}env:USERNAME):(OI)(CI)M\"")
+            else listOf("/bin/sh", "-c", "chmod u+w '$dir'; [ ! -e '$path' ] || chmod u+w '$path'")
+        if (!approve("쓰기 권한 복구 ($osName)", "$osName 에서 '$path' 에 쓸 권한이 없습니다 ($code).\n현재 사용자에게 쓰기 권한을 주고 다시 저장할까요?\n명령: ${cmd.last()}")) return false
+        return runCatching { ProcessBuilder(cmd).redirectErrorStream(true).start().waitFor(30, java.util.concurrent.TimeUnit.SECONDS) }.getOrDefault(false)
+    }
+
+    /** 요청을 시작할 때 작업 폴더에 실제로 쓸 수 있는지 확인. 막혀 있으면 승인 받아 권한 복구. 문제 없으면 "" */
+    fun preflightWrite(root: Path, approve: ((String, String) -> Boolean)?): String {
+        val probe = root.resolve(".yang-write-test-${ProcessHandle.current().pid()}")
+        fun tryWrite(): String = try { Files.writeString(probe, "ok"); val ok = Files.readString(probe) == "ok"; Files.deleteIfExists(probe); if (ok) "" else "MISMATCH" }
+            catch (e: java.nio.file.AccessDeniedException) { "ACCESS_DENIED" } catch (e: Exception) { e.javaClass.simpleName }
+        var code = tryWrite()
+        if (code == "ACCESS_DENIED" && fixPermission(probe, code, approve)) code = tryWrite()
+        return if (code.isEmpty()) "" else "작업 폴더($root)에 파일을 쓸 수 없습니다 · $osName · $code\n${permissionHelp(code)}"
+    }
+
+    fun write(project: Project, path: Path, content: String, approve: ((String, String) -> Boolean)? = null) {
         val text = content.replace("\r\n", "\n")
-        ApplicationManager.getApplication().invokeAndWait {
+        runCatching { ApplicationManager.getApplication().invokeAndWait {
             WriteCommandAction.runWriteCommandAction(project, "Yang Coding 편집", "local-agent", {
                 val parent = VfsUtil.createDirectoryIfMissing(path.parent.toString())
                     ?: throw IllegalStateException("폴더를 만들 수 없습니다: ${path.parent}")
@@ -164,14 +202,26 @@ object FileOps {
                     VfsUtil.saveText(vf, text)
                 }
             })
-        }
+        } } // 실패하면 아래에서 디스크에 직접 쓴다
         // 디스크에 실제로 써졌는지 확인: IDE 파일 시스템이 어긋나 있으면(밖에서 만든 파일 등) 직접 쓰고 IDE 에 알린다
         if (runCatching { Files.readString(path).replace("\r\n", "\n") }.getOrNull() != text) {
-            Files.createDirectories(path.parent)
-            Files.writeString(path, text)
+            var attempt = 0
+            while (true) {
+                try {
+                    Files.createDirectories(path.parent)
+                    Files.writeString(path, text)
+                    break
+                } catch (e: java.nio.file.AccessDeniedException) {
+                    if (attempt++ < 2 && fixPermission(path, "ACCESS_DENIED", approve)) continue
+                    throw IllegalStateException("파일 저장 실패: $path\n${permissionHelp("ACCESS_DENIED")}")
+                } catch (e: java.nio.file.FileSystemException) {
+                    if (attempt++ < 5) { Thread.sleep(400); continue } // 다른 프로그램이 잠시 잠금
+                    throw IllegalStateException("파일 저장 실패: $path (${e.reason ?: e.message})\n${permissionHelp("LOCKED")}")
+                }
+            }
             LocalFileSystem.getInstance().refreshAndFindFileByNioFile(path)?.refresh(false, false)
             if (runCatching { Files.readString(path).replace("\r\n", "\n") }.getOrNull() != text)
-                throw IllegalStateException("파일 저장 실패: $path (권한·잠금·동기화 프로그램 확인)")
+                throw IllegalStateException("파일 저장 실패: $path\n${permissionHelp("MISMATCH")}")
         }
     }
 
@@ -372,9 +422,9 @@ fun executeTool(call: ToolCall, host: ToolHost): String {
                 }
                 host.checkpoint.record(path, before)
                 host.originals[id] = before ?: ""
-                FileOps.write(host.project, path, after)
+                FileOps.write(host.project, path, after) { t, d -> host.approve("run", t, d) }
                 emit(title, "done", id, mapOf("path" to rel, "added" to added, "removed" to removed))
-                "[$title] 완료 (+$added −$removed)$warn$styleNote"
+                "[$title] 완료 (+$added −$removed) · 저장 위치 $path$warn$styleNote"
             }
 
             is ToolCall.Run -> {

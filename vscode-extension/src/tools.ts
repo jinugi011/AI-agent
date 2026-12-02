@@ -1,7 +1,8 @@
 /** 도구 실행기: 모델이 요청한 도구를 VS Code 안에서 실행하고, 결과 텍스트를 모델에게 돌려준다. */
-import { ApprovalKind, needsInstallApproval } from './agentWorkflow';
+import { ApprovalKind, LocalRule, needsInstallApproval } from './agentWorkflow';
 import { spawn } from 'child_process';
 import * as path from 'path';
+import { skipUsageFile } from './impact';
 import * as vscode from 'vscode';
 import { backend, isRemote } from './clients';
 import { applySearchReplace, lineDiffStats, ToolCall } from './protocol';
@@ -87,7 +88,17 @@ export class OriginalContentProvider implements vscode.TextDocumentContentProvid
   }
 }
 
+/** 모델이 쓴 경로를 작업 폴더 기준 상대 경로로 정리: Godot 의 res:// · 앞의 / · 작업 폴더 절대 경로 · 역슬래시 · 따옴표 */
+export function cleanRel(rootPath: string, rel: string): string {
+  let r = rel.trim().replace(/^[`'"]+|[`'"]+$/g, '').replace(/^(res|user):\/\//i, '').split('\\').join('/');
+  const rootN = rootPath.split('\\').join('/').replace(/\/+$/, '');
+  if (r.toLowerCase().startsWith(rootN.toLowerCase() + '/')) r = r.slice(rootN.length + 1);
+  else if (!/^[a-zA-Z]:\//.test(r)) r = r.replace(/^(\.\/|\/)+/, '');
+  return r || '.';
+}
+
 export function resolveInRoot(root: vscode.Uri, rel: string): vscode.Uri {
+  rel = cleanRel(root.fsPath, rel);
   const abs = path.resolve(root.fsPath, rel);
   const relToRoot = path.relative(root.fsPath, abs);
   if (relToRoot.startsWith('..') || path.isAbsolute(relToRoot)) {
@@ -128,10 +139,97 @@ async function writeDocument(uri: vscode.Uri, content: string): Promise<void> {
       if (await vscode.workspace.applyEdit(edit)) await doc.save();
     }
   } catch { /* 아래에서 확인 후 직접 쓴다 */ }
-  if (norm(await readText(uri)) === want) return;
-  await vscode.workspace.fs.createDirectory(vscode.Uri.file(path.dirname(uri.fsPath)));
-  await vscode.workspace.fs.writeFile(uri, Buffer.from(content, 'utf8'));
-  if (norm(await readText(uri)) !== want) throw new Error(`파일 저장 실패: ${uri.fsPath} (권한·잠금·동기화 프로그램 확인)`);
+  // 편집기 버퍼가 아니라 실제 디스크를 확인한다 (열린 문서만 바뀌고 저장이 안 된 경우를 잡기 위해)
+  const fs = require('fs') as typeof import('fs');
+  const onDisk = () => { try { return fs.readFileSync(uri.fsPath, 'utf8'); } catch { return null; } };
+  if (norm(onDisk()) === want) return;
+  try {
+    await vscode.workspace.fs.createDirectory(vscode.Uri.file(path.dirname(uri.fsPath)));
+    await vscode.workspace.fs.writeFile(uri, Buffer.from(content, 'utf8'));
+  } catch { /* Node fs 로 다시 */ }
+  if (norm(onDisk()) === want) { await syncOpenDoc(uri); return; }
+  await nodeWrite(uri.fsPath, content);
+  if (norm(onDisk()) !== want) throw new Error(`파일 저장 실패: ${uri.fsPath}\n${permissionHelp('')}`);
+  await syncOpenDoc(uri);
+}
+
+// ---- 운영체제별 쓰기 권한 확인 · 복구 (필요하면 사용자 승인 후 권한 부여) ------------------------------------
+let permHost: ToolHost | null = null; // 지금 도구를 실행 중인 세션 (권한 복구 승인을 받기 위해)
+const permAsked = new Set<string>();
+const osName = () => (process.platform === 'win32' ? 'Windows' : process.platform === 'darwin' ? 'macOS' : 'Linux');
+
+export function permissionHelp(code: string): string {
+  if (process.platform === 'win32') {
+    return `Windows 에서 쓰기가 막혔습니다${code ? ` (${code})` : ''}. 확인할 것: ① 파일/폴더 '읽기 전용' 속성 ② Windows 보안 → 랜섬웨어 방지 → '제어된 폴더 액세스'가 켜져 있으면 Code.exe 허용 ` +
+      '③ 백신·OneDrive 동기화가 파일을 잠그고 있는지 ④ 폴더가 다른 계정(관리자) 소유인지 → VS Code 를 그 계정으로 실행하거나 폴더 권한 변경';
+  }
+  return `${osName()} 에서 쓰기가 막혔습니다${code ? ` (${code})` : ''}. 폴더 소유자·권한(ls -l)을 확인하세요${process.platform === 'darwin' ? ' · 시스템 설정 → 개인정보 보호 및 보안 → 전체 디스크 접근 권한에 VS Code 추가' : ''}.`;
+}
+
+/** 권한 부여 명령 (현재 사용자에게 쓰기 권한) — 승인 후 실행 */
+function permissionFixCommand(target: string, dir: string): string {
+  if (process.platform === 'win32') {
+    return `if (Test-Path -LiteralPath '${target}') { attrib -R '${target}' }; attrib -R '${dir}'; icacls '${dir}' /grant "$($env:USERNAME):(OI)(CI)M"`;
+  }
+  return `chmod u+w '${dir}'${target !== dir ? ` && ([ ! -e '${target}' ] || chmod u+w '${target}')` : ''}`;
+}
+
+async function fixPermission(file: string, code: string): Promise<boolean> {
+  const host = permHost;
+  const dir = path.dirname(file);
+  if (!host || permAsked.has(dir)) return false;
+  permAsked.add(dir);
+  const cmd = permissionFixCommand(file, dir);
+  const ok = await host.approve('run', `쓰기 권한 복구 (${osName()})`,
+    `${osName()} 에서 '${file}' 에 쓸 권한이 없습니다 (${code}).\n현재 사용자에게 쓰기 권한을 주고 다시 저장할까요?\n명령: ${cmd}`);
+  if (!ok) return false;
+  const r = await runShell(cmd, host.root.fsPath, host.signal, 30_000);
+  host.emit({ type: 'tool', id: `perm${Date.now()}`, title: `쓰기 권한 복구 (${osName()})`, status: r.code === 0 ? 'done' : 'error', detail: r.output.slice(-2000) });
+  return true;
+}
+
+/** Node fs 로 직접 쓴다: 잠김(EBUSY)은 잠시 뒤 재시도, 권한(EPERM/EACCES)은 승인 받아 복구 후 재시도 */
+async function nodeWrite(file: string, content: string): Promise<void> {
+  const fs = require('fs') as typeof import('fs');
+  for (let attempt = 0; ; attempt++) {
+    try {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, content, 'utf8');
+      return;
+    } catch (e: any) {
+      const code = String(e?.code ?? '');
+      if ((code === 'EBUSY' || code === 'EAGAIN') && attempt < 5) { await new Promise((r) => setTimeout(r, 400)); continue; } // Godot·백신이 잠시 잡고 있음
+      if ((code === 'EPERM' || code === 'EACCES') && attempt < 3 && (await fixPermission(file, code))) continue;
+      throw new Error(`파일 저장 실패 (${code || e?.message}): ${file}\n${permissionHelp(code)}`);
+    }
+  }
+}
+
+/** 요청을 시작할 때 작업 폴더에 실제로 쓸 수 있는지 확인 (운영체제별). 막혀 있으면 승인 받아 권한 복구를 시도. 문제 없으면 '' */
+export async function preflightWrite(host: ToolHost): Promise<string> {
+  const fs = require('fs') as typeof import('fs');
+  const probe = path.join(host.root.fsPath, `.yang-write-test-${process.pid}`);
+  const tryWrite = () => {
+    try { fs.writeFileSync(probe, 'ok', 'utf8'); const ok = fs.readFileSync(probe, 'utf8') === 'ok'; fs.unlinkSync(probe); return ok ? '' : 'MISMATCH'; }
+    catch (e: any) { return String(e?.code ?? e?.message ?? 'ERR'); }
+  };
+  let code = tryWrite();
+  if (!code) return '';
+  permHost = host;
+  if ((code === 'EPERM' || code === 'EACCES') && (await fixPermission(probe, code))) code = tryWrite();
+  return code ? `작업 폴더(${host.root.fsPath})에 파일을 쓸 수 없습니다 · ${osName()} · ${code}\n${permissionHelp(code)}` : '';
+}
+
+/** 디스크에 직접 쓴 뒤, 같은 파일이 편집기에 열려 있으면 디스크 내용으로 다시 읽게 한다 (옛 버퍼가 덮어쓰지 않게) */
+async function syncOpenDoc(uri: vscode.Uri): Promise<void> {
+  const doc = vscode.workspace.textDocuments.find((d) => d.uri.fsPath === uri.fsPath);
+  if (!doc) return;
+  if (doc.isDirty) {
+    const text = require('fs').readFileSync(uri.fsPath, 'utf8');
+    const e = new vscode.WorkspaceEdit();
+    e.replace(doc.uri, new vscode.Range(doc.positionAt(0), doc.positionAt(doc.getText().length)), text);
+    if (await vscode.workspace.applyEdit(e)) await doc.save();
+  }
 }
 
 function truncate(s: string, max = MAX_OUT): string {
@@ -176,7 +274,65 @@ function runShell(command: string, cwd: string, signal: AbortSignal, timeoutMs =
 
 let seq = 0;
 
+const RULES_REL = '.yang/rules.json';
+
+/** 프로젝트 로컬 영구 규칙(.yang/rules.json) 읽기 — 세션이 끊기거나 서버가 오프라인이어도 유지된다. */
+export async function loadLocalRules(root: vscode.Uri): Promise<LocalRule[]> {
+  try {
+    const raw = await readText(vscode.Uri.joinPath(root, ...RULES_REL.split('/')));
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((x) => x && typeof x.text === 'string' && x.text.trim()) : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function saveLocalRule(root: vscode.Uri, rule: Omit<LocalRule, 'id' | 'created_at'> & { id?: string }): Promise<LocalRule> {
+  const clean = rule.text.replace(/\s+/g, ' ').trim();
+  const list = await loadLocalRules(root);
+  const existing = list.find((r) => r.text.replace(/\s+/g, ' ').trim().toLowerCase() === clean.toLowerCase());
+  if (existing) {
+    if (rule.kind === 'constraint' || (rule.kind === 'mistake' && existing.kind !== 'constraint')) {
+      existing.kind = rule.kind;
+    }
+    if (rule.id && !existing.id) existing.id = rule.id;
+    await writeLocalRules(root, list);
+    return existing;
+  }
+  const item: LocalRule = {
+    id: rule.id || `loc_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+    kind: rule.kind || 'constraint',
+    scope: rule.scope || 'project',
+    scope_value: rule.scope_value || '',
+    text: clean,
+    created_at: new Date().toISOString(),
+  };
+  list.push(item);
+  await writeLocalRules(root, list.slice(-100));
+  return item;
+}
+
+export async function deleteLocalRule(root: vscode.Uri, id: string, text?: string): Promise<boolean> {
+  const list = await loadLocalRules(root);
+  const norm = text ? text.replace(/\s+/g, ' ').trim().toLowerCase() : '';
+  const kept = list.filter((r) => r.id !== id && (!norm || r.text.replace(/\s+/g, ' ').trim().toLowerCase() !== norm));
+  if (kept.length === list.length) return false;
+  await writeLocalRules(root, kept);
+  return true;
+}
+
+async function writeLocalRules(root: vscode.Uri, list: LocalRule[]): Promise<void> {
+  try {
+    const dir = vscode.Uri.joinPath(root, '.yang');
+    await vscode.workspace.fs.createDirectory(dir);
+    await vscode.workspace.fs.writeFile(vscode.Uri.joinPath(dir, '.gitignore'), Buffer.from('*\n'));
+    await vscode.workspace.fs.writeFile(vscode.Uri.joinPath(dir, 'rules.json'), Buffer.from(JSON.stringify(list, null, 2), 'utf8'));
+  } catch { /* 로컬 쓰기 실패 시 서버 저장만 유지 */ }
+}
+
 export async function executeTool(call: ToolCall, host: ToolHost, diffProvider: OriginalContentProvider): Promise<string> {
+  permHost = host;
   const id = `t${Date.now()}-${seq++}`;
   const emit = (title: string, status: 'running' | 'done' | 'error' | 'denied', extra: Partial<Extract<UiEvent, { type: 'tool' }>> = {}) =>
     host.emit({ type: 'tool', id, title, status, ...extra });
@@ -311,7 +467,7 @@ export async function executeTool(call: ToolCall, host: ToolHost, diffProvider: 
         diffProvider.put(id, before ?? '');
         await writeDocument(uri, after);
         emit(title, 'done', { diff: { path: call.path, ...stats }, detail: id });
-        return `[${title}] 완료 (+${stats.added} −${stats.removed})${warn}${styleNote}`;
+        return `[${title}] 완료 (+${stats.added} −${stats.removed}) · 저장 위치 ${uri.fsPath}${warn}${styleNote}`;
       }
 
       case 'run': {
@@ -352,9 +508,15 @@ export async function executeTool(call: ToolCall, host: ToolHost, diffProvider: 
 
       case 'remember': {
         const scopeValue = call.scope === 'project' ? call.scopeValue || host.repoName : call.scopeValue;
-        await backend.post('/api/preferences', { text: call.text, kind: call.memKind, scope: call.scope, scope_value: scopeValue });
-        emit(`Remember (${call.memKind}/${call.scope}${scopeValue ? ':' + scopeValue : ''})`, 'done', { detail: call.text });
-        return `[REMEMBER] 저장됨: ${call.text}`;
+        const kind = ['style', 'preference', 'constraint', 'mistake'].includes(call.memKind) ? call.memKind : 'constraint';
+        let savedId: string | undefined;
+        try {
+          const res: any = await backend.post('/api/preferences', { text: call.text, kind, scope: call.scope, scope_value: scopeValue });
+          savedId = res?.item?.id;
+        } catch { /* 서버 오프라인이어도 로컬 .yang/rules.json 에 저장 */ }
+        await saveLocalRule(host.root, { id: savedId, text: call.text, kind, scope: call.scope, scope_value: scopeValue });
+        emit(`Remember (${kind}/${call.scope}${scopeValue ? ':' + scopeValue : ''})`, 'done', { detail: call.text });
+        return `[REMEMBER] 영구 저장됨 (세션 끊김에도 유지): ${call.text}`;
       }
 
       case 'analyze': {
@@ -554,19 +716,19 @@ async function runImage(call: Extract<ToolCall, { kind: 'image' }>, host: ToolHo
 
 
 // ---- GREP (셸 없이: Windows 에서도 동작) ---------------------------------------------------------
-async function grepFiles(root: vscode.Uri, pattern: string, signal: AbortSignal): Promise<string[]> {
+export async function grepFiles(root: vscode.Uri, pattern: string, signal: AbortSignal, limit = 200): Promise<string[]> {
   let re: RegExp;
   try { re = new RegExp(pattern); } catch { re = new RegExp(pattern.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')); }
   const uris = await vscode.workspace.findFiles(new vscode.RelativePattern(root, '**/*'), EXCLUDE, 6000);
   const out: string[] = [];
   for (const u of uris) {
-    if (signal.aborted || out.length >= 200) break;
+    if (signal.aborted || out.length >= limit) break;
     let bytes: Uint8Array;
     try { bytes = await vscode.workspace.fs.readFile(u); } catch { continue; }
     if (bytes.length > 1_000_000 || bytes.subarray(0, 4000).includes(0)) continue; // 큰 파일·바이너리 제외
     const rel = path.relative(root.fsPath, u.fsPath).replace(/\\/g, '/');
     const lines = Buffer.from(bytes).toString('utf8').split(/\r?\n/);
-    for (let i = 0; i < lines.length && out.length < 200; i++) {
+    for (let i = 0; i < lines.length && out.length < limit; i++) {
       if (re.test(lines[i])) out.push(`${rel}:${i + 1}:${lines[i].length > 300 ? lines[i].slice(0, 300) + '…' : lines[i]}`);
     }
   }
@@ -691,4 +853,42 @@ async function internetTool(call: Extract<ToolCall, { kind: 'web' | 'fetch' | 'd
     emit(`${call.kind.toUpperCase()}`, 'error', { detail: e.message });
     return `[${call.kind.toUpperCase()}] 오류: ${e.message}`;
   }
+}
+
+// ---- 영향 범위: 바뀐 정의의 사용처를 한 번에 찾는다 (파일을 한 번만 읽음 · 셸 없이) ----------------------------
+export async function findUsages(root: vscode.Uri, names: string[], excludeRel: string, signal: AbortSignal, perName = 20): Promise<Map<string, string[]>> {
+  const out = new Map<string, string[]>(names.map((n) => [n, []]));
+  if (!names.length) return out;
+  const words = names.filter((n) => /^[\w$]+$/.test(n));
+  const literal = names.filter((n) => !/^[\w$]+$/.test(n));
+  const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const re = new RegExp([...(words.length ? [`\\b(${words.map(esc).join('|')})\\b`] : []), ...literal.map(esc)].join('|'), 'g');
+  const uris = await vscode.workspace.findFiles(new vscode.RelativePattern(root, '**/*'), EXCLUDE, 12000);
+  const ex = excludeRel.replace(/\\/g, '/').replace(/^\.\//, '');
+  for (const u of uris) {
+    if (signal.aborted) break;
+    const rel = path.relative(root.fsPath, u.fsPath).replace(/\\/g, '/');
+    if (rel === ex || skipUsageFile(rel)) continue;
+    let bytes: Uint8Array;
+    try { bytes = await vscode.workspace.fs.readFile(u); } catch { continue; }
+    if (bytes.length > 1_000_000 || bytes.subarray(0, 4000).includes(0)) continue;
+    const text = Buffer.from(bytes).toString('utf8');
+    re.lastIndex = 0;
+    if (!re.test(text)) continue;
+    const lines = text.split(/\r?\n/);
+    for (let i = 0; i < lines.length; i++) {
+      re.lastIndex = 0;
+      let m: RegExpExecArray | null;
+      const hitNames = new Set<string>();
+      while ((m = re.exec(lines[i]))) {
+        hitNames.add(m[1] ?? literal.find((l) => m![0] === l) ?? m[0]);
+        if (m[0].length === 0) re.lastIndex++;
+      }
+      for (const n of hitNames) {
+        const list = out.get(n);
+        if (list && list.length < perName) list.push(`${rel}:${i + 1}: ${lines[i].trim().slice(0, 200)}`);
+      }
+    }
+  }
+  return out;
 }

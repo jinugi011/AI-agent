@@ -125,3 +125,28 @@ MCP>>>
   assert.equal(JSON.parse(c[5].args).repoName, 'fastapi/fastapi');
   assert.equal(stripToolBlocks(text), '');
 });
+
+test('<tool:read> 태그 형식도 도구 호출로 인식', async () => {
+  const { parseToolCalls } = await import('../protocol');
+  const calls = parseToolCalls('<tool:read>frontend/src/A.tsx</tool:read>');
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].kind, 'read');
+});
+
+test('들여쓴 FILE 블록도 인식', () => {
+  const c = parseToolCalls('  <<<FILE scripts/a.gd\n  extends Node\n  FILE>>>');
+  assert.equal(c.length, 1);
+});
+
+test('경로 정리: res:// · 앞의 / · 작업 폴더 절대 경로', async () => {
+  const Module = require('module');
+  const orig = Module._load;
+  Module._load = function (r: string, ...a: any[]) { return r === 'vscode' ? {} : orig.call(this, r, ...a); };
+  const { cleanRel } = await import('../tools');
+  Module._load = orig;
+  assert.equal(cleanRel('d:\\Project2026\\YangGame', 'res://scripts/player.gd'), 'scripts/player.gd');
+  assert.equal(cleanRel('d:\\Project2026\\YangGame', '/scripts/player.gd'), 'scripts/player.gd');
+  assert.equal(cleanRel('d:\\Project2026\\YangGame', 'D:\\Project2026\\YangGame\\scenes\\main.tscn'), 'scenes/main.tscn');
+  assert.equal(cleanRel('/Users/a/proj', '/Users/a/proj/src/x.ts'), 'src/x.ts');
+  assert.equal(cleanRel('/Users/a/proj', './src/x.ts'), 'src/x.ts');
+});

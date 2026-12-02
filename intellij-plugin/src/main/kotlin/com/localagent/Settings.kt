@@ -24,12 +24,21 @@ class AgentSettings : PersistentStateComponent<AgentSettings.Data> {
         var approveEdits: String = "auto",
         var approveCommands: String = "ask",
         var approveFileOps: String = "ask",
-        var maxSteps: Int = 16,
-        var maxTokens: Int = 4096,
+        var maxSteps: Int = 30,
+        var maxTokens: Int = 8192,
         var temperature: Double = 0.6, // Qwen3.6 코딩 권장 (0.3 이하는 같은 답을 되풀이하는 루프가 생김)
         var thinkBudget: Int = 1500,  // 첫 단계·실패 직후의 생각(계획) 토큰 · 0 = 끔
         var autoCheck: Boolean = true,
         var verifyBeforeFinish: Boolean = false, // 기본 끔 (매 턴 모델 호출 +1 → 느림). /debug 에서는 항상 켬
+        // 시간 제한 (-1 = 웹 관리 페이지(서버) 값을 따름)
+        var learnFromMistakes: Boolean = true, // 실수에서 배우기: 실패·지적 → 재발 방지 교훈 자동 저장
+        var thorough: Boolean = true, // 정밀 모드: 사용처 먼저 찾기 · READ 안 한 파일 수정 금지 · 마지막 전체 확인
+        var refinePrompt: String = "button", // 요청 다듬기: button · always · off
+        var timeoutIdle: Int = -1,
+        var timeoutGeneration: Int = -1,
+        var timeoutTurnMinutes: Int = -1,
+        var timeoutRetries: Int = -1,
+        var timeoutRequest: Int = -1,
     )
 
     private var data = Data()
@@ -117,12 +126,26 @@ class AgentConfigurable : Configurable {
         Opt("ask", "ask — 파일·폴더 삭제/이동마다 승인 받기 (권장)"),
         Opt("auto", "auto — 승인 없이 바로 실행 (파일은 /undo 로 복구)"),
     )
-    private val maxSteps = com.intellij.ui.JBIntSpinner(16, 1, 100)
+    private val maxSteps = com.intellij.ui.JBIntSpinner(30, 1, 100)
     private val autoCheck = javax.swing.JCheckBox("파일을 고칠 때마다 자동 검사 (IDE 오류 + 문법·타입 검사 + 이미지·사운드 경로)")
     private val verifyBeforeFinish = javax.swing.JCheckBox("끝내기 전에 실행(RUN/PLAY)으로 확인하도록 한 번 요청")
+    private val learnFromMistakes = javax.swing.JCheckBox("실수에서 배우기 (실패·지적 → 재발 방지 교훈을 자동 저장해 다음 작업에 반영)")
+    private val thorough = javax.swing.JCheckBox("정밀 모드 (느려도 전체 확인 · 다른 코드에 영향 없게)")
+    private val refinePrompt = combo(
+        Opt("button", "button — ✨ 다듬기 버튼을 누를 때만 요청 정리"),
+        Opt("always", "always — 보낼 때마다 정리안을 먼저 보여 주고 한 번 더 Enter 로 전송"),
+        Opt("off", "off — 다듬기 버튼 숨김"),
+    )
     // 생성
-    private val maxTokens = com.intellij.ui.JBIntSpinner(4096, 256, 32768, 256)
+    private val maxTokens = com.intellij.ui.JBIntSpinner(8192, 256, 32768, 256)
     private val temperature = JTextField()
+    // 시간 제한 (-1 = 서버 값)
+    private val tIdle = com.intellij.ui.JBIntSpinner(-1, -1, 3600)
+    private val tGen = com.intellij.ui.JBIntSpinner(-1, -1, 7200)
+    private val tTurn = com.intellij.ui.JBIntSpinner(-1, -1, 1440)
+    private val tRetries = com.intellij.ui.JBIntSpinner(-1, -1, 5)
+    private val tRequest = com.intellij.ui.JBIntSpinner(-1, -1, 600)
+    private val tNow = com.intellij.ui.components.JBLabel()
     private var panel: JPanel? = null
 
     override fun getDisplayName() = "Yang Coding"
@@ -197,6 +220,12 @@ class AgentConfigurable : Configurable {
             .addTooltip("요청 한 번에 파일 읽기·수정·실행 같은 도구를 최대 몇 번까지 쓸지 (1~100, 기본 16). 크면 큰 작업도 끝까지 하지만 오래 걸립니다.")
             .addComponentToRightColumn(autoCheck)
             .addTooltip("자동 검사 결과를 에이전트에게 바로 돌려줘 오류를 스스로 고치게 합니다. 고정된 분석 명령만 실행하므로 승인을 묻지 않습니다.")
+            .addComponentToRightColumn(thorough)
+            .addTooltip("코드를 바꾸는 요청에서 바꿀 정의의 사용처를 먼저 모두 찾게 하고, 이번 요청에서 READ 하지 않은 기존 파일은 고치지 못하게 하며, 끝내기 전에 바꾼 파일과 사용처를 다시 검사합니다.")
+            .addComponentToRightColumn(learnFromMistakes)
+            .addTooltip("작업 중 자동 검사 오류·영향 범위 경고·완료 관문·사용자 지적(\"잘못 고쳤어\")이 있었으면, 끝난 뒤 서버의 코딩 모델이 재발 방지 규칙 한 줄을 실수 교훈으로 저장합니다. 다음 작업부터 관련 있는 교훈만 최대 5개 들어가고, 반복되면 횟수가 올라갑니다. 웹 관리 화면에서 보고 지울 수 있습니다.")
+            .addLabeledComponent("요청 다듬기", refinePrompt)
+            .addTooltip("자연어 요청을 [목표] [대상] [바꿀 내용] [지킬 것] [영향 확인] [완료 조건] [확인 필요] 로 정리해 입력창에 넣어 줍니다. 「」 빈칸은 Tab 으로 이동하며 채웁니다. 채팅에서 /refine 요청 으로도 됩니다.")
             .addComponentToRightColumn(verifyBeforeFinish)
             .addTooltip("코드를 바꿨는데 실행해 보지 않았으면 한 번 더 확인을 요청합니다. 남은 오류·임시 디버그 로그(YANG-DEBUG)는 항상 확인합니다.")
 
@@ -205,6 +234,18 @@ class AgentConfigurable : Configurable {
             .addTooltip("모델이 한 번에 쓰는 최대 길이 (256~32768, 기본 4096). 긴 파일을 한 번에 쓰려면 늘리세요.")
             .addLabeledComponent("온도", temperature)
             .addTooltip("0.0~1.0, 기본 0.2. 낮을수록 일관된 코드, 높을수록 다양한 답.")
+
+            .addComponent(section("시간 제한 · 세션  (-1 = 웹 관리 페이지 값 사용)"))
+            .addLabeledComponent("응답 없음 제한 (초)", tIdle)
+            .addTooltip("모델 응답이 이 시간 동안 전혀 없으면 끊긴 것으로 보고 그 단계를 다시 시도합니다 (20~3600, 서버 기본 120).")
+            .addLabeledComponent("모델 1회 생성 최대 (초)", tGen)
+            .addTooltip("한 단계가 이보다 오래 걸리면 끊고 다시 시도합니다. 0 = 제한 없음 (서버 기본 900).")
+            .addLabeledComponent("요청 1건 전체 최대 (분)", tTurn)
+            .addTooltip("넘으면 멈춥니다(\"계속\"으로 이어감). 0 = 제한 없음.")
+            .addLabeledComponent("끊겼을 때 자동 재시도 (회)", tRetries)
+            .addLabeledComponent("일반 서버 요청 제한 (초)", tRequest)
+            .addComponentToRightColumn(tNow)
+            .addTooltip("웹 관리 페이지 → 서버 설정 → '시간 제한 · 세션' 에서 모든 PC 의 기본값을 바꿀 수 있습니다. 채팅에서 /timeout 으로도 바꿉니다.")
             .addComponentFillVertically(JPanel(), 0)
             .panel
         reset()
@@ -222,7 +263,10 @@ class AgentConfigurable : Configurable {
             backendUrl.text != s.backendUrl || engineUrl.text != s.engineUrl || agentRoot.text != s.agentRoot ||
             autoStartBackend.isSelected != s.autoStartBackend ||
             approveEdits.value() != s.approveEdits || approveCommands.value() != s.approveCommands || approveFileOps.value() != s.approveFileOps ||
-            maxSteps.number != s.maxSteps || autoCheck.isSelected != s.autoCheck || verifyBeforeFinish.isSelected != s.verifyBeforeFinish || maxTokens.number != s.maxTokens || temp() != s.temperature
+            maxSteps.number != s.maxSteps || autoCheck.isSelected != s.autoCheck || verifyBeforeFinish.isSelected != s.verifyBeforeFinish || maxTokens.number != s.maxTokens || temp() != s.temperature ||
+            tIdle.number != s.timeoutIdle || tGen.number != s.timeoutGeneration || tTurn.number != s.timeoutTurnMinutes ||
+            tRetries.number != s.timeoutRetries || tRequest.number != s.timeoutRequest ||
+            thorough.isSelected != s.thorough || learnFromMistakes.isSelected != s.learnFromMistakes || refinePrompt.value() != s.refinePrompt
     }
 
     override fun apply() {
@@ -244,6 +288,14 @@ class AgentConfigurable : Configurable {
         s.verifyBeforeFinish = verifyBeforeFinish.isSelected
         s.maxTokens = maxTokens.number
         s.temperature = temp()
+        s.thorough = thorough.isSelected
+        s.learnFromMistakes = learnFromMistakes.isSelected
+        s.refinePrompt = refinePrompt.value()
+        s.timeoutIdle = tIdle.number.let { if (it in 0..19) 20 else it }
+        s.timeoutGeneration = tGen.number
+        s.timeoutTurnMinutes = tTurn.number
+        s.timeoutRetries = tRetries.number
+        s.timeoutRequest = tRequest.number.let { if (it in 0..4) 5 else it }
     }
 
     override fun reset() {
@@ -265,6 +317,13 @@ class AgentConfigurable : Configurable {
         verifyBeforeFinish.isSelected = s.verifyBeforeFinish
         maxTokens.number = s.maxTokens.coerceIn(256, 32768)
         temperature.text = s.temperature.toString()
+        thorough.isSelected = s.thorough
+        learnFromMistakes.isSelected = s.learnFromMistakes
+        refinePrompt.select(s.refinePrompt)
+        tIdle.number = s.timeoutIdle; tGen.number = s.timeoutGeneration; tTurn.number = s.timeoutTurnMinutes
+        tRetries.number = s.timeoutRetries; tRequest.number = s.timeoutRequest
+        val t = Timeouts.current()
+        tNow.text = "지금 적용: 응답 없음 ${t.streamIdle}s · 생성 ${t.generation}s · 요청 ${t.turnMinutes}분 · 재시도 ${t.retries}회 · 일반 ${t.request}s"
         refreshTokenState()
     }
 }

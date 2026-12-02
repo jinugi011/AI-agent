@@ -80,7 +80,7 @@ class SwingChatView(private val send: (String) -> Unit) {
         emptyText.text = "요청을 입력하세요 (Enter 보내기 · Shift+Enter 줄바꿈 · /help)"
     }
     private val sendBtn = JButton("보내기")
-    private val workMode = javax.swing.JComboBox(arrayOf("일반 코딩", "자연어 하네스", "LangChain 구현", "LangChain 하네스", "오류 메시지 수정")).apply { toolTipText = "작업 방식" }
+    private val workMode = javax.swing.JComboBox(arrayOf("일반 코딩", "코드·프로젝트 질문", "자연어 하네스", "LangChain 구현", "LangChain 하네스", "오류 메시지 수정")).apply { toolTipText = "작업 방식" }
     private val stopBtn = JButton("중단").apply { isEnabled = false }
     private val assistants = HashMap<String, Pair<JEditorPane, StringBuilder>>()
     private val tools = HashMap<String, JEditorPane>()
@@ -95,6 +95,7 @@ class SwingChatView(private val send: (String) -> Unit) {
             add(workMode, BorderLayout.NORTH)
             add(JBScrollPane(input).apply { preferredSize = Dimension(100, JBUI.scale(72)) }, BorderLayout.CENTER)
             add(JPanel(FlowLayout(FlowLayout.RIGHT, 4, 2)).apply {
+                add(JButton("하네스·방향성").apply { toolTipText = "현재 적용 중인 하네스 · 코딩 방향성 · 규칙 확인"; addActionListener { msg("getDirection") } })
                 add(JButton("첨부").apply { toolTipText = "이미지 · PDF · MD 파일 첨부"; addActionListener { msg("pickFiles") } })
                 add(JButton("새 대화").apply { addActionListener { msg("new") } })
                 add(JButton("새 프로젝트").apply { addActionListener { newProject() } })
@@ -153,7 +154,7 @@ class SwingChatView(private val send: (String) -> Unit) {
         val text = input.text.trim()
         if (text.isEmpty() && pendingAtts.isEmpty()) return
         input.text = ""
-        val prefix = if (text.startsWith("/")) "" else listOf("", "/harness ", "/langchain ", "/langchain 하네스 ", "[오류 수정 요청]\n오류 메시지:\n")[workMode.selectedIndex]
+        val prefix = if (text.startsWith("/")) "" else listOf("", "/ask ", "/harness ", "/langchain ", "/langchain 하네스 ", "[오류 수정 요청]\n오류 메시지:\n")[workMode.selectedIndex]
         msg("send", "text" to prefix + text.ifEmpty { "첨부한 파일을 분석해서 무엇을 만들 수 있는지 정리해 주세요." }, "attachments" to pendingAtts.toList())
         pendingAtts.clear()
     }
@@ -215,8 +216,44 @@ class SwingChatView(private val send: (String) -> Unit) {
                 add(html("<div style='border-left:3px solid $color;padding-left:6px'>${md(s("text"))}</div>"))
             }
             "busy" -> { val b = m["busy"] == true; stopBtn.isEnabled = b; sendBtn.isEnabled = !b }
+            "directionData" -> showDirectionModal(m["data"] as? Map<*, *>)
             "cleared" -> { list.removeAll(); assistants.clear(); tools.clear(); list.revalidate(); list.repaint() }
         }
+    }
+
+    private fun showDirectionModal(data: Map<*, *>?) {
+        if (data == null) return
+        val sb = StringBuilder()
+        val mode = data["mode"]?.toString() ?: "일반 프롬프트 코딩"
+        val running = data["running"] == true
+        val step = data["step"]?.toString() ?: "0"
+        val maxSteps = data["maxSteps"]?.toString() ?: "30"
+        sb.append("<h3>현재 하네스 · 코딩 방향성</h3>")
+        sb.append("<p><b>작업 모드:</b> ${esc(mode)} · <b>상태:</b> ${if (running) "실행 중 ($step/${maxSteps}단계)" else "대기 중"}</p>")
+        data["repoInfo"]?.toString()?.takeIf { it.isNotBlank() }?.let { sb.append("<p><b>프로젝트:</b> <code>${esc(it)}</code></p>") }
+        data["goal"]?.toString()?.takeIf { it.isNotBlank() }?.let { sb.append("<p><b>현재 목표:</b><br>${esc(it).replace("\n", "<br>")}</p>") }
+        val harnesses = data["harnesses"] as? List<*> ?: emptyList<Any>()
+        sb.append("<h4>프로젝트 하네스 (${harnesses.size}개)</h4>")
+        if (harnesses.isEmpty()) {
+            sb.append("<p style='color:gray'>활성 하네스 체크리스트가 없습니다. 일반 코딩 방향성(확인 → 최소 수정 → 영향 추적 → 자동 검사)과 프로젝트 규칙을 따릅니다.</p>")
+        } else {
+            for (h in harnesses) {
+                val hm = h as? Map<*, *> ?: continue
+                sb.append("<p><b>${esc(hm["title"]?.toString() ?: "")}</b> (${hm["done"]}/${hm["total"]}, ${hm["percent"]}%)<br><small>${esc(hm["path"]?.toString() ?: "")}</small></p>")
+            }
+        }
+        data["architecture"]?.toString()?.takeIf { it.isNotBlank() }?.let {
+            sb.append("<h4>아키텍처 · 코딩 규칙</h4><pre>${esc(it.take(3000))}</pre>")
+        }
+        data["preferences"]?.toString()?.takeIf { it.isNotBlank() }?.let {
+            sb.append("<h4>사용자 선호 · 제약</h4><pre>${esc(it.take(1500))}</pre>")
+        }
+        val pane = html(sb.toString())
+        val dlg = javax.swing.JDialog(SwingUtilities.getWindowAncestor(component), "현재 하네스 · 코딩 방향성", java.awt.Dialog.ModalityType.MODELESS)
+        dlg.contentPane.add(JBScrollPane(pane).apply { preferredSize = Dimension(JBUI.scale(520), JBUI.scale(480)) })
+        dlg.pack()
+        dlg.setLocationRelativeTo(component)
+        dlg.isVisible = true
     }
 
     private fun approvalCard(reqId: String, kind: String, title: String, detail: String): JComponent {

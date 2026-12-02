@@ -4,13 +4,18 @@ import hashlib
 import hmac
 import threading
 import time
-from typing import Literal
+from typing import Any, Literal, Optional
 import uuid
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field, field_validator
 
 LEASE_SECONDS = 90
+
+
+def _lease() -> int:
+    from .sysadmin import env_int
+    return env_int("REMOTE_TASK_LEASE") or LEASE_SECONDS
 TERMINAL = {"completed", "rejected", "failed", "cancelled"}
 Capability = Literal["install-approval", "project-create", "auto-error-fix"]
 
@@ -32,7 +37,9 @@ class ClientKey(BaseModel):
 class TaskRequest(BaseModel):
     agent_id: str = Field(pattern=r"^[0-9a-f]{32}$")
     task: str = Field(min_length=1, max_length=50000)
-    mode: Literal["implementation", "harness"] = "harness"
+    mode: Literal["implementation", "harness", "change"] = "harness"
+    doc_refs: list[str] = Field(default_factory=list, max_length=20)
+    source_run_id: str = Field(default="", max_length=64)
     required_capabilities: list[Capability] = Field(default_factory=list, max_length=3)
 
     @field_validator("task")
@@ -42,6 +49,42 @@ class TaskRequest(BaseModel):
             raise ValueError("요구사항을 입력하세요")
         return value.strip()
 
+    @field_validator("doc_refs")
+    @classmethod
+    def clean_doc_refs(cls, value):
+        out = []
+        for item in value or []:
+            text = str(item).strip()
+            if text and len(text) <= 1000 and text not in out:
+                out.append(text)
+        return out[:20]
+
+
+class FileChangeReport(BaseModel):
+    path: str = Field(min_length=1, max_length=500)
+    action: Literal["created", "modified", "deleted", "moved"] = "modified"
+    added: int = Field(default=0, ge=0)
+    removed: int = Field(default=0, ge=0)
+    diff: str = Field(default="", max_length=60000)
+    content: str = Field(default="", max_length=60000)
+
+
+class TestResultReport(BaseModel):
+    command: str = Field(default="", max_length=500)
+    passed: bool = False
+    output: str = Field(default="", max_length=8000)
+
+
+class ExecutionReport(BaseModel):
+    summary: str = Field(default="", max_length=12000)
+    steps: int = Field(default=0, ge=0)
+    duration_sec: float = Field(default=0.0, ge=0)
+    outcome: str = Field(default="", max_length=64)
+    changed_files: list[FileChangeReport] = Field(default_factory=list, max_length=100)
+    test_results: list[TestResultReport] = Field(default_factory=list, max_length=30)
+    tool_logs: list[str] = Field(default_factory=list, max_length=120)
+    docs_used: list[dict[str, Any]] = Field(default_factory=list, max_length=30)
+
 
 class ExecutionKey(ClientKey):
     lease_token: str = Field(pattern=r"^[0-9a-f]{32}$")
@@ -50,6 +93,7 @@ class ExecutionKey(ClientKey):
 class TaskUpdate(ExecutionKey):
     status: Literal["running", "completed", "rejected", "failed", "cancelled"]
     detail: str = Field(default="", max_length=2000)
+    report: Optional[ExecutionReport] = None
 
 
 class TaskControl(BaseModel):
@@ -87,14 +131,14 @@ def create_router():
         for task in tasks.values():
             state = task["status"]
             if state in {"offered", "running", "cancel_requested"}:
-                stale = now - task["last_response_at"] >= LEASE_SECONDS
+                stale = now - task["last_response_at"] >= _lease()
             elif state == "pending":
-                stale = now - agents.get(task["agent_id"], {}).get("last_seen", 0) >= LEASE_SECONDS
+                stale = now - agents.get(task["agent_id"], {}).get("last_seen", 0) >= _lease()
             else:
                 continue
             if stale:
                 task.update(status="disconnected", previous_status=state, disconnected_at=now, updated_at=now,
-                            detail="90초 이상 작업 응답이 없습니다. 자동 재실행하지 않습니다. 이전 실행을 중단·확인한 뒤 재개하거나 취소하세요.")
+                            detail=f"{_lease()}초 이상 작업 응답이 없습니다. 자동 재실행하지 않습니다. 이전 실행을 중단·확인한 뒤 재개하거나 취소하세요.")
 
     def execution(task_id, data):
         task = get(task_id)
@@ -155,9 +199,24 @@ def create_router():
             job = {"id": uuid.uuid4().hex, **data.model_dump(), "status": "pending", "detail": "원격 IDE 수신 대기",
                    "project": agent["project"], "workspace": agent["workspace"], "attempt": 0,
                    "created_at": time.time(), "updated_at": time.time(), "last_response_at": None,
-                   "stopped_confirmed": True, "lease_token": ""}
+                   "stopped_confirmed": True, "lease_token": "", "report": None}
             tasks[job["id"]] = job
             return public(job)
+
+    @router.get("/tasks")
+    def list_tasks(project: str = "", limit: int = 20):
+        return {"tasks": snapshot_tasks(project, limit)}
+
+    def snapshot_tasks(project: str = "", limit: int = 20):
+        with lock:
+            expire()
+            items = sorted(tasks.values(), key=lambda t: t.get("updated_at", 0), reverse=True)
+            if project.strip():
+                want = project.strip().lower()
+                items = [t for t in items if str(t.get("project", "")).lower() == want]
+            return [public(t) for t in items[: max(1, min(limit, 50))]]
+
+    router.snapshot_tasks = snapshot_tasks  # type: ignore[attr-defined]
 
     @router.post("/agents/{agent_id}/claim")
     def claim(agent_id: str, data: ClientKey):
@@ -227,14 +286,19 @@ def create_router():
         with lock:
             expire()
             task = execution(task_id, data)
-            allowed = {"offered": {"running", "rejected", "failed", "cancelled"}, "running": {"completed", "failed", "cancelled"},
+            allowed = {"offered": {"running", "rejected", "failed", "cancelled"}, "running": {"running", "completed", "failed", "cancelled"},
                        "cancel_requested": {"cancelled"}, "disconnected": {"cancelled"}}
             if task["status"] == data.status and task["status"] in TERMINAL:
+                if data.report is not None:
+                    task["report"] = data.report.model_dump()
                 return public(task)
             if data.status not in allowed.get(task["status"], set()):
                 raise HTTPException(409, "이미 처리되었거나 올바르지 않은 상태 변경입니다")
-            task.update(status=data.status, detail=data.detail, last_response_at=time.time(), updated_at=time.time(),
-                        stopped_confirmed=data.status in TERMINAL)
+            patch = {"status": data.status, "detail": data.detail, "last_response_at": time.time(), "updated_at": time.time(),
+                     "stopped_confirmed": data.status in TERMINAL}
+            if data.report is not None:
+                patch["report"] = data.report.model_dump()
+            task.update(patch)
             return public(task)
 
     return router

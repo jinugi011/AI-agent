@@ -19,6 +19,60 @@ export interface GenerateStats {
   finish_reason: string;
 }
 
+/** 시간 제한 (초 · 분). 우선순위: 이 PC 의 VS Code 설정에서 직접 바꾼 값 > 웹 관리 페이지(서버) 값 > 기본값 */
+export interface Timeouts { streamIdle: number; generation: number; turnMinutes: number; retries: number; request: number; remoteLease: number }
+export const DEFAULT_TIMEOUTS: Timeouts = { streamIdle: 120, generation: 900, turnMinutes: 0, retries: 2, request: 30, remoteLease: 90 };
+const TIMEOUT_KEYS: Record<keyof Timeouts, string> = {
+  streamIdle: 'timeout.streamIdle', generation: 'timeout.generation', turnMinutes: 'timeout.turnMinutes',
+  retries: 'timeout.retries', request: 'timeout.request', remoteLease: '',
+};
+const SERVER_KEYS: Record<keyof Timeouts, string> = {
+  streamIdle: 'stream_idle', generation: 'generation', turnMinutes: 'turn_minutes', retries: 'retries', request: 'request', remoteLease: 'remote_lease',
+};
+let serverTimeouts: Partial<Timeouts> = {};
+let serverTimeoutsAt = 0;
+
+/** 웹 관리 페이지의 시간 제한을 받아 둔다 (5분 캐시 · 실패해도 기존 값 유지) */
+export async function refreshServerTimeouts(force = false): Promise<void> {
+  if (!force && Date.now() - serverTimeoutsAt < 300_000) return;
+  serverTimeoutsAt = Date.now();
+  try {
+    const r: any = await request(cfg().backend, '/api/client-config', { timeoutMs: 5000 });
+    const t = r?.timeouts ?? {};
+    const out: Partial<Timeouts> = {};
+    for (const k of Object.keys(SERVER_KEYS) as (keyof Timeouts)[]) if (typeof t[SERVER_KEYS[k]] === 'number') out[k] = t[SERVER_KEYS[k]];
+    serverTimeouts = out;
+  } catch { /* 예전 서버 · 연결 전 */ }
+}
+
+/** 지금 적용되는 시간 제한과 각 값의 출처 */
+export function timeouts(): Timeouts & { source: Record<keyof Timeouts, 'PC' | '서버' | '기본'> } {
+  const c = vscode.workspace.getConfiguration('localAgent');
+  const out: any = { source: {} };
+  for (const k of Object.keys(DEFAULT_TIMEOUTS) as (keyof Timeouts)[]) {
+    const key = TIMEOUT_KEYS[k];
+    const ins = key ? c.inspect<number>(key) : undefined;
+    const own = ins?.workspaceFolderValue ?? ins?.workspaceValue ?? ins?.globalValue;
+    if (typeof own === 'number') { out[k] = own; out.source[k] = 'PC'; }
+    else if (typeof serverTimeouts[k] === 'number') { out[k] = serverTimeouts[k]; out.source[k] = '서버'; }
+    else { out[k] = DEFAULT_TIMEOUTS[k]; out.source[k] = '기본'; }
+  }
+  return out;
+}
+
+/** 응답 없음 · 생성 시간 초과 (자동 재시도 대상) */
+export class StreamTimeout extends Error {
+  constructor(public kind: 'idle' | 'generation', message: string) { super(message); }
+}
+
+/** 연결 끊김·엔진 재시작처럼 같은 단계를 다시 시도하면 되는 오류인가 */
+export function retryableError(e: any): boolean {
+  if (e instanceof StreamTimeout) return true;
+  if (e instanceof HttpError) return [0, 408, 429, 502, 503, 504, 524].includes(e.status);
+  const msg = String(e?.message ?? e) + ' ' + String(e?.cause?.code ?? e?.cause?.message ?? '');
+  return /fetch failed|ECONNRESET|ECONNREFUSED|EPIPE|ETIMEDOUT|socket|terminated|other side closed|network|엔진 연결 실패|UND_ERR/i.test(msg);
+}
+
 export const SECRET_TOKEN = 'localAgent.apiToken';
 export const SECRET_CF_ID = 'localAgent.cfAccessClientId';
 export const SECRET_CF_SECRET = 'localAgent.cfAccessClientSecret';
@@ -99,7 +153,7 @@ export let lastBackendError = '';
 async function request<T>(base: string, path: string, init?: RequestInit & { timeoutMs?: number }): Promise<T> {
   if (!base) throw new HttpError(0, '원격 서버 주소가 설정되지 않았습니다 (Yang Coding: 원격 접속 설정)');
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), init?.timeoutMs ?? 30_000);
+  const timer = setTimeout(() => ctrl.abort(), init?.timeoutMs ?? timeouts().request * 1000);
   try {
     const enc = encodeBody(typeof init?.body === 'string' ? init.body : undefined);
     const res = await fetch(`${base}${path}`, {
@@ -131,6 +185,8 @@ export const backend = {
     request<T>(cfg().backend, path, { method: 'POST', body: JSON.stringify(body), timeoutMs }),
   put: <T = any>(path: string, body: unknown, timeoutMs?: number) =>
     request<T>(cfg().backend, path, { method: 'PUT', body: JSON.stringify(body), timeoutMs }),
+  del: <T = any>(path: string, timeoutMs?: number) =>
+    request<T>(cfg().backend, path, { method: 'DELETE', timeoutMs }),
   async alive(): Promise<boolean> {
     try {
       await request(cfg().backend, '/api/health', { timeoutMs: isRemote() ? 8000 : 2000 });
@@ -172,11 +228,41 @@ export const engine = {
       stream: true,
       ...(opts.presencePenalty ? { presence_penalty: opts.presencePenalty } : {}),
       ...(opts.think !== undefined ? { think: opts.think, think_budget: opts.thinkBudget } : {}) }));
+    // 시간 제한: 첫 응답 전에는 '생성 최대'(긴 프롬프트 읽기·생각), 응답이 오기 시작한 뒤에는 '응답 없음 제한'
+    // (원격 중계는 15초마다 ping 을 보내므로 연결이 살아 있으면 끊기지 않는다)
+    const t = timeouts();
+    const ctrl = new AbortController();
+    let timedOut: StreamTimeout | undefined;
+    const fail = (err: StreamTimeout) => { if (!timedOut) { timedOut = err; ctrl.abort(); } };
+    const onAbort = () => ctrl.abort();
+    opts.signal.addEventListener('abort', onAbort, { once: true });
+    const genMs = t.generation > 0 ? t.generation * 1000 : 0;
+    const genTimer = genMs ? setTimeout(() => fail(new StreamTimeout('generation', `모델 생성이 ${t.generation}초를 넘었습니다`)), genMs) : undefined;
+    const firstMs = Math.max(t.streamIdle, Math.min(genMs || 600_000, 600_000) / 1000) * 1000;
+    let idleTimer: NodeJS.Timeout | undefined;
+    const arm = (ms: number, what: string) => {
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => fail(new StreamTimeout('idle', `${Math.round(ms / 1000)}초 동안 ${what}`)), ms);
+    };
+    arm(firstMs, '서버 응답이 없습니다');
+    const cleanup = () => { if (idleTimer) clearTimeout(idleTimer); if (genTimer) clearTimeout(genTimer); opts.signal.removeEventListener('abort', onAbort); };
+    try {
+      return await this.streamInner(url, enc, ctrl.signal, onToken, () => arm(t.streamIdle * 1000, '모델 응답이 없습니다 (연결 끊김 추정)'));
+    } catch (e) {
+      if (timedOut && !opts.signal.aborted) throw timedOut;
+      throw e;
+    } finally {
+      cleanup();
+    }
+  },
+
+  async streamInner(url: string, enc: ReturnType<typeof encodeBody>, signal: AbortSignal, onToken: (t: string) => void, alive: () => void,
+  ): Promise<{ text: string; stats?: GenerateStats }> {
     const res = await fetch(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...authHeaders(), ...enc.headers },
       body: enc.body,
-      signal: opts.signal,
+      signal,
     });
     if (!res.ok || !res.body) {
       const detail = await res.text().catch(() => '');
@@ -190,6 +276,7 @@ export const engine = {
     for (;;) {
       const { value, done } = await reader.read();
       if (done) break;
+      alive();
       buf += decoder.decode(value, { stream: true });
       let nl: number;
       while ((nl = buf.indexOf('\n')) !== -1) {

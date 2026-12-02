@@ -8,19 +8,45 @@ const EXCLUDE = '**/{vendor,third_party,thirdparty,external,llama_cpp,llama.cpp,
 const CODE_EXT = new Set([
   '.py', '.js', '.jsx', '.ts', '.tsx', '.java', '.kt', '.kts', '.dart', '.swift', '.go', '.rs', '.cpp', '.cc', '.hpp', '.h', '.c',
   '.sql', '.md', '.yaml', '.yml', '.json', '.toml', '.css',
+  '.gd', '.gdshader', '.cs', '.lua', '.vue', '.svelte', '.html', '.scss',
 ]);
 const CONFIG_FILES = new Set([
   '.editorconfig', '.prettierrc', '.prettierrc.json', '.eslintrc', '.eslintrc.json', 'eslint.config.js', 'ruff.toml', '.flake8',
   'pyproject.toml', 'rustfmt.toml', 'analysis_options.yaml', '.swiftlint.yml', 'detekt.yml', '.golangci.yml', 'tsconfig.json',
   // 프로필 감지용 마커
   'requirements.txt', 'setup.py', 'package.json', 'pubspec.yaml', 'Cargo.toml', 'go.mod', 'pom.xml', 'build.gradle', 'build.gradle.kts',
-  'Package.swift', 'app/build.gradle', 'app/build.gradle.kts', 'vite.config.js', 'vite.config.ts',
+  'Package.swift', 'project.godot', 'app/build.gradle', 'app/build.gradle.kts', 'vite.config.js', 'vite.config.ts',
 ]);
 // MyBatis 매퍼 XML · Spring 설정 · Gradle 설정 (EHS 같은 Spring 백엔드의 구조 분석에 필요)
 const EXTRA_RE = /(^|\/)docs?\/.*\.(txt|adoc|rst)$|\.(adoc|rst)$|(^|\/)(mapper|mappers|sqlmap|mybatis)\/.*\.xml$|Mapper\.xml$|(^|\/)pom\.xml$|(^|\/)(application|bootstrap)(-\w+)?\.(ya?ml|properties)$|(^|\/)(settings|build)\.gradle(\.kts)?$|(^|\/)gradle\.properties$/;
-const MAX_FILES = 2500;
+const MAX_FILES = 6000;
 const MAX_FILE = 200_000;
-const MAX_TOTAL = 25_000_000;
+const MAX_TOTAL = 50_000_000;
+
+/** 올릴 순서: 실제 소스 → 설정·SQL·매퍼 → 테스트 → 문서·JSON (한도에 걸려도 핵심 코드가 먼저 들어가게) */
+export function indexPriority(rel: string): number {
+  const low = rel.toLowerCase();
+  if (/(^|\/)(tests?|__tests__|spec|e2e|test-results|fixtures?|mocks?)\//.test(low) || /\.(test|spec)\.\w+$/.test(low) || /test\.(java|kt|dart|go|py)$/.test(low)) return 2;
+  if (/\.(md|json|txt|adoc|rst)$/.test(low) || /(^|\/)docs?\//.test(low)) return 3;
+  if (/\.(sql|xml|ya?ml|toml|properties|gradle|kts|css)$/.test(low)) return 1;
+  return 0;
+}
+
+/** 우선순위별로, 같은 순위 안에서는 상위 폴더(최대 2단계)를 번갈아 골라 한 폴더가 한도를 다 차지하지 않게 한다 */
+export function orderForIndex(rels: string[]): string[] {
+  const out: string[] = [];
+  for (let pr = 0; pr <= 3; pr++) {
+    const groups = new Map<string, string[]>();
+    for (const r of rels) {
+      if (indexPriority(r) !== pr) continue;
+      const k = r.split('/').slice(0, 2).join('/');
+      (groups.get(k) ?? groups.set(k, []).get(k)!).push(r);
+    }
+    const lists = [...groups.values()].map((l) => l.sort());
+    for (let i = 0; lists.some((l) => i < l.length); i++) for (const l of lists) if (i < l.length) out.push(l[i]);
+  }
+  return out;
+}
 const REINDEX_AFTER_MS = 6 * 3600_000;
 
 const indexedAt = new Map<string, number>();
@@ -35,12 +61,13 @@ export async function ensureRemoteIndex(root: vscode.Uri, log: AgentLog, force =
   if (!force && Date.now() - last < REINDEX_AFTER_MS) return;
 
   const t0 = Date.now();
-  const uris = await vscode.workspace.findFiles(new vscode.RelativePattern(root, '**/*'), EXCLUDE, 8000);
+  const found = await vscode.workspace.findFiles(new vscode.RelativePattern(root, '**/*'), EXCLUDE, 30000);
+  const rels = found.map((uri) => path.relative(root.fsPath, uri.fsPath).split(path.sep).join('/'))
+    .filter((rel) => CODE_EXT.has(path.extname(rel).toLowerCase()) || CONFIG_FILES.has(rel) || EXTRA_RE.test(rel));
   const files: { path: string; content: string }[] = [];
   let total = 0;
-  for (const uri of uris) {
-    const rel = path.relative(root.fsPath, uri.fsPath).split(path.sep).join('/');
-    if (!CODE_EXT.has(path.extname(rel).toLowerCase()) && !CONFIG_FILES.has(rel) && !EXTRA_RE.test(rel)) continue;
+  for (const rel of orderForIndex(rels)) {
+    const uri = vscode.Uri.joinPath(root, ...rel.split('/'));
     try {
       const stat = await vscode.workspace.fs.stat(uri);
       if (stat.size > MAX_FILE || total + stat.size > MAX_TOTAL) continue;
@@ -52,7 +79,7 @@ export async function ensureRemoteIndex(root: vscode.Uri, log: AgentLog, force =
     }
     if (files.length >= MAX_FILES) break;
   }
-  log.line(`[원격 색인] ${project}: 파일 ${files.length}개 (${(total / 1e6).toFixed(1)}MB) 업로드 중…`, 'info');
+  log.line(`[원격 색인] ${project}: 파일 ${files.length}개 / 후보 ${rels.length}개 (${(total / 1e6).toFixed(1)}MB) 업로드 중…`, 'info');
   const res = await backend.post('/api/remote/index', { project, files, arch, client_path: root.fsPath }, 180_000);
   indexedAt.set(project, Date.now());
   log.line(`[원격 색인] 서버에서 벡터화 시작 · 프로필 ${res.project?.profile || '감지 안 됨'} · ${((Date.now() - t0) / 1000).toFixed(1)}s`, 'info');

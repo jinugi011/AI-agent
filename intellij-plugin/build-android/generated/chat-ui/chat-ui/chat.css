@@ -216,7 +216,7 @@ body.dragging #composer { outline: 2px dashed var(--vscode-focusBorder); outline
   padding: 4px;
   border: 1px solid var(--vscode-focusBorder);
   border-radius: 5px;
-  background: var(--vscode-editorWidget-background);
+  background: var(--vscode-editorWidget-background, var(--vscode-editor-background, #252526));
   box-shadow: 0 4px 16px #0005;
 }
 .work-mode-menu[hidden] { display: none; }
@@ -243,3 +243,8 @@ body.dragging #composer { outline: 2px dashed var(--vscode-focusBorder); outline
 .project-wizard-form label { display: grid; gap: 4px; }
 .project-wizard-form input, .project-wizard-form select, .project-wizard-form textarea { width: 100%; box-sizing: border-box; font: inherit; color: inherit; background: var(--vscode-input-background, #182336); border: 1px solid var(--vscode-input-border, #52627a); border-radius: 5px; padding: 7px; }
 .project-wizard-form small { opacity: .75; line-height: 1.5; }
+
+/* 예시 · 다듬기: 안내 문구는 버튼 위 한 줄 전체를 쓴다 (좁은 사이드바에서 세로로 찌그러지지 않게) */
+#composer .row .hint:not(:empty) { flex: 1 1 100%; order: -1; }
+#composer #templates, #composer #refine { white-space: nowrap; }
+#composer #refine[disabled] { opacity: .7; }

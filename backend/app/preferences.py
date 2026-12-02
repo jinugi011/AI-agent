@@ -7,17 +7,68 @@
 from __future__ import annotations
 
 import json
+import re
+from difflib import SequenceMatcher
 import threading
 import uuid
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 from .config import settings
 
-KINDS = ("style", "preference", "constraint")
+KINDS = ("style", "preference", "constraint", "mistake")
 SCOPES = ("global", "language", "profile", "project")
+
+_NORM_WS = re.compile(r"\s+")
+_GLOBAL_RE = re.compile(r"모든\s*프로젝트|전역|항상\s*모든|all\s+projects|globally", re.I)
+_MISTAKE_RE = re.compile(
+    r"(잘못\s*(고쳤|수정|짰|구현|작성|했|됨|된|됐)|틀렸|틀린|그거\s*아니|그게\s*아니|아니라\s|"
+    r"실수|또\s*(그랬|바꿨|지웠|건드렸|틀렸|실수)|왜\s*또|놓쳤|빠뜨렸|원래대로|"
+    r"이렇게\s*하면\s*안|그렇게\s*하면\s*안|다시\s*는\s*.*(하지\s*마|말아)|"
+    r"wrong|mistake|don't\s+repeat|stop\s+doing\s+that|you\s+broke)",
+    re.I,
+)
+_CONSTRAINT_RE = re.compile(
+    r"(제약\s*사항|제약\s*:|규칙\s*:|주의\s*사항|주의\s*:|반드시|절대|금지|"
+    r"하지\s*마|하지마|하지\s*말고|말아\s*줘|말아줘|바꾸지\s*마|건드리지\s*마|지우지\s*마|쓰지\s*마|사용하지\s*마|"
+    r"앞으로(?:는)?|항상\s|기억해|꼭\s*지켜|유지해\s*줘|대신\s+.{1,40}(?:써|사용)|"
+    r"never\s+|must\s+not|do\s+not\s+|always\s+use|remember\s+to|constraint\s*:)",
+    re.I,
+)
+_STACKTRACE_RE = re.compile(r"traceback \(most recent call last\)|at\s+[\w.$]+\([\w.]+:\d+\)|^\s*File \"", re.I | re.M)
+
+
+def _norm_text(text: str) -> str:
+    return _NORM_WS.sub(" ", text).strip()
+
+
+def detect_feedback_rule(text: str, project: str = "") -> Optional[Dict[str, str]]:
+    """일반 코딩 대화 중 사용자가 제약사항이나 잘못된 점을 지적했는지 감지해 저장할 규칙을 추출한다."""
+    raw = (text or "").strip()
+    if len(raw) < 6 or len(raw) > 2000:
+        return None
+    if raw.startswith("/") or raw.startswith("[새 프로젝트 생성]") or _STACKTRACE_RE.search(raw):
+        return None
+    is_mistake = bool(_MISTAKE_RE.search(raw))
+    is_constraint = bool(_CONSTRAINT_RE.search(raw))
+    if not is_mistake and not is_constraint:
+        return None
+    # 단순 질문("왜 잘못됐어?" 등)은 지시/제약이 없으면 제외
+    if raw.endswith("?") and not is_constraint and not re.search(r"하지\s*마|말고|써|사용|지켜|유지", raw):
+        return None
+
+    # 여러 줄이면 관련 문장/줄 위주로 간결하게 정리 (최대 240자)
+    lines = [l.strip() for l in raw.splitlines() if l.strip()]
+    relevant = [l for l in lines if _MISTAKE_RE.search(l) or _CONSTRAINT_RE.search(l)]
+    summary = " / ".join((relevant or lines)[:2])
+    summary = _norm_text(summary)[:240]
+    if len(summary) < 5:
+        return None
+    kind = "mistake" if is_mistake else "constraint"
+    scope = "global" if (_GLOBAL_RE.search(raw) or not project.strip()) else "project"
+    return {"text": summary, "kind": kind, "scope": scope, "scope_value": "" if scope == "global" else project.strip()}
 
 
 @dataclass
@@ -28,6 +79,9 @@ class PreferenceItem:
     scope_value: str = ""  # 예: python, flutter, my-shop
     id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
     created_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    hits: int = 1  # 같은(비슷한) 실수가 반복된 횟수
+    source: str = "manual"  # manual | user(사용자 지적) | auto(작업 실패 후 자동 반성)
+    last_seen: str = ""
 
     def applies_to(self, project: str = "", language: str = "", profile: str = "") -> bool:
         if self.scope == "global":
@@ -59,7 +113,8 @@ class PreferenceStore:
             raw = json.loads(self.path.read_text(encoding="utf-8"))
         except (FileNotFoundError, json.JSONDecodeError):
             return []
-        return [PreferenceItem(**item) for item in raw]
+        names = {f.name for f in fields(PreferenceItem)}
+        return [PreferenceItem(**{k: v for k, v in item.items() if k in names}) for item in raw if isinstance(item, dict) and item.get("text")]
 
     def _write(self, items: List[PreferenceItem]) -> None:
         tmp = self.path.with_suffix(".tmp")
@@ -80,20 +135,47 @@ class PreferenceStore:
     def list(self) -> List[PreferenceItem]:
         return self._read()
 
-    def add(self, text: str, kind: str = "preference", scope: str = "global", scope_value: str = "") -> PreferenceItem:
+    def add(self, text: str, kind: str = "preference", scope: str = "global", scope_value: str = "", source: str = "manual") -> PreferenceItem:
         if kind not in KINDS:
             raise ValueError(f"kind 는 {KINDS} 중 하나여야 합니다")
         if scope not in SCOPES:
             raise ValueError(f"scope 는 {SCOPES} 중 하나여야 합니다")
-        if not text.strip():
+        clean = _norm_text(text)
+        if not clean:
             raise ValueError("내용이 비어 있습니다")
-        item = PreferenceItem(text=text.strip(), kind=kind, scope=scope, scope_value=scope_value.strip())
+        sv = scope_value.strip()
+        priority = {"constraint": 0, "mistake": 1, "style": 2, "preference": 3}
+        now = datetime.now(timezone.utc).isoformat()
         with self._lock:
             items = self._read()
+            for existing in items:
+                if existing.scope != scope or existing.scope_value.lower() != sv.lower():
+                    continue
+                same = _norm_text(existing.text).lower() == clean.lower()
+                # 실수 교훈은 표현만 조금 다른 것도 같은 실수로 보고 합친다 (반복 횟수 +1)
+                near = (not same and kind == "mistake" and existing.kind == "mistake"
+                        and SequenceMatcher(None, _norm_text(existing.text).lower(), clean.lower()).ratio() >= 0.72)
+                if same or near:
+                    if kind == "mistake" or existing.kind == "mistake":
+                        existing.hits = (existing.hits or 1) + 1
+                        existing.last_seen = now
+                    if priority.get(kind, 9) < priority.get(existing.kind, 9):
+                        existing.kind = kind
+                    self._write(items)
+                    self._sync_vectors([existing])
+                    return existing
+            item = PreferenceItem(text=clean, kind=kind, scope=scope, scope_value=sv, source=source, last_seen=now)
             items.append(item)
             self._write(items)
         self._sync_vectors([item])
         return item
+
+    def capture_from_message(self, text: str, project: str = "") -> Optional[PreferenceItem]:
+        """일반 코딩 메시지에서 제약사항·실수 교훈이 감지되면 자동 영구 저장한다."""
+        rule = detect_feedback_rule(text, project=project)
+        if not rule:
+            return None
+        return self.add(**rule, source="user")
 
     def delete(self, item_id: str) -> bool:
         with self._lock:
@@ -109,12 +191,45 @@ class PreferenceStore:
                 pass
         return True
 
-    def render_for(self, task: str, project: str = "", language: str = "", profile: str = "") -> str:
-        """프롬프트에 넣을 선호/제약 블록. 범위가 맞는 항목은 전부 포함한다."""
+    def applicable_for(self, project: str = "", language: str = "", profile: str = "") -> List[PreferenceItem]:
         applicable = [i for i in self._read() if i.applies_to(project, language, profile)]
+        order = {"constraint": 0, "mistake": 1, "style": 2, "preference": 3}
+        applicable.sort(key=lambda i: order.get(i.kind, 9))
+        return applicable
+
+    MAX_LESSONS = 5
+
+    def relevant_lessons(self, task: str, items: Optional[List[PreferenceItem]] = None, limit: int = 0) -> List[PreferenceItem]:
+        """작업 내용과 겹치는 단어가 많고 자주 반복된 실수 교훈부터 limit 개."""
+        pool = [i for i in (items if items is not None else self._read()) if i.kind == "mistake"]
+        limit = limit or self.MAX_LESSONS
+        if len(pool) <= limit:
+            return pool
+        words = {w.lower() for w in re.findall(r"[\w가-힣]{2,}", task or "")}
+
+        def score(i: PreferenceItem) -> float:
+            text = i.text.lower()
+            overlap = sum(1 for w in words if w in text or (len(w) >= 3 and w[:-1] in text))
+            return overlap * 3 + min(i.hits or 1, 5) + (1 if i.scope == "project" else 0) + (0.5 if i.last_seen >= (i.created_at or "") else 0)
+
+        return sorted(pool, key=score, reverse=True)[:limit]
+
+    def lessons(self) -> List[PreferenceItem]:
+        """실수 교훈 목록 (자주 반복된 순) — 웹 관리 화면 · 하네스 승격 후보 보고용"""
+        return sorted((i for i in self._read() if i.kind == "mistake"), key=lambda i: (i.hits or 1, i.last_seen or i.created_at), reverse=True)
+
+    def render_for(self, task: str, project: str = "", language: str = "", profile: str = "") -> str:
+        """프롬프트에 넣을 선호/제약/반복 금지 교훈 블록. 범위가 맞는 항목은 전부 포함한다."""
+        applicable = self.applicable_for(project, language, profile)
+        # 실수 교훈은 쌓일수록 프롬프트를 흐리므로 이번 작업과 관련 있는 것만 몇 개 넣는다
+        lessons = self.relevant_lessons(task, applicable)
+        applicable = [i for i in applicable if i.kind != "mistake" or i in lessons]
         if not applicable:
             return ""
-        order = {"constraint": 0, "style": 1, "preference": 2}
-        applicable.sort(key=lambda i: order.get(i.kind, 9))
-        labels = {"constraint": "제약(반드시 준수)", "style": "코딩 스타일", "preference": "선호"}
+        labels = {
+            "constraint": "제약(반드시 준수)",
+            "mistake": "반복 금지·실수 교훈",
+            "style": "코딩 스타일",
+            "preference": "선호",
+        }
         return "\n".join(f"- [{labels.get(i.kind, i.kind)}] {i.text}" for i in applicable)

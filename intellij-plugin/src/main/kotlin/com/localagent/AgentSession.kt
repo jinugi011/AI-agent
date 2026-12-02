@@ -82,6 +82,7 @@ class AgentSession(
     private val log: AgentLog,
 ) {
     private val history = mutableListOf<ChatMessage>()
+    private val writeOk = mutableSetOf<String>() // 쓰기 확인을 마친 작업 폴더
     private val recentRequests = mutableListOf<String>() // 검색어 재작성용 (같은 대화의 이전 요청)
     private val alwaysAllowed = mutableSetOf<String>()
     private val indexDenied = mutableSetOf<String>() // 이번 세션에서 분석을 거절한 폴더
@@ -92,6 +93,36 @@ class AgentSession(
         private set
     @Volatile var repoName = ""
     var lastCheckpoint: Checkpoint? = null
+    data class LastRun(
+        val summary: String,
+        val steps: Int,
+        val durationSec: Double,
+        val outcome: String,
+        val toolLogs: List<String>,
+        val testResults: List<Map<String, Any>>,
+    )
+    @Volatile var lastRun: LastRun? = null
+    data class DirectionState(
+        var mode: String = "일반 프롬프트 코딩",
+        var isHarness: Boolean = false,
+        var running: Boolean = false,
+        var step: Int = 0,
+        var maxSteps: Int = 30,
+        var thorough: Boolean = true,
+        var autoCheck: Boolean = true,
+        var goal: String = "",
+        var recentRequests: List<String> = emptyList(),
+        var repoInfo: String = "",
+        var gitBranch: String = "",
+        var architecture: String = "",
+        var preferences: String = "",
+        var methods: String = "",
+        var filesRead: List<String> = emptyList(),
+        var filesEdited: List<String> = emptyList(),
+        var pendingImpact: List<String> = emptyList(),
+        var gateErrors: Int = 0,
+    )
+    @Volatile var directionState = DirectionState()
     val originals = java.util.concurrent.ConcurrentHashMap<String, String>()
 
     fun reset() {
@@ -99,6 +130,31 @@ class AgentSession(
         synchronized(history) { history.clear() }
         recentRequests.clear()
         alwaysAllowed.clear()
+    }
+
+    /** 요청 다듬기: 자연어 요청을 목표·대상·바꿀 내용·지킬 것·영향 확인·완료 조건으로 정리 (파일은 건드리지 않음) */
+    fun refine(text: String, editor: EditorContext): String {
+        val root = projectRoot(project)
+        var proj: String? = null; var stack: String? = null; var files = emptyList<String>(); var snippets = ""
+        if (root != null) runCatching {
+            val body = if (Clients.remote) mapOf("query" to text, "project" to RemoteIndex.projectName(root), "top_k" to 6)
+                else mapOf("query" to text, "workspace_path" to root.toString(), "top_k" to 6)
+            val ctx = Clients.post("/api/context", body, 30)
+            val hits = ctx.getAsJsonArray("hits")?.map { it.asJsonObject } ?: emptyList()
+            proj = ctx.getAsJsonObject("repo")?.get("name")?.takeIf { !it.isJsonNull }?.asString ?: RemoteIndex.projectName(root)
+            stack = ctx.getAsJsonObject("repo")?.get("stack")?.takeIf { !it.isJsonNull }?.asString
+            files = hits.map { it.get("source").asString }.distinct().take(8)
+            snippets = hits.take(4).joinToString("\n") { "--- ${it.get("source").asString} ---\n${it.get("content").asString.take(500)}" }
+        }
+        val handle = AtomicReference<java.io.InputStream?>(null)
+        val (out, _) = Clients.stream(
+            listOf(ChatMessage("system", AgentWorkflow.REFINE_SYSTEM),
+                ChatMessage("user", AgentWorkflow.refineUserMessage(text, proj, stack, editor.file, files, snippets, recentRequests.takeLast(2)))),
+            900, 0.3, handle, { false }, think = false) { }
+        val refined = AgentWorkflow.cleanRefined(out)
+        if (refined.isBlank()) error("요청을 정리하지 못했습니다. 다시 시도하거나 그대로 보내세요.")
+        log.line("[요청 다듬기] ${text.take(80)} → ${refined.lineSequence().first()}")
+        return refined
     }
 
     fun stop() {
@@ -238,11 +294,16 @@ $tree"""
         return executeTool(call, host(root, Checkpoint(), autoApprove = true))
     }
 
-    fun send(userText: String, editor: EditorContext, attachments: List<Attachment> = emptyList(), debug: Boolean = false, harness: Boolean = false) {
+    fun send(userText: String, editor: EditorContext, attachments: List<Attachment> = emptyList(), debug: Boolean = false, harness: Boolean = false, ask: Boolean = false) {
         if (running) return
-        val repair = AgentWorkflow.autoFixRequest(userText)
+        val repair = !ask && AgentWorkflow.autoFixRequest(userText)
+        // "계속" 같은 짧은 요청: 무엇을 이어서 할지 모델이 잊지 않게 직전 요청을 함께 넣는다
+        val contRe = Regex("^\\s*(계속|이어서|진행|마저|continue|go on)", RegexOption.IGNORE_CASE)
+        val prevRequest = if (contRe.containsMatchIn(userText) && userText.length < 30) recentRequests.lastOrNull { !contRe.containsMatchIn(it) } ?: "" else ""
         val creating = userText.contains("[새 프로젝트 생성]")
         val effectiveDebug = debug || repair
+        // 정밀 모드: 느려도 전체를 확인하고 다른 코드에 영향이 없게 (설정 · 기본 켬)
+        val thorough = !ask && AgentSettings.current.thorough
         running = true
         cancelled.set(false)
         val checkpoint = Checkpoint().also { lastCheckpoint = it }
@@ -251,8 +312,13 @@ $tree"""
         var steps = 0
         var outcome = "완료"
         var finalText = ""
+        val toolLogs = mutableListOf<String>()
+        val testResults = mutableListOf<Map<String, Any>>()
+        val failures = mutableListOf<String>() // 이번 작업의 실패 신호 → 끝나면 서버가 재발 방지 교훈으로 정리
+        lastRun = null
         var rootForLog: Path? = null
         log.show()
+        log.takeTurn()
         log.line("━━━━━━━━ [${java.time.LocalTime.now().withNano(0)}] 요청 ━━━━━━━━", "head")
         log.line(if (userText.length > 500) userText.take(500) + "…" else userText)
         try {
@@ -265,6 +331,18 @@ $tree"""
             if (Clients.engineHealth() == null) {
                 log.line("[엔진] 꺼져 있음 → 설정 요청만 처리")
                 handleOffline(userText); return
+            }
+            // 사용자가 제약·잘못을 지적하면 서버가 감지해 영구 저장 (컨텍스트 조회 전에 → 이번 작업부터 반영)
+            if (!ask && !creating) runCatching {
+                val res = Clients.post("/api/preferences/capture", mapOf("text" to userText, "project" to repoName.ifBlank { RemoteIndex.projectName(root) }), 5)
+                if (res.get("captured")?.asBoolean == true) {
+                    val item = res.getAsJsonObject("item")
+                    val kind = item.get("kind")?.asString ?: ""
+                    val tag = if (kind == "mistake") "반복 금지·실수 교훈" else "제약사항"
+                    if (kind == "mistake") AgentWorkflow.noteFailure(failures, "사용자 지적(직전 작업이 틀림)", userText)
+                    log.line("[규칙 자동 저장] ($tag) ${item.get("text")?.asString}")
+                    emit(mapOf("type" to "notice", "level" to "info", "text" to "💾 [$tag 저장됨 · 세션 끊김에도 유지] ${item.get("text")?.asString}"))
+                }
             }
             val ctx = try {
                 if (Clients.remote) {
@@ -279,9 +357,9 @@ $tree"""
                         if (!ok) indexDenied += root.toString()
                     }
                     if (root.toString() !in indexDenied) runCatching { RemoteIndex.ensure(root, log) }.onFailure { log.line("[원격 색인] 실패: ${it.message}", "error") }
-                    Clients.post("/api/context", mapOf("query" to userText, "project" to RemoteIndex.projectName(root), "attachment_project" to RemoteIndex.projectName(root), "top_k" to 6, "recent" to recentRequests.takeLast(3)), 60)
+                    Clients.post("/api/context", mapOf("query" to prevRequest.ifBlank { userText }, "project" to RemoteIndex.projectName(root), "attachment_project" to RemoteIndex.projectName(root), "top_k" to 6, "recent" to recentRequests.takeLast(3)), 60)
                 } else {
-                    Clients.post("/api/context", mapOf("query" to userText, "workspace_path" to root.toString(), "attachment_project" to RemoteIndex.projectName(root), "top_k" to 6, "recent" to recentRequests.takeLast(3)), 600)
+                    Clients.post("/api/context", mapOf("query" to prevRequest.ifBlank { userText }, "workspace_path" to root.toString(), "attachment_project" to RemoteIndex.projectName(root), "top_k" to 6, "recent" to recentRequests.takeLast(3)), 600)
                 }
             } catch (e: Exception) {
                 emit(mapOf("type" to "notice", "level" to "warn", "text" to "백엔드 컨텍스트를 가져오지 못했습니다 (선호/벡터 검색 없이 진행): ${e.message}"))
@@ -299,7 +377,7 @@ $tree"""
                 }
             }
             val worklogText = ctx?.get("worklog")?.takeIf { !it.isJsonNull }?.asString.orEmpty()
-            val repoInfo = repo?.let { "${it.get("name").asString} · ${it.get("profile").asString} · ${it.get("language").asString} · $root" } ?: if (Clients.remote) "${RemoteIndex.projectName(root)} · 원격 PC 작업 폴더 (서버 색인 진행 중 — 도구는 모두 정상 사용 가능, CONNECT 불필요)"
+            val repoInfo = repo?.let { "${it.get("name").asString} · ${it.get("profile").asString} · ${it.get("language").asString}${it.get("stack")?.takeIf { j -> !j.isJsonNull }?.asString?.takeIf { j -> j.isNotBlank() }?.let { j -> " · 구성 $j" } ?: ""} · $root" } ?: if (Clients.remote) "${RemoteIndex.projectName(root)} · 원격 PC 작업 폴더 (서버 색인 진행 중 — 도구는 모두 정상 사용 가능, CONNECT 불필요)"
                 else "$root (벡터 색인 전 — 도구는 모두 정상 사용 가능)"
             val tree = WorkspaceInfo.folderTree(root)
             val gitInfo = WorkspaceInfo.gitStable(root)
@@ -329,7 +407,12 @@ $tree"""
                     (if (related.isNotBlank()) "\n\n(참고: 검색으로 찾은 관련 코드 — 맞는 파일인지 READ 로 확인 후 사용)\n$related" else "") +
                     (if (prefs.isNotEmpty()) "\n\n(사용자 선호·제약 — 항상 준수)\n$prefs" else "") +
                     attachmentBlock(attachments, attPaths) +
-                    "\n\n## 사용자 요청 (이것만 수행)\n$userText${AgentWorkflow.guidance(userText)}")
+                    (if (ask) "\n\n## 사용자 질문 (답변만 · 파일 수정 금지)\n$userText\n\n답변 방법: 1) SEARCH/GREP/LIST/READ 로 관련 코드를 직접 확인 2) 실제 코드를 근거로 답하고 근거 위치를 `경로:줄` 로 함께 적기 " +
+                        "3) 흐름·구조 질문은 호출 순서(파일 → 함수)대로 정리 4) 코드에서 확인 못 한 내용은 추측이라고 밝히기. FILE/EDIT/RUN 등 수정·실행 도구는 쓰지 마세요."
+                    else "\n\n## 사용자 요청 (이것만 수행)\n$userText" +
+                        (if (prevRequest.isNotBlank()) "\n(이어서 할 작업 — 직전 요청: \"$prevRequest\"\n이미 끝낸 부분은 건너뛰고 남은 부분을 끝까지 수행하세요. 파일 요약이나 \"무엇을 할까요?\"로 끝내지 마세요.)" else "") +
+                        AgentWorkflow.guidance(prevRequest.ifBlank { userText }) +
+                        (if (thorough && AgentWorkflow.wantsChange(prevRequest.ifBlank { userText })) AgentWorkflow.THOROUGH_GUIDE else "")))
             }
             // 같은 대화에서 시스템 프롬프트가 그대로면 엔진이 앞부분을 재사용한다
             val system = systemPrompt(ctx, repoInfo, tree, root.toString(), gitInfo)
@@ -339,20 +422,79 @@ $tree"""
             log.line("[컨텍스트] 선호·제약 ${prefCount}개 · 코딩 방법 ${if (ctx?.get("methods")?.isJsonNull == false) "있음" else "없음"} · 관련 코드 ${hitNames.ifBlank { "없음" }}")
             log.line("[컨텍스트] 현재 파일 ${editor.file ?: "-"}${editor.selectionRange?.let { " · 선택 $it" } ?: ""} · 시스템 프롬프트 ${"%,d".format(system.length)}자")
             val h = host(root, checkpoint)
+            // 운영체제별 쓰기 확인: 작업 폴더에 실제로 쓸 수 있는지 (막혀 있으면 승인 받아 권한 복구)
+            if (!ask && writeOk.add(root.toString())) {
+                val problem = FileOps.preflightWrite(root) { t, d -> h.approve("run", t, d) }
+                if (problem.isNotEmpty()) {
+                    writeOk.remove(root.toString())
+                    log.line("[쓰기 확인] $problem", "error")
+                    emit(mapOf("type" to "notice", "level" to "error", "text" to problem))
+                } else log.line("[쓰기 확인] ${System.getProperty("os.name")} · $root · 쓰기 가능")
+            }
             val s = AgentSettings.current
             // 디버그 모드는 재현 → 계측 → 수정 → 재검증으로 단계가 많아 두 배까지 허용
-            val maxSteps = if (effectiveDebug || harness || creating) maxOf(24, s.maxSteps * 2) else s.maxSteps
-            val gate = Gate()
+            val maxSteps = if (ask) minOf(14, s.maxSteps) else if (effectiveDebug || harness || creating) maxOf(24, s.maxSteps * 2) else s.maxSteps
+            val gate = Gate().also { it.thorough = thorough; it.root = root }
+            val touched = mutableSetOf<String>() // 이번 요청에서 READ·수정한 파일
+            val impactFiles = mutableSetOf<String>() // 다음 자동 검사에 함께 넣을 사용처 파일
             // 생각(계획): 요청의 첫 단계와, 바로 앞 단계가 실패했을 때 다시 계획 · 반복 루프 감지
             val thinkBudget = s.thinkBudget.coerceIn(0, 6000)
             var lastFailed = false
             var thoughtAfterFail = 0
             var loopHits = 0
             var announced = 0
+            var truncFixes = 0
+            var mdFixes = 0
+            var maxTok = s.maxTokens
             var temperature = s.temperature
+            // 진행 중(최근 단계에서 파일을 고침)이면 한도에 닿아도 두 번까지 자동 연장
+            var limit = maxSteps
+            var extended = 0
+            var lastEditStep = -1
+            // 같은 조회는 다시 실행하지 않고, 똑같은 수정은 다시 적용하지 않는다 (파일을 고치면 조회 기록 초기화)
+            val seen = mutableSetOf<String>()
+            val doneEdits = mutableSetOf<String>()
+            var dupHits = 0
+            val intentText = prevRequest.ifBlank { userText }
+            gate.wants = !effectiveDebug && !ask && AgentWorkflow.wantsChange(intentText)
+            gate.request = intentText.take(300)
+            val modeLabel = when {
+                harness -> "하네스 모드 (TDD)"
+                ask -> "코드·프로젝트 질문"
+                effectiveDebug -> "디버그·오류 수정"
+                userText.contains("[기존 코드 수정 모드]") -> "기존 코드 수정"
+                else -> "일반 프롬프트 코딩"
+            }
+            val branchLine = gitState.lineSequence().firstOrNull().orEmpty().removePrefix("(git) ").substringBefore(" · ")
+            directionState = DirectionState(
+                mode = modeLabel,
+                isHarness = harness,
+                running = true,
+                step = 0,
+                maxSteps = limit,
+                thorough = thorough,
+                autoCheck = !ask && (s.autoCheck || repair || creating),
+                goal = intentText.take(600),
+                recentRequests = recentRequests.takeLast(5),
+                repoInfo = repoInfo,
+                gitBranch = branchLine,
+                architecture = ctx?.get("architecture")?.takeIf { !it.isJsonNull }?.asString.orEmpty(),
+                preferences = ctx?.get("preferences")?.takeIf { !it.isJsonNull }?.asString.orEmpty(),
+                methods = ctx?.get("methods")?.takeIf { !it.isJsonNull }?.asString.orEmpty(),
+            )
 
-            for (step in 0 until maxSteps) {
+            Timeouts.refresh()
+            var step = -1
+            while (++step < limit) {
+                directionState.step = step + 1
+                directionState.maxSteps = limit
                 if (cancelled.get()) break
+                val turnMin = Timeouts.current().turnMinutes
+                if (turnMin > 0 && System.currentTimeMillis() - started > turnMin * 60_000L) {
+                    emit(mapOf("type" to "notice", "level" to "warn", "text" to "요청 시간 제한(${turnMin}분)에 도달해 멈췄습니다. \"계속\"이라고 입력하면 이어서 진행합니다. (/timeout 으로 변경)"))
+                    log.line("[시간 제한] 요청 전체 ${turnMin}분 초과 → 멈춤")
+                    break
+                }
                 steps = step + 1
                 val id = "a${System.currentTimeMillis()}"
                 emit(mapOf("type" to "assistant-start", "id" to id))
@@ -365,17 +507,40 @@ $tree"""
                 // 첫 단계: 요청을 대상·결과·완료 조건으로 정리하고 계획 · 실패 직후: 원인을 다시 생각 (짧게)
                 val think = thinkBudget > 0 && (step == 0 || (lastFailed && thoughtAfterFail < 3))
                 if (think && step > 0) thoughtAfterFail++
-                val (text, stats) = Clients.stream(messages, s.maxTokens, temperature, streamHandle, { cancelled.get() },
-                    think = think, thinkBudget = if (step == 0) thinkBudget else minOf(800, thinkBudget),
-                    presencePenalty = if (loopHits > 0) 0.8 else null) { tok ->
-                    raw.append(tok)
-                    log.raw(tok)
-                    val shown = Protocol.stripToolBlocks(raw.toString())
-                    if (shown != lastShown) {
-                        lastShown = shown
-                        emit(mapOf("type" to "assistant-delta", "id" to id, "text" to shown))
+                // 연결 끊김·응답 없음·엔진 재시작: 같은 단계를 다시 시도 (시간 제한·횟수는 설정 · 웹 관리 페이지)
+                val tmo = Timeouts.current()
+                var gen: Pair<String, GenerateStats?>? = null
+                var attempt = 0
+                while (gen == null) {
+                    try {
+                        gen = Clients.stream(messages, maxTok, temperature, streamHandle, { cancelled.get() },
+                            think = think, thinkBudget = if (step == 0) thinkBudget else minOf(800, thinkBudget),
+                            presencePenalty = if (loopHits > 0) 0.8 else null) { tok ->
+                            raw.append(tok)
+                            log.raw(tok)
+                            val shown = Protocol.stripToolBlocks(raw.toString())
+                            if (shown != lastShown) {
+                                lastShown = shown
+                                emit(mapOf("type" to "assistant-delta", "id" to id, "text" to shown))
+                            }
+                        }
+                    } catch (e: Exception) {
+                        if (cancelled.get() || attempt >= tmo.retries || !Timeouts.retryable(e)) {
+                            if (!cancelled.get() && Timeouts.retryable(e))
+                                throw RuntimeException("${e.message} — 자동 재시도 ${tmo.retries}회도 실패했습니다. \"계속\"이라고 입력하면 이어서 진행합니다. (시간 제한: /timeout 또는 웹 관리 페이지 → 서버 설정 → 시간 제한 · 세션)", e)
+                            throw e
+                        }
+                        attempt++
+                        val wait = 3000L * attempt
+                        log.line("\n[연결 끊김] ${e.message} → ${wait / 1000}초 뒤 이 단계를 다시 시도합니다 ($attempt/${tmo.retries})")
+                        emit(mapOf("type" to "notice", "level" to "warn", "text" to "모델 연결이 끊겨 다시 시도합니다 ($attempt/${tmo.retries}) · ${e.message}"))
+                        raw.setLength(0); lastShown = ""
+                        emit(mapOf("type" to "assistant-delta", "id" to id, "text" to ""))
+                        Thread.sleep(wait)
+                        if (cancelled.get()) throw e
                     }
                 }
+                val (text, stats) = gen!!
                 emit(mapOf("type" to "assistant-end", "id" to id,
                     "stats" to stats?.let { "${it.completionTokens} tok · ${"%.1f".format(it.tokensPerSecond)} tok/s" }))
                 synchronized(history) { history += ChatMessage("assistant", text) }
@@ -403,7 +568,32 @@ $tree"""
                 temperature = s.temperature
 
                 var calls = Protocol.parseToolCalls(text)
-                if (calls.isEmpty() && AgentWorkflow.announcesAction(text) && announced < 2 && step < maxSteps - 1) {
+                // 최대 길이에서 잘려 FILE/EDIT 의 끝(FILE>>>)이 없으면 그 블록은 저장되지 않는다 → 길이를 늘리고 다시 보내게 한다
+                val cut = if (calls.isEmpty() || (stats?.completionTokens ?: 0) >= maxTok - 8) AgentWorkflow.unclosedBlock(text) else null
+                var truncNote = ""
+                if (cut != null && truncFixes < 3) {
+                    truncFixes++
+                    maxTok = minOf(16384, maxOf(maxTok, s.maxTokens) * 2)
+                    truncNote = "[출력 잘림] $cut 블록이 최대 길이에서 잘려 끝(${cut.substringBefore(' ')}>>>)이 없어 저장되지 않았습니다. " +
+                        "설명 없이 그 블록만 처음부터 다시 보내세요 (한 응답에 FILE 하나). 파일이 길면(250줄 이상) 앞부분만 FILE 로 저장하고, 나머지는 다음 응답에서 EDIT 로 덧붙이세요."
+                    log.line("[출력 잘림] $cut → 저장 안 됨 · 다음 단계 최대 길이 $maxTok 토큰으로 다시 요청", "error")
+                    if (calls.isEmpty()) {
+                        synchronized(history) { history += ChatMessage("user", truncNote) }
+                        lastFailed = true
+                        continue
+                    }
+                } else if (cut == null) maxTok = s.maxTokens
+                // 코드를 마크다운 코드블록으로만 보여 주고 FILE 을 안 쓴 경우
+                val mdOnly = if (calls.isEmpty() && !ask) AgentWorkflow.markdownOnlyFiles(text) else emptyList()
+                if (mdOnly.isNotEmpty() && mdFixes < 2 && step < limit - 1) {
+                    mdFixes++
+                    log.line("[저장 안 됨] 코드블록(```)으로만 보여 줌: ${mdOnly.joinToString(", ")} → FILE 로 다시 요청", "error")
+                    synchronized(history) { history += ChatMessage("user", "[저장 안 됨] ${mdOnly.joinToString(", ")} 코드를 마크다운 코드블록(```)으로만 보여 줘서 파일에 아무것도 저장되지 않았습니다. " +
+                        "설명 없이 같은 내용을 <<<FILE 경로 … FILE>>> 블록으로 보내세요 (기존 파일 일부 수정이면 EDIT).") }
+                    lastFailed = true
+                    continue
+                }
+                if (calls.isEmpty() && AgentWorkflow.announcesAction(text) && announced < 2 && step < limit - 1) {
                     // "파일을 작성하겠습니다"처럼 말만 하고 도구 블록 없이 끝낸 경우 → 끝내지 말고 바로 실행하게 한다
                     announced++
                     log.line("[실행 독촉] 할 일을 말만 하고 도구 블록이 없음 → 지금 도구로 실행하도록 요청")
@@ -413,8 +603,9 @@ $tree"""
                     continue
                 }
                 if (calls.isEmpty()) {
-                    val nudge = if (step < maxSteps - 1) finishGate(checkpoint, gate, s.verifyBeforeFinish || effectiveDebug || harness || creating, repair) else ""
+                    val nudge = if (step < limit - 1) finishGate(checkpoint, gate, s.verifyBeforeFinish || effectiveDebug || harness || creating, repair) else ""
                     if (nudge.isNotEmpty()) {
+                        AgentWorkflow.noteFailure(failures, "완료 관문", nudge)
                         log.line("[완료 관문] " + nudge.lineSequence().first())
                         synchronized(history) { history += ChatMessage("user", nudge) }
                         continue
@@ -441,11 +632,82 @@ $tree"""
                     if (cancelled.get()) break
                     val t0 = System.currentTimeMillis()
                     log.line("▶ " + Protocol.describeCall(call), "tool")
+                    val key = if (call.readOnly && call !is ToolCall.Check) Protocol.describeCall(call) else ""
+                    if (key.isNotEmpty() && key in seen) {
+                        dupHits++
+                        results += "[이미 조회함] $key — 앞에서 같은 조회를 했고 그 뒤 파일이 바뀌지 않아 결과가 같습니다. 위의 도구 결과를 그대로 쓰고, 다시 조회하지 말고 바로 다음 단계(EDIT/FILE 수정)로 진행하세요."
+                        log.line("    [이미 조회함] $key (건너뜀)")
+                        continue
+                    }
+                    if (key.isNotEmpty()) seen += key
+                    if (ask && !call.readOnly) {
+                        results += "[질문 모드] ${Protocol.describeCall(call)} 는 실행하지 않았습니다. 질문 모드에서는 파일을 고치거나 명령을 실행하지 않습니다. 지금까지 확인한 코드로 답변하세요."
+                        continue
+                    }
+                    val editKey = if (call is ToolCall.Write || call is ToolCall.Edit) call.toString() else ""
+                    if (editKey.isNotEmpty() && editKey in doneEdits) {
+                        dupHits++
+                        results += "[이미 적용함] ${Protocol.describeCall(call)} — 똑같은 수정을 앞에서 이미 적용했습니다. 다시 보내지 마세요. 요청이 끝났으면 결과를 한두 줄로 보고하고 끝내고, 남은 일이 있으면 그 다음 일을 하세요."
+                        log.line("    [이미 적용함] ${Protocol.describeCall(call)} (건너뜀)")
+                        continue
+                    }
+                    // 영향 범위: 고치기 전 내용을 잡아 두었다가 공개 정의(시그니처·필드·경로)가 바뀌면 사용처를 찾아 알려 준다
+                    val callPath = (call as? ToolCall.Write)?.path ?: (call as? ToolCall.Edit)?.path ?: (call as? ToolCall.Read)?.path ?: ""
+                    val relPath = if (callPath.isNotEmpty()) FileOps.cleanRel(root.toString(), callPath) else ""
+                    val beforeText = if (editKey.isNotEmpty()) runCatching { Files.readString(FileOps.resolveInRoot(root, relPath)) }.getOrNull() else null
+                    if (thorough && editKey.isNotEmpty() && beforeText != null && relPath !in touched) {
+                        results += AgentWorkflow.blindEditMessage(call is ToolCall.Write, relPath)
+                        log.line("    [정밀 모드] $relPath 은(는) 아직 READ 하지 않은 기존 파일 → 먼저 READ 요청 (건너뜀)")
+                        continue
+                    }
                     val result = executeTool(call, h)
                     results += result
-                    val failed = Regex("오류\\]|실패|거부|exit code [1-9]").containsMatchIn(result.lineSequence().first())
+                    if (relPath.isNotEmpty() && !Regex("오류\\]|실패|찾지 못|없습니다").containsMatchIn(result.lineSequence().first())) gate.impact.remove(relPath)
+                    if (editKey.isNotEmpty() && !Regex("오류\\]|실패|거부|찾지 못|형식 오류|여러 곳과 일치|취소").containsMatchIn(result.lineSequence().first())) {
+                        gate.edited = true
+                        gate.changedAll += relPath
+                        lastEditStep = step
+                        doneEdits += editKey
+                        seen.clear()
+                        if (beforeText != null && !cancelled.get()) runCatching {
+                            val afterText = runCatching { Files.readString(FileOps.resolveInRoot(root, relPath)) }.getOrDefault("")
+                            val defs = Impact.changedDefinitions(beforeText, afterText, relPath)
+                            if (defs.isNotEmpty()) {
+                                val ti = System.currentTimeMillis()
+                                val usages = Impact.findUsages(root, defs.map { it.name }, relPath, { cancelled.get() })
+                                val note = Impact.note(relPath, defs, usages)
+                                if (note.isNotEmpty()) { results += note; AgentWorkflow.noteFailure(failures, "영향 범위(다른 파일이 쓰는 정의를 바꿈)", note.lines().drop(1).joinToString("\n")) }
+                                val files = usages.values.flatten().map { it.substringBefore(':') }.toSet()
+                                for (f in files) if (f !in touched) gate.impact[f] = ((gate.impact[f] ?: emptyList()) + defs.filter { d -> usages[d.name].orEmpty().any { it.startsWith("$f:") } }.map { it.name }).distinct()
+                                impactFiles += files
+                                gate.changedAll += files.filter { Regex("""\.(py|m?jsx?|cjs|tsx?|dart|gd|cs|kt|java|rs|go|vue|svelte)$""", RegexOption.IGNORE_CASE).containsMatchIn(it) }
+                                log.line("    [영향 범위] 바뀐 정의 ${defs.joinToString(", ") { it.name }} · 사용처 파일 ${files.size}개 (${"%.1f".format((System.currentTimeMillis() - ti) / 1000.0)}s)")
+                            }
+                        }.onFailure { log.line("    [영향 범위] 분석 실패: ${it.message}") }
+                    }
+                    if (relPath.isNotEmpty()) touched += relPath
+                    val firstLine = result.lineSequence().firstOrNull().orEmpty()
+                    val failed = Regex("오류\\]|실패|거부|exit code [1-9]").containsMatchIn(firstLine)
+                    if (toolLogs.size < 120) toolLogs += "${Protocol.describeCall(call)} → ${firstLine.take(180)}"
+                    when (call) {
+                        is ToolCall.Run -> AgentWorkflow.verificationOutcome(call.command, result)?.let { ok ->
+                            if (!ok) AgentWorkflow.noteFailure(failures, "실행 실패 (${call.command.take(80)})",
+                                result.lines().filter { Regex("error|오류|fail|exception", RegexOption.IGNORE_CASE).containsMatchIn(it) }.take(4).joinToString("\n").ifBlank { firstLine })
+                            if (testResults.size < 30) testResults += mapOf("command" to call.command, "passed" to ok, "output" to result.take(4000))
+                        }
+                        is ToolCall.Check -> if (testResults.size < 30) {
+                            val errs = Regex("오류 (\\d+)개").find(result)?.groupValues?.get(1)?.toInt() ?: 0
+                            testResults += mapOf("command" to "CHECK (정적 검사)", "passed" to (errs == 0), "output" to result.take(4000))
+                        }
+                        is ToolCall.Play -> if (testResults.size < 30) {
+                            val ok = !Regex("거부|실패|오류\\]|오류 [1-9]|찾지 못|실행하지|없습니다|not found|unavailable").containsMatchIn(result)
+                            testResults += mapOf("command" to Protocol.describeCall(call), "passed" to ok, "output" to result.take(4000))
+                        }
+                        else -> {}
+                    }
                     log.line(indent(result, if (call is ToolCall.Read) 3 else 40) + "\n    (${"%.1f".format((System.currentTimeMillis() - t0) / 1000.0)}s)", if (failed) "error" else "result")
                 }
+                if (truncNote.isNotEmpty()) results += truncNote
                 if (deferred > 0) results += "(주의: 같은 응답의 수정/실행 도구 ${deferred}개는 실행하지 않았습니다. 위 조회 결과를 확인한 뒤 필요한 수정만 다시 요청하세요.)"
                 if (imgDeferred > 0) results += "(주의: 그림은 한 번에 최대 ${MAX_IMAGES_PER_STEP}장만 만듭니다. 남은 IMAGE ${imgDeferred}개는 실행하지 않았습니다. 필요한 것만 다음 응답에서 다시 요청하세요.)"
                 // 실행으로 확인했는지 · CHECK 결과 기록
@@ -456,17 +718,22 @@ $tree"""
                     if (c is ToolCall.Check) {
                         gate.errors = Regex("오류 (\\d+)개").find(results.getOrElse(i) { "" })?.groupValues?.get(1)?.toInt() ?: 0
                         gate.errorText = if (gate.errors > 0) results[i] else ""
+                        if (gate.errors > 0) AgentWorkflow.noteFailure(failures, "CHECK 오류", results[i])
                     }
                 }
                 // 수정 직후 자동 검사: 문법·타입·IDE 오류·리소스 경로를 바로 돌려줘 다음 단계에서 고치게 한다
                 val changed = calls.mapNotNull { c -> (c as? ToolCall.Write)?.path ?: (c as? ToolCall.Edit)?.path }.distinct()
                 if (changed.isNotEmpty()) {
                     if (changed.any { Regex("""\.(py|m?jsx?|cjs|tsx?|dart|gd|cs|html?|kt|java|rs|go|lua|vue|svelte)$""", RegexOption.IGNORE_CASE).containsMatchIn(it) }) gate.codeChanged = true
-                    if ((s.autoCheck || repair || creating) && !cancelled.get()) {
+                    if (!ask && (s.autoCheck || repair || creating) && !cancelled.get()) {
                         val t0 = System.currentTimeMillis()
-                        val rep = try { DebugRunner.runCheck(project, root, changed) } catch (e: Exception) { DebugRunner.CheckReport(0, 0, "[자동 검사] 실패: ${e.message}") }
+                        // 바뀐 파일 + 그 정의를 쓰는 다른 코드 파일도 함께 검사 (다른 곳에서 터지는 오류를 바로 잡도록)
+                        val deps = impactFiles.filter { it !in changed && Regex("""\.(py|m?jsx?|cjs|tsx?|dart|gd|cs|kt|java|rs|go|vue|svelte)$""", RegexOption.IGNORE_CASE).containsMatchIn(it) }.take(15)
+                        impactFiles.clear()
+                        val rep = try { DebugRunner.runCheck(project, root, changed + deps) } catch (e: Exception) { DebugRunner.CheckReport(0, 0, "[자동 검사] 실패: ${e.message}") }
                         gate.errors = rep.errors
                         gate.errorText = if (rep.errors > 0) rep.text else ""
+                        if (rep.errors > 0) AgentWorkflow.noteFailure(failures, "수정 직후 자동 검사 오류", rep.text)
                         results += rep.text
                         log.line(indent(rep.text, 30) + "\n    (${"%.1f".format((System.currentTimeMillis() - t0) / 1000.0)}s)", if (rep.errors > 0) "error" else "result")
                         if (rep.errors + rep.warnings > 0) emit(mapOf("type" to "tool", "id" to "chk${System.currentTimeMillis()}",
@@ -474,9 +741,24 @@ $tree"""
                     }
                 }
                 lastFailed = gate.errors > 0 || results.any { Regex("찾지 못했습니다|EDIT 형식 오류|여러 곳과 일치|exit code [1-9]|^\\[?오류", RegexOption.MULTILINE).containsMatchIn(it.lineSequence().take(3).joinToString("\n")) }
+                directionState.filesRead = checkpoint.readPaths.take(20)
+                directionState.filesEdited = checkpoint.originals.keys.map { runCatching { root.relativize(Path.of(it)).toString().replace('\\', '/') }.getOrDefault(it) }.take(20)
+                directionState.pendingImpact = gate.impact.keys.take(15)
+                directionState.gateErrors = gate.errors
                 synchronized(history) { history += ChatMessage("user", "[도구 결과]\n" + results.joinToString("\n\n")) }
-                if (step == maxSteps - 1) {
-                    emit(mapOf("type" to "notice", "level" to "warn", "text" to "최대 단계(${maxSteps})에 도달해 멈췄습니다. \"계속\"이라고 입력하면 이어서 진행합니다."))
+                if (dupHits >= 3) {
+                    dupHits = 0
+                    synchronized(history) { history += ChatMessage("user", "[반복 경고] 같은 조회·같은 수정을 계속 반복하고 있습니다. 필요한 내용은 이미 위에 있습니다. 원래 요청: \"${gate.request}\" — 아직 안 한 부분만 EDIT/FILE 로 수정하고, 다 했으면 결과를 보고하고 끝내세요.") }
+                    log.line("[반복 감지] 같은 조회/수정 반복 → 다음 단계로 가도록 요청")
+                }
+                if (step == limit - 1) {
+                    if (extended < 2 && lastEditStep >= step - 3 && loopHits < 2) {
+                        extended++
+                        limit += maxOf(8, maxSteps / 2)
+                        log.line("[단계 연장] 파일을 고치며 진행 중이라 한도를 ${limit}단계로 늘립니다")
+                    } else {
+                        emit(mapOf("type" to "notice", "level" to "warn", "text" to "최대 단계(${limit})에 도달해 멈췄습니다. \"계속\"이라고 입력하면 이어서 진행합니다. (설정에서 최대 도구 반복을 늘릴 수 있습니다)"))
+                    }
                 }
             }
             if (cancelled.get()) emit(mapOf("type" to "notice", "level" to "info", "text" to "중단했습니다."))
@@ -487,10 +769,44 @@ $tree"""
                 "text" to if (cancelled.get()) "중단했습니다." else (e.message ?: e.toString())))
         } finally {
             if (cancelled.get()) outcome = "중단"
-            log.line("━━━━━━━━ $outcome · ${steps}단계 · 변경 파일 ${checkpoint.originals.size}개 · ${"%.1f".format((System.currentTimeMillis() - started) / 1000.0)}s ━━━━━━━━\n",
+            directionState.running = false
+            directionState.filesRead = checkpoint.readPaths.take(20)
+            rootForLog?.let { lr ->
+                directionState.filesEdited = checkpoint.originals.keys.map { runCatching { lr.relativize(Path.of(it)).toString().replace('\\', '/') }.getOrDefault(it) }.take(20)
+            }
+            val durationSec = Math.round(((System.currentTimeMillis() - started) / 1000.0) * 10.0) / 10.0
+            lastRun = LastRun(finalText, steps, durationSec, outcome, toolLogs.toList(), testResults.toList())
+            log.line("━━━━━━━━ $outcome · ${steps}단계 · 변경 파일 ${checkpoint.originals.size}개 · ${"%.1f".format(durationSec)}s ━━━━━━━━\n",
                 if (outcome == "오류") "error" else "head")
             running = false
             emit(mapOf("type" to "turn-end", "changedFiles" to checkpoint.originals.size))
+            // 원격: 이번 요청의 작업 로그를 서버에 남긴다 (다른 PC 에서 생긴 문제를 서버에서 바로 확인)
+            val turnLog = log.takeTurn()
+            val lr = rootForLog
+            if (lr != null && Clients.remote && turnLog.isNotBlank()) {
+                val client = "intellij ${com.intellij.ide.plugins.PluginManagerCore.getPlugin(com.intellij.openapi.extensions.PluginId.getId("com.localagent.coding"))?.version ?: "?"} · ${System.getProperty("os.name")} · $lr"
+                com.intellij.openapi.application.ApplicationManager.getApplication().executeOnPooledThread {
+                    runCatching { Clients.post("/api/agentlog", mapOf("project" to RemoteIndex.projectName(lr), "client" to client, "text" to turnLog.takeLast(300_000)), 20) }
+                }
+            }
+            // 자동 반성: 실패/지적이 있었으면 서버(코딩 모델)가 재발 방지 규칙 한 줄을 실수 교훈으로 저장 → 다음 작업 프롬프트에 들어감
+            val rr = rootForLog
+            if (rr != null && !ask && outcome == "완료" && failures.isNotEmpty() && AgentSettings.current.learnFromMistakes &&
+                (checkpoint.originals.isNotEmpty() || failures.any { it.startsWith("사용자 지적") })) {
+                val files = checkpoint.originals.keys.map { runCatching { rr.relativize(Path.of(it)).toString().replace('\\', '/') }.getOrDefault(it) }
+                val body = mapOf("project" to repoName.ifBlank { RemoteIndex.projectName(rr) }, "request" to userText.take(500), "failures" to failures.toList(),
+                    "files" to files, "resolved" to (directionState.gateErrors == 0))
+                com.intellij.openapi.application.ApplicationManager.getApplication().executeOnPooledThread {
+                    runCatching {
+                        val res = Clients.post("/api/lessons/reflect", body, 120)
+                        if (res.get("saved")?.asBoolean == true) {
+                            val item = res.getAsJsonObject("item")
+                            log.line("[실수 교훈 저장] ${item.get("text")?.asString} (반복 ${item.get("hits")?.asInt ?: 1}회)")
+                            emit(mapOf("type" to "notice", "level" to "info", "text" to "🧠 [실수 교훈 저장 · 다음 작업부터 반영] ${item.get("text")?.asString}"))
+                        }
+                    }
+                }
+            }
             // 작업 기록: 새 대화에서도 이어서 작업하도록 서버에 남긴다
             val r = rootForLog
             if (r != null && finalText.isNotBlank() && outcome == "완료") {
@@ -510,14 +826,51 @@ $tree"""
         var errorText = ""
         var ran = false
         var codeChanged = false
+        var edited = false
+        var wants = false
+        var request = ""
+        var nudgeChange = 0
         var nudgeErrors = 0
         var nudgeMarkers = 0
         var nudgeIntent = 0
         var nudgeVerify = 0
+        val impact = linkedMapOf<String, List<String>>() // 바뀐 정의를 쓰지만 아직 확인하지 않은 파일 → 정의 이름
+        var nudgeImpact = 0
+        var thorough = false
+        var root: Path? = null
+        val changedAll = linkedSetOf<String>() // 이번 요청에서 바꾼 파일 + 그 사용처 (마지막 전체 확인 대상)
+        var nudgeProject = 0
     }
 
     /** 모델이 끝내려 할 때 남은 오류·임시 로그·미검증을 확인해 한 번 더 일하게 한다. 할 말이 없으면 "". */
     private fun finishGate(checkpoint: Checkpoint, gate: Gate, verify: Boolean, repair: Boolean = false): String {
+        if (gate.impact.isNotEmpty() && gate.nudgeImpact < (if (gate.thorough) 2 else 1)) {
+            gate.nudgeImpact++
+            val list = gate.impact.entries.take(12).joinToString("\n") { (f, n) -> "- $f (${n.joinToString(", ")})" }
+            return "[영향 범위 확인] 이번에 바꾼 정의를 쓰는 아래 파일을 아직 확인하지 않았습니다:\n$list\n" +
+                "각 파일을 READ(또는 GREP)해서 바뀐 시그니처·필드·경로와 맞는지 확인하고, 안 맞으면 EDIT 로 함께 고치세요. " +
+                "모두 그대로 동작한다면(예: 선택 인자 추가) 그 이유를 한 줄로 말하고 끝내세요."
+        }
+        // 정밀 모드: 바꾼 파일과 그 사용처 전체를 마지막에 한 번 더 검사 (IDE 오류 + 문법·타입)
+        val groot = gate.root
+        if (gate.thorough && gate.codeChanged && gate.nudgeProject < 2 && groot != null && gate.changedAll.isNotEmpty()) {
+            Thread.sleep(2000) // IDE 가 다시 분석할 시간
+            val rep = runCatching { DebugRunner.runCheck(project, groot, gate.changedAll.toList().take(40)) }.getOrNull()
+            if (rep != null && rep.errors > 0) {
+                gate.nudgeProject++
+                log.line("[전체 확인] 바꾼 파일·사용처 ${gate.changedAll.size}개 검사 → 오류 ${rep.errors}개")
+                return "[전체 확인] 이번에 바꾼 파일과 그 정의를 쓰는 파일(${gate.changedAll.size}개)을 다시 검사했더니 오류가 ${rep.errors}개 있습니다:\n${rep.text.take(4000)}\n" +
+                    "이번 수정이 원인이면 READ 해서 고치세요. 요청 전부터 있던 오류이거나 이번 수정과 무관하면 그 이유를 한 줄로 말하고 끝내세요."
+            }
+            if (rep != null && gate.nudgeProject == 0) log.line("[전체 확인] 바꾼 파일·사용처 ${gate.changedAll.size}개: 새 오류 없음 ✓")
+            gate.nudgeProject = 2
+        }
+        if (gate.wants && !gate.edited && gate.nudgeChange < 2) {
+            // 수정 요청인데 파일 내용 요약·"다음 작업을 알려 주세요"로 끝내려는 경우
+            gate.nudgeChange++
+            return "[요청 확인] 사용자 요청은 코드를 바꾸는 것입니다: \"${gate.request}\"\n아직 파일을 하나도 고치지 않았습니다. 파일 설명·요약이나 \"무엇을 할까요?\"로 끝내지 말고, 이미 읽은 내용으로 지금 EDIT/FILE 을 써서 수정하세요. " +
+                "정말 수정할 수 없으면(대상을 찾을 수 없음 등) 그 이유와 필요한 정보를 한 줄로 말하고 끝내세요."
+        }
         if (repair && !gate.codeChanged && gate.nudgeIntent < 1) {
             gate.nudgeIntent++
             return "[오류 수정 확인] 설명만 하고 끝내지 마세요. READ/GREP/CHECK로 원인 코드를 확인하고 수정한 뒤 원래 실패 동작을 검증하세요. 변경이 불필요하거나 설치 승인/추가 정보가 필요하면 근거와 필요한 조치를 설명하세요."

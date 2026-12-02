@@ -19,18 +19,39 @@ object RemoteIndex {
     private val CODE_EXT = setOf(
         "py", "js", "jsx", "ts", "tsx", "java", "kt", "kts", "dart", "swift", "go", "rs", "cpp", "cc", "hpp", "h", "c",
         "sql", "md", "yaml", "yml", "json", "toml", "css",
+        "gd", "gdshader", "cs", "lua", "vue", "svelte", "html", "scss",
     )
     private val CONFIG_FILES = setOf(
         ".editorconfig", ".prettierrc", ".prettierrc.json", ".eslintrc", ".eslintrc.json", "eslint.config.js", "ruff.toml", ".flake8",
         "pyproject.toml", "rustfmt.toml", "analysis_options.yaml", ".swiftlint.yml", "detekt.yml", ".golangci.yml", "tsconfig.json",
         "requirements.txt", "setup.py", "package.json", "pubspec.yaml", "Cargo.toml", "go.mod", "pom.xml", "build.gradle",
-        "build.gradle.kts", "Package.swift", "app/build.gradle", "app/build.gradle.kts", "vite.config.js", "vite.config.ts",
+        "build.gradle.kts", "Package.swift", "project.godot", "app/build.gradle", "app/build.gradle.kts", "vite.config.js", "vite.config.ts",
     )
     // MyBatis 매퍼 XML · Spring 설정 · Gradle 설정 (EHS 같은 Spring 백엔드의 구조 분석에 필요)
     private val EXTRA_RE = Regex("""(^|/)docs?/.*\.(txt|adoc|rst)$|\.(adoc|rst)$|(^|/)(mapper|mappers|sqlmap|mybatis)/.*\.xml$|Mapper\.xml$|(^|/)pom\.xml$|(^|/)(application|bootstrap)(-\w+)?\.(ya?ml|properties)$|(^|/)(settings|build)\.gradle(\.kts)?$|(^|/)gradle\.properties$""")
-    private const val MAX_FILES = 2500
+    private const val MAX_FILES = 6000
     private const val MAX_FILE = 200_000L
-    private const val MAX_TOTAL = 25_000_000L
+    private const val MAX_TOTAL = 50_000_000L
+
+    /** 올릴 순서: 실제 소스 → 설정·SQL·매퍼 → 테스트 → 문서·JSON (한도에 걸려도 핵심 코드가 먼저 들어가게) */
+    fun indexPriority(rel: String): Int {
+        val low = rel.lowercase()
+        if (Regex("""(^|/)(tests?|__tests__|spec|e2e|test-results|fixtures?|mocks?)/""").containsMatchIn(low) || Regex("""\.(test|spec)\.\w+$""").containsMatchIn(low) || Regex("""test\.(java|kt|dart|go|py)$""").containsMatchIn(low)) return 2
+        if (Regex("""\.(md|json|txt|adoc|rst)$""").containsMatchIn(low) || Regex("""(^|/)docs?/""").containsMatchIn(low)) return 3
+        if (Regex("""\.(sql|xml|ya?ml|toml|properties|gradle|kts|css)$""").containsMatchIn(low)) return 1
+        return 0
+    }
+
+    /** 우선순위별로, 같은 순위 안에서는 상위 폴더(최대 2단계)를 번갈아 골라 한 폴더가 한도를 다 차지하지 않게 한다 */
+    fun orderForIndex(rels: List<String>): List<String> {
+        val out = mutableListOf<String>()
+        for (pr in 0..3) {
+            val lists = rels.filter { indexPriority(it) == pr }.groupBy { it.split("/").take(2).joinToString("/") }.values.map { it.sorted() }
+            var i = 0
+            while (lists.any { i < it.size }) { for (l in lists) if (i < l.size) out += l[i]; i++ }
+        }
+        return out
+    }
     private const val REINDEX_AFTER_MS = 6 * 3600_000L
     private val indexedAt = ConcurrentHashMap<String, Long>()
 
@@ -42,13 +63,16 @@ object RemoteIndex {
         val t0 = System.currentTimeMillis()
         val files = mutableListOf<Map<String, String>>()
         var total = 0L
+        val rels = WorkspaceInfo.walkFiles(root, 30_000).mapNotNull { p ->
+            val relPath = p.relativeTo(root)
+            if (relPath.any { it.name in EXCLUDED }) return@mapNotNull null
+            val rel = relPath.joinToString("/")
+            if (p.extension.lowercase() !in CODE_EXT && rel !in CONFIG_FILES && !EXTRA_RE.containsMatchIn(rel)) null else rel
+        }.toList()
         run {
-            for (p in WorkspaceInfo.walkFiles(root, 20_000)) {
+            for (rel in orderForIndex(rels)) {
                 if (files.size >= MAX_FILES) break
-                val relPath = p.relativeTo(root)
-                if (relPath.any { it.name in EXCLUDED }) continue
-                val rel = relPath.joinToString("/")
-                if (p.extension.lowercase() !in CODE_EXT && rel !in CONFIG_FILES && !EXTRA_RE.containsMatchIn(rel)) continue
+                val p = root.resolve(rel)
                 val size = runCatching { p.fileSize() }.getOrDefault(Long.MAX_VALUE)
                 if (size > MAX_FILE || total + size > MAX_TOTAL) continue
                 val content = runCatching { Files.readString(p) }.getOrNull() ?: continue
@@ -56,7 +80,7 @@ object RemoteIndex {
                 total += size
             }
         }
-        log.line("[원격 색인] $project: 파일 ${files.size}개 (${"%.1f".format(total / 1e6)}MB) 업로드 중…")
+        log.line("[원격 색인] $project: 파일 ${files.size}개 / 후보 ${rels.size}개 (${"%.1f".format(total / 1e6)}MB) 업로드 중…")
         val res = Clients.post("/api/remote/index", mapOf("project" to project, "files" to files, "arch" to arch, "client_path" to root.toString()), 180)
         indexedAt[project] = System.currentTimeMillis()
         val profile = res.getAsJsonObject("project")?.get("profile")?.asString?.ifBlank { null } ?: "감지 안 됨"

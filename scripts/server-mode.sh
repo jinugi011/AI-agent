@@ -3,6 +3,7 @@
 #   server-mode.sh on      잠자기 방지 + 엔진·백엔드를 launchd 로 자동 실행/자동 재시작 (sudo 비밀번호 필요)
 #   server-mode.sh off     원래 전원 설정 복원 + 자동 실행 해제
 #   server-mode.sh reload  서비스(launchd)만 다시 등록 (전원 설정은 그대로, 비밀번호 불필요)
+#   server-mode.sh watchdog 감시 서비스(1분마다 점검·복구)와 로그인 항목(Tailscale·Docker)만 등록
 #   server-mode.sh status  현재 상태
 #
 # 주의
@@ -24,7 +25,7 @@ ok()  { printf '  \033[32m✓\033[0m %s\n' "$*"; }
 bad() { printf '  \033[31m✗\033[0m %s\n' "$*"; }
 
 pick_model() {
-  for f in Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf Qwen2.5-Coder-14B-Instruct-Q5_K_M.gguf Qwen2.5-Coder-7B-Instruct-Q5_K_M.gguf; do
+  for f in Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf Qwen3.6-35B-A3B-UD-Q4_K_M.gguf Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf Qwen2.5-Coder-14B-Instruct-Q5_K_M.gguf Qwen2.5-Coder-7B-Instruct-Q5_K_M.gguf; do
     [[ -f "$ROOT/models/$f" ]] && { echo "$ROOT/models/$f"; return; }
   done
 }
@@ -81,6 +82,41 @@ install_services() {
     echo "    상태: launchctl print gui/$UIDN/com.localagent.backend | grep 'last exit'"; return 1; fi
 }
 
+# 감시 서비스: 1분마다 Tailscale · Docker/Qdrant · 엔진 · 백엔드 · 원격 경로를 점검하고 꺼져 있으면 다시 켠다 (scripts/watchdog.sh)
+install_watchdog() {
+  local label=com.localagent.watchdog
+  cat > "$LA/$label.plist" <<PL
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>$label</string>
+  <key>WorkingDirectory</key><string>$HOME</string>
+  <key>ProgramArguments</key><array><string>/bin/sh</string><string>$ROOT/scripts/watchdog.sh</string></array>
+  <key>RunAtLoad</key><true/>
+  <key>StartInterval</key><integer>60</integer>
+  <key>StandardOutPath</key><string>$STATE/watchdog.out</string>
+  <key>StandardErrorPath</key><string>$STATE/watchdog.out</string>
+</dict></plist>
+PL
+  load "$label"
+  ok "감시 서비스: 1분마다 Tailscale·Qdrant·엔진·백엔드·원격 경로 점검 (기록: $STATE/watchdog.log)"
+}
+
+# 로그인하면 자동으로 켜질 앱 (Tailscale · Docker Desktop)
+login_items() {
+  defaults write io.tailscale.ipn.macsys TailscaleStartOnLogin -bool true 2>/dev/null || true
+  for app in Tailscale Docker; do
+    [[ -d "/Applications/$app.app" ]] || continue
+    osascript -e "tell application \"System Events\" to if not (exists login item \"$app\") then make login item at end with properties {path:\"/Applications/$app.app\", hidden:true}" >/dev/null 2>&1 \
+      && ok "로그인 시 자동 실행: $app" || echo "  · $app 로그인 항목 등록 실패 (시스템 설정 → 일반 → 로그인 항목에서 추가)"
+  done
+  local f="$HOME/Library/Group Containers/group.com.docker/settings-store.json"
+  [[ -f "$f" ]] && python3 - "$f" <<'PY' && ok "Docker Desktop: 로그인 시 자동 시작 · 창 숨김"
+import json,sys
+p=sys.argv[1]; d=json.load(open(p)); d['AutoStart']=True; d['OpenUIOnStartupDisabled']=True; json.dump(d,open(p,'w'),indent=2)
+PY
+}
+
 case "${1:-status}" in
   on)
     echo "▶ 전원 설정 (관리자 비밀번호 필요)"
@@ -95,6 +131,8 @@ case "${1:-status}" in
     ok "잠자기 방지 (이전 설정 백업: $STATE/pmset.before)"
 
     install_services
+    install_watchdog
+    login_items
     if command -v docker >/dev/null && docker info >/dev/null 2>&1; then
       docker update --restart unless-stopped coding-agent-qdrant >/dev/null 2>&1 && ok "Qdrant 자동 재시작 설정" || true
     fi
@@ -102,12 +140,19 @@ case "${1:-status}" in
     echo "  · 터널 자동 실행: scripts/tunnel.sh service on"
     ;;
 
+  watchdog)   # 감시 서비스 + 로그인 항목만 (엔진·백엔드는 그대로)
+    install_watchdog
+    login_items
+    ;;
+
   reload)
     install_services
+    install_watchdog
+    login_items
     ;;
 
   off)
-    for l in com.localagent.engine com.localagent.backend; do
+    for l in com.localagent.engine com.localagent.backend com.localagent.watchdog; do
       launchctl bootout "gui/$UIDN/$l" 2>/dev/null || true; rm -f "$LA/$l.plist"
     done
     ok "서비스 자동 실행 해제 (필요하면 local-agent start)"
@@ -121,10 +166,13 @@ case "${1:-status}" in
   status)
     pmset -g | grep -qE "SleepDisabled\s+1" && ok "덮개 닫아도 잠들지 않음 (disablesleep 1)" || echo "  · 잠자기 방지 꺼짐 (덮개를 닫으면 잠듦)"
     pmset -g batt | grep -q "AC Power" && ok "전원 어댑터 연결" || bad "배터리 사용 중 — 서버 모드는 전원 연결 필요"
-    for l in com.localagent.engine com.localagent.backend com.localagent.cloudflared; do
+    for l in com.localagent.engine com.localagent.backend com.localagent.watchdog com.localagent.cloudflared; do
       launchctl print "gui/$UIDN/$l" >/dev/null 2>&1 && ok "$l (launchd)" || echo "  · $l 미등록"
     done
     fdesetup status 2>/dev/null | grep -q "On" && echo "  · FileVault 켜짐: 재부팅 후에는 직접 로그인해야 서비스가 시작됩니다."
+    pmset -g | grep -qE "autorestart\s+1" && ok "정전 후 자동 재시작" || echo "  · 정전 후 자동 재시작 꺼짐 (scripts/remote-setup.sh)"
+    nc -z -G 2 127.0.0.1 22 2>/dev/null && ok "SSH (원격 로그인) 켜짐" || echo "  · SSH 꺼짐 (scripts/remote-setup.sh)"
+    "$ROOT/scripts/watchdog.sh" status | sed 's/^/  · /'
     ;;
 
   *) sed -n '2,11p' "$SELF"; exit 1 ;;

@@ -26,13 +26,26 @@ body {
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 6px 12px;
+  padding: 5px 10px;
   font-size: 11px;
   color: var(--muted);
   border-bottom: 1px solid var(--border);
+}
+#status-text {
+  flex: 1;
+  min-width: 0;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+.dir-btn {
+  flex: none;
+  padding: 2px 8px;
+  font-size: 11px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  cursor: pointer;
+  white-space: nowrap;
 }
 .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); flex: none; }
 .dot.on { background: var(--ok); }
@@ -216,7 +229,7 @@ body.dragging #composer { outline: 2px dashed var(--vscode-focusBorder); outline
   padding: 4px;
   border: 1px solid var(--vscode-focusBorder);
   border-radius: 5px;
-  background: var(--vscode-editorWidget-background);
+  background: var(--vscode-editorWidget-background, var(--vscode-editor-background, #252526));
   box-shadow: 0 4px 16px #0005;
 }
 .work-mode-menu[hidden] { display: none; }
@@ -243,3 +256,86 @@ body.dragging #composer { outline: 2px dashed var(--vscode-focusBorder); outline
 .project-wizard-form label { display: grid; gap: 4px; }
 .project-wizard-form input, .project-wizard-form select, .project-wizard-form textarea { width: 100%; box-sizing: border-box; font: inherit; color: inherit; background: var(--vscode-input-background, #182336); border: 1px solid var(--vscode-input-border, #52627a); border-radius: 5px; padding: 7px; }
 .project-wizard-form small { opacity: .75; line-height: 1.5; }
+
+/* 예시 · 다듬기: 안내 문구는 버튼 위 한 줄 전체를 쓴다 (좁은 사이드바에서 세로로 찌그러지지 않게) */
+#composer .row .hint:not(:empty) { flex: 1 1 100%; order: -1; }
+#composer #templates, #composer #refine { white-space: nowrap; }
+#composer #refine[disabled] { opacity: .7; }
+
+/* ---- 하네스 · 코딩 방향성 확인 모달 ---- */
+.dir-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  background: rgba(0, 0, 0, 0.56);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 10px;
+}
+.dir-modal-backdrop[hidden] { display: none; }
+.dir-modal {
+  width: min(560px, 100%);
+  max-height: 88vh;
+  display: flex;
+  flex-direction: column;
+  border-radius: 8px;
+  border: 1px solid var(--vscode-focusBorder, var(--border));
+  background: var(--vscode-editorWidget-background, var(--vscode-sideBar-background));
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.45);
+  overflow: hidden;
+}
+.dir-modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--border);
+}
+.dir-modal-acts { display: flex; gap: 6px; }
+.dir-modal-acts button { padding: 3px 8px; font-size: 11px; }
+.dir-modal-body {
+  padding: 10px 12px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  font-size: 12px;
+}
+.dir-sec { display: flex; flex-direction: column; gap: 7px; border-bottom: 1px solid var(--border); padding-bottom: 10px; }
+.dir-sec:last-child { border-bottom: 0; padding-bottom: 0; }
+.dir-sec h4 { margin: 0; font-size: 12px; }
+.dir-muted { color: var(--muted); margin: 0; line-height: 1.5; }
+.dir-badges { display: flex; flex-wrap: wrap; gap: 5px; }
+.dir-badge { display: inline-flex; align-items: center; padding: 2px 7px; border-radius: 999px; font-size: 11px; border: 1px solid var(--border); background: var(--vscode-input-background); }
+.dir-badge.primary { border-color: var(--vscode-focusBorder); font-weight: 600; }
+.dir-badge.ok { border-color: var(--ok); color: var(--ok); }
+.dir-badge.warn { border-color: var(--warn); color: var(--warn); }
+.dir-badge.err { border-color: var(--err); color: var(--err); }
+.dir-meta { font-size: 11px; color: var(--muted); overflow-wrap: anywhere; }
+.dir-flow { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; padding: 6px 8px; border-radius: 6px; background: var(--vscode-textCodeBlock-background); font-size: 11px; }
+.dir-flow span { padding: 2px 6px; border-radius: 4px; border: 1px solid var(--border); }
+.dir-flow em { font-style: normal; color: var(--muted); }
+.dir-goal { margin: 0; max-height: 120px; font-size: 11px; font-family: inherit; }
+.dir-file-grid { display: flex; flex-direction: column; gap: 6px; }
+.dir-file-grid small { display: block; color: var(--muted); font-size: 11px; margin-bottom: 3px; }
+.dir-chips { display: flex; flex-wrap: wrap; gap: 4px; }
+.dir-chip { padding: 2px 7px; font-size: 11px; border-radius: 4px; border: 1px solid var(--border); background: var(--vscode-input-background); color: var(--vscode-foreground); cursor: pointer; }
+.dir-chip.edited { border-color: var(--ok); }
+.dir-chip.warn { border-color: var(--warn); }
+.dir-hcard { padding: 8px 10px; border-radius: 6px; border: 1px solid var(--border); background: var(--vscode-input-background); display: flex; flex-direction: column; gap: 6px; }
+.dir-hcard-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }
+.dir-path { display: block; color: var(--muted); font-size: 10px; overflow-wrap: anywhere; }
+.dir-bar { height: 6px; border-radius: 999px; background: var(--vscode-textCodeBlock-background); overflow: hidden; }
+.dir-bar span { display: block; height: 100%; background: var(--ok); }
+.dir-check-list { list-style: none; padding: 0; margin: 5px 0 0; display: flex; flex-direction: column; gap: 4px; font-size: 11px; }
+.dir-check-list li { display: flex; gap: 6px; }
+.dir-check-list li.done { color: var(--ok); }
+.dir-hcard-acts { display: flex; gap: 6px; margin-top: 2px; }
+.dir-mini { padding: 3px 8px; font-size: 11px; }
+.dir-details summary { cursor: pointer; font-size: 11px; color: var(--vscode-foreground); }
+.dir-pre { margin: 5px 0 0; max-height: 180px; font-size: 11px; font-family: inherit; }
+.dir-simple-list { margin: 4px 0 0; padding-left: 18px; font-size: 11px; display: flex; flex-direction: column; gap: 3px; }
+.dir-empty-box { padding: 8px 10px; border-radius: 6px; border: 1px dashed var(--border); font-size: 11px; line-height: 1.5; }
+.dir-empty-box p { margin: 0 0 4px; }

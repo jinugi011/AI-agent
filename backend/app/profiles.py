@@ -57,6 +57,12 @@ PROFILES: Dict[str, ProjectProfile] = {
             "", ["에러는 즉시 반환", "context.Context 전달"],
         ),
         ProjectProfile(
+            "godot", "Godot 게임 (GDScript)", "desktop", "gdscript", ["Godot 4"],
+            ["project.godot"], "tests", "test_{name}.gd",
+            ["godot", "--headless", "--quit"], ["godot", "--headless", "--quit"],
+            "", ["씬(.tscn)마다 스크립트(.gd) 하나", "signal 로 노드 간 통신", "class_name 은 파일 이름과 맞춤", "_process/_physics_process 에서 delta 사용"],
+        ),
+        ProjectProfile(
             "rust", "Rust (서버/CLI)", "server", "rust", ["cargo"],
             ["Cargo.toml"], "tests", "agent_{name}.rs",
             ["cargo", "test", "--quiet"], ["cargo", "test", "--quiet"],
@@ -126,6 +132,8 @@ def detect_profile(repo: Path) -> Optional[ProjectProfile]:
 
 def detect_profile_from(exists: Callable[[str], bool], read: Callable[[str], Optional[str]]) -> Optional[ProjectProfile]:
     """파일 존재 여부/내용 함수로 프로필을 추정한다 (원격 업로드 파일 목록에도 사용). 구체적인 마커를 먼저 본다."""
+    if exists("project.godot"):
+        return PROFILES["godot"]
     if exists("pubspec.yaml"):
         return PROFILES["flutter"]
     if exists("app/build.gradle.kts") or exists("app/build.gradle"):

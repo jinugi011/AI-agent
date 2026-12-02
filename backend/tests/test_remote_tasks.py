@@ -89,3 +89,49 @@ def test_offline_ide_cannot_receive_new_work(client, monkeypatch):
     monkeypatch.setattr(remote_tasks.time, "time", lambda: now + 61)
     assert not client.get("/api/remote/work/agents").json()["agents"][0]["online"]
     assert client.post("/api/remote/work/tasks", json={"agent_id": "a" * 32, "task": "기능"}).status_code == 409
+
+
+def test_change_mode_doc_refs_and_detailed_execution_report(client):
+    register(client)
+    submitted = client.post("/api/remote/work/tasks", json={
+        "agent_id": "a" * 32,
+        "task": "주문 취소 로직 수정",
+        "mode": "change",
+        "doc_refs": ["docs/spec.md", "https://example.com/api.md"],
+    })
+    assert submitted.status_code == 202
+    task = submitted.json()
+    assert task["mode"] == "change"
+    assert task["doc_refs"] == ["docs/spec.md", "https://example.com/api.md"]
+
+    claimed = client.post("/api/remote/work/agents/" + "a" * 32 + "/claim", json={"key": "k" * 64}).json()["task"]
+    path = f"/api/remote/work/tasks/{task['id']}"
+    lease = {"key": "k" * 64, "lease_token": claimed["lease_token"]}
+    assert client.post(path, json={**lease, "status": "running", "detail": "1단계 진행 중"}).status_code == 200
+    assert client.post(path, json={**lease, "status": "running", "detail": "2단계 테스트 중"}).status_code == 200
+
+    report = {
+        "summary": "주문 취소 시 배송 중 상태 차단 로직을 추가했습니다.",
+        "steps": 4,
+        "duration_sec": 12.5,
+        "outcome": "완료",
+        "changed_files": [{
+            "path": "src/order.py",
+            "action": "modified",
+            "added": 3,
+            "removed": 1,
+            "diff": "--- a/src/order.py\n+++ b/src/order.py\n@@ -1,2 +1,4 @@\n-return True\n+if shipping:\n+    raise ValueError('배송 중')\n+return True",
+            "content": "def cancel(shipping):\n    if shipping:\n        raise ValueError('배송 중')\n    return True\n",
+        }],
+        "test_results": [{"command": "pytest -q", "passed": True, "output": "3 passed"}],
+        "tool_logs": ["READ src/order.py", "EDIT src/order.py (+3 -1)", "RUN pytest -q -> exit 0"],
+        "docs_used": [{"source": "docs/spec.md", "status": "loaded"}],
+    }
+    done = client.post(path, json={**lease, "status": "completed", "detail": "완료", "report": report})
+    assert done.status_code == 200
+    fetched = client.get(path).json()
+    assert fetched["report"]["changed_files"][0]["path"] == "src/order.py"
+    assert fetched["report"]["changed_files"][0]["added"] == 3
+    assert fetched["report"]["test_results"][0]["passed"] is True
+    listed = client.get("/api/remote/work/tasks", params={"project": "shop"}).json()["tasks"]
+    assert any(t["id"] == task["id"] for t in listed)

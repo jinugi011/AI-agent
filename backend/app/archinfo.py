@@ -65,9 +65,24 @@ def get(project: str) -> Optional[str]:
     return p.read_text(encoding="utf-8") if project and p.exists() else None
 
 
-def is_fresh(project: str) -> bool:
+MIN_SOURCE_FILES = 3  # 이보다 적으면(빈 프로젝트) 분석하지 않는다 — 근거 없이 지어낸 구조가 프롬프트에 들어가는 것을 막음
+
+
+def _source_count(docs: Dict[str, str]) -> int:
+    return sum(1 for k in docs if Path(k).name not in CONFIG_NAMES and not k.lower().endswith((".md", ".json", ".txt", ".lock")))
+
+
+def is_fresh(project: str, n_files: Optional[int] = None) -> bool:
+    """분석이 있고 오래되지 않았는지. n_files 를 주면, 분석 당시보다 파일이 크게 늘었을 때(빈 프로젝트 → 코드 생김)도 다시 분석."""
     p = _path(project)
-    return p.exists() and time.time() - p.stat().st_mtime < MAX_AGE_DAYS * 86400
+    if not (p.exists() and time.time() - p.stat().st_mtime < MAX_AGE_DAYS * 86400):
+        return False
+    if n_files is not None:
+        m = re.search(r"파일 (\d+)개\)", p.read_text(encoding="utf-8")[:300])
+        old = int(m.group(1)) if m else 0
+        if n_files >= old * 2 + 5:
+            return False
+    return True
 
 
 def mask_secrets(text: str) -> str:
@@ -185,6 +200,9 @@ Only state what the evidence supports; if unsure, say "추정". No preamble, out
 
 
 def analyze(project: str, docs: Dict[str, str]) -> str:
+    if _source_count(docs) < MIN_SOURCE_FILES:
+        _path(project).unlink(missing_ok=True)  # 빈 프로젝트: 예전에 지어낸 분석이 있으면 지운다
+        return ""
     kind, evidence = collect_evidence(docs)
     res = llm_client.chat([{"role": "system", "content": _SYNTH},
                            {"role": "user", "content": f"PROJECT: {project}\n\n{evidence}"}],

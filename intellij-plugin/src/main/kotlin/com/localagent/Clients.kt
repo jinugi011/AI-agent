@@ -18,6 +18,44 @@ data class GenerateStats(val completionTokens: Int, val tokensPerSecond: Double)
 
 class HttpError(val status: Int, message: String) : RuntimeException(message)
 
+/** 응답 없음 · 생성 시간 초과 (자동 재시도 대상) */
+class StreamTimeout(message: String) : RuntimeException(message)
+
+/** 시간 제한. 우선순위: IDE 설정에서 직접 정한 값(-1 이 아님) > 웹 관리 페이지(서버) 값 > 기본값 */
+object Timeouts {
+    data class T(val streamIdle: Int, val generation: Int, val turnMinutes: Int, val retries: Int, val request: Int, val remoteLease: Int, val source: Map<String, String>)
+    private val DEFAULTS = mapOf("streamIdle" to 120, "generation" to 900, "turnMinutes" to 0, "retries" to 2, "request" to 30, "remoteLease" to 90)
+    private val SERVER = mapOf("streamIdle" to "stream_idle", "generation" to "generation", "turnMinutes" to "turn_minutes", "retries" to "retries", "request" to "request", "remoteLease" to "remote_lease")
+    @Volatile private var server: Map<String, Int> = emptyMap()
+    @Volatile private var fetchedAt = 0L
+
+    fun refresh(force: Boolean = false) {
+        if (!force && System.currentTimeMillis() - fetchedAt < 300_000) return
+        fetchedAt = System.currentTimeMillis()
+        runCatching {
+            val t = Clients.get("/api/client-config", 5).getAsJsonObject("timeouts")
+            server = SERVER.mapNotNull { (k, sk) -> t?.get(sk)?.takeIf { it.isJsonPrimitive }?.asInt?.let { k to it } }.toMap()
+        }
+    }
+
+    fun current(): T {
+        val s = AgentSettings.current
+        val own = mapOf("streamIdle" to s.timeoutIdle, "generation" to s.timeoutGeneration, "turnMinutes" to s.timeoutTurnMinutes,
+            "retries" to s.timeoutRetries, "request" to s.timeoutRequest, "remoteLease" to -1)
+        val src = mutableMapOf<String, String>()
+        fun v(k: String): Int = when {
+            (own[k] ?: -1) >= 0 -> { src[k] = "PC"; own[k]!! }
+            server[k] != null -> { src[k] = "서버"; server[k]!! }
+            else -> { src[k] = "기본"; DEFAULTS[k]!! }
+        }
+        return T(v("streamIdle"), v("generation"), v("turnMinutes"), v("retries"), v("request"), v("remoteLease"), src)
+    }
+
+    /** 연결 끊김·엔진 재시작처럼 같은 단계를 다시 시도하면 되는 오류인가 */
+    fun retryable(e: Throwable): Boolean = e is StreamTimeout || (e is HttpError && e.status in setOf(0, 408, 429, 502, 503, 504, 524)) ||
+        e is java.io.IOException || Regex("엔진 연결 실패|reset|refused|closed|timed out|EOF", RegexOption.IGNORE_CASE).containsMatchIn(e.message ?: "")
+}
+
 /** FastAPI 백엔드 / Rust 엔진 HTTP 클라이언트.
  *  로컬 모드: 백엔드·엔진에 직접. 원격 모드: Tailscale/Cloudflare 주소(serverUrl)의 백엔드 하나로, LLM 도 백엔드가 중계. */
 object Clients {
@@ -77,7 +115,7 @@ object Clients {
     }
 
     // ---- 백엔드 ----
-    fun get(path: String, timeoutSec: Long = 30) = call(backendBase + path, "GET", null, timeoutSec)
+    fun get(path: String, timeoutSec: Long = Timeouts.current().request.toLong()) = call(backendBase + path, "GET", null, timeoutSec)
     fun post(path: String, body: Any, timeoutSec: Long = 30) = call(backendBase + path, "POST", body, timeoutSec)
     fun put(path: String, body: Any, timeoutSec: Long = 30) = call(backendBase + path, "PUT", body, timeoutSec)
     fun backendAlive(): Boolean = runCatching { get("/api/health", if (remote) 8 else 2) }
@@ -118,16 +156,42 @@ object Clients {
             .header("Content-Type", "application/json")
         rb.POST(publisher(gson.toJson(body), rb))
         authHeaders().forEach { (k, v) -> rb.header(k, v) }
+        // 시간 제한: 첫 응답 전에는 '생성 최대'(긴 프롬프트 읽기·생각), 응답이 오기 시작한 뒤에는 '응답 없음 제한'
+        val t = Timeouts.current()
+        val genMs = if (t.generation > 0) t.generation * 1000L else 0L
+        val firstMs = maxOf(t.streamIdle * 1000L, minOf(if (genMs > 0) genMs else 600_000L, 600_000L))
+        rb.timeout(Duration.ofMillis(firstMs))
         val req = rb.build()
-        val res = http.send(req, HttpResponse.BodyHandlers.ofInputStream())
+        val res = try { http.send(req, HttpResponse.BodyHandlers.ofInputStream()) }
+            catch (e: java.net.http.HttpTimeoutException) { throw StreamTimeout("${firstMs / 1000}초 동안 서버 응답이 없습니다") }
         if (res.statusCode() >= 400) throw HttpError(res.statusCode(), "엔진 오류: " + res.body().readAllBytes().decodeToString())
         val input = res.body()
         cancel.set(input)
         val text = StringBuilder()
         var stats: GenerateStats? = null
+        val t0 = System.currentTimeMillis()
+        val lastAt = java.util.concurrent.atomic.AtomicLong(t0)
+        val gotData = java.util.concurrent.atomic.AtomicBoolean(false)
+        val timedOutRef = AtomicReference<String?>(null)
+        val watchdog = Thread({
+            try {
+                while (true) {
+                    Thread.sleep(1000)
+                    val now = System.currentTimeMillis()
+                    val why = when {
+                        genMs > 0 && now - t0 > genMs -> "모델 생성이 ${t.generation}초를 넘었습니다"
+                        gotData.get() && now - lastAt.get() > t.streamIdle * 1000L -> "${t.streamIdle}초 동안 모델 응답이 없습니다 (연결 끊김 추정)"
+                        !gotData.get() && now - lastAt.get() > firstMs -> "${firstMs / 1000}초 동안 서버 응답이 없습니다"
+                        else -> null
+                    }
+                    if (why != null) { timedOutRef.set(why); runCatching { input.close() }; break }
+                }
+            } catch (_: InterruptedException) {}
+        }, "stream-watchdog").apply { isDaemon = true; start() }
         try {
             input.bufferedReader(Charsets.UTF_8).useLines { lines ->
                 for (line in lines) {
+                    lastAt.set(System.currentTimeMillis()); gotData.set(true)
                     if (isCancelled()) break
                     if (line.isBlank()) continue
                     val ev = JsonParser.parseString(line).asJsonObject
@@ -141,10 +205,12 @@ object Clients {
                 }
             }
         } catch (e: java.io.IOException) {
-            if (!isCancelled()) throw e
+            if (!isCancelled()) throw timedOutRef.get()?.let { StreamTimeout(it) } ?: e
         } finally {
+            watchdog.interrupt()
             cancel.set(null)
         }
+        timedOutRef.get()?.let { if (!isCancelled()) throw StreamTimeout(it) }
         return text.toString() to stats
     }
 }

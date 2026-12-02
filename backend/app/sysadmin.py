@@ -67,7 +67,47 @@ def fields() -> List[Dict]:
          "default": "", "help": "바로 적용 (다음 생성부터)."},
         {"key": "IMAGEGEN_IDLE", "label": "이미지 모델 자동 종료 (초)", "type": "int", "service": "",
          "min": 30, "max": 3600, "default": "180", "help": "이 시간 동안 그림 요청이 없으면 메모리를 돌려줍니다."},
+        *TIMEOUT_FIELDS,
     ]
+
+
+# 시간 제한 (모두 바로 적용 · 플러그인은 /api/client-config 로 받아 씀. 플러그인 설정에서 직접 바꾼 항목은 그 PC 값이 우선)
+_TG = "시간 제한 · 세션"
+_TH = "플러그인이 쓰는 기본값입니다. VS Code·IntelliJ 설정에서 직접 바꾼 항목은 그 PC 값이 우선합니다."
+TIMEOUT_FIELDS = [
+    {"key": "CLIENT_STREAM_IDLE", "label": "응답 없음 제한 (초)", "type": "int", "service": "", "min": 20, "max": 3600, "default": "120",
+     "group": _TG, "group_help": _TH,
+     "help": "모델 응답이 이 시간 동안 전혀 오지 않으면 연결이 끊긴 것으로 보고 그 단계를 다시 시도합니다. 원격은 15초마다 연결 신호가 오므로 60 이상 권장."},
+    {"key": "CLIENT_GEN_TIMEOUT", "label": "모델 1회 생성 최대 (초)", "type": "int", "service": "", "min": 0, "max": 7200, "default": "900",
+     "group": _TG, "help": "한 단계(모델 호출 한 번)가 이보다 오래 걸리면 끊고 다시 시도합니다. 0 = 제한 없음."},
+    {"key": "CLIENT_TURN_TIMEOUT", "label": "요청 1건 전체 최대 (분)", "type": "int", "service": "", "min": 0, "max": 1440, "default": "0",
+     "group": _TG, "help": "요청 하나(여러 단계)가 이 시간을 넘으면 그때까지 한 작업을 정리하고 멈춥니다. 0 = 제한 없음."},
+    {"key": "CLIENT_RETRIES", "label": "끊겼을 때 자동 재시도 (회)", "type": "int", "service": "", "min": 0, "max": 5, "default": "2",
+     "group": _TG, "help": "연결 끊김·응답 없음·엔진 재시작 때 같은 단계를 몇 번 더 시도할지. 0 = 바로 멈춤."},
+    {"key": "CLIENT_REQUEST_TIMEOUT", "label": "일반 서버 요청 제한 (초)", "type": "int", "service": "", "min": 5, "max": 600, "default": "30",
+     "group": _TG, "help": "컨텍스트 검색·작업 로그 등 모델 생성이 아닌 요청의 대기 시간."},
+    {"key": "REMOTE_TASK_LEASE", "label": "웹 원격 작업 연결 유지 (초)", "type": "int", "service": "", "min": 30, "max": 3600, "default": "90",
+     "group": _TG, "help": "웹에서 보낸 원격 작업이 IDE 응답 없이 이 시간이 지나면 '연결 끊김'으로 표시합니다."},
+    {"key": "REMOTE_HEARTBEAT", "label": "원격 연결 유지 신호 간격 (초)", "type": "int", "service": "", "min": 5, "max": 60, "default": "15",
+     "group": _TG, "help": "긴 프롬프트를 읽는 동안 원격 PC 로 보내는 신호 간격. '응답 없음 제한'보다 충분히 짧아야 합니다."},
+    {"key": "ENGINE_TIMEOUT", "label": "서버 → 엔진 요청 최대 (초)", "type": "int", "service": "", "min": 60, "max": 7200, "default": "900",
+     "group": _TG, "help": "웹 채팅·분석 등 서버가 직접 엔진을 부를 때의 대기 시간."},
+]
+
+
+def env_int(key: str) -> int:
+    """시간 제한 값 (관리 페이지에서 바꾸면 os.environ 에 바로 반영됨)"""
+    f = next((f for f in TIMEOUT_FIELDS if f["key"] == key), None)
+    try:
+        return int(os.environ.get(key) or read_env().get(key) or (f["default"] if f else "0"))
+    except ValueError:
+        return int(f["default"]) if f else 0
+
+
+def client_config() -> Dict:
+    return {"timeouts": {"stream_idle": env_int("CLIENT_STREAM_IDLE"), "generation": env_int("CLIENT_GEN_TIMEOUT"),
+                         "turn_minutes": env_int("CLIENT_TURN_TIMEOUT"), "retries": env_int("CLIENT_RETRIES"),
+                         "request": env_int("CLIENT_REQUEST_TIMEOUT"), "remote_lease": env_int("REMOTE_TASK_LEASE")}}
 
 
 # ---- 모델 프리셋 (플러그인 /model · 관리 페이지 '모델 선택') -----------------------------------------

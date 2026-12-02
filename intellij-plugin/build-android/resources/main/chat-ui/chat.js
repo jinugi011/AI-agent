@@ -15,7 +15,7 @@
   let busy = false;
   const workMode = document.createElement('select');
   workMode.setAttribute('aria-label', '작업 방식');
-  for (const [value, label] of [['', '일반 코딩'], ['/harness ', '자연어 하네스'], ['/langchain ', 'LangChain 구현'], ['/langchain 하네스 ', 'LangChain 하네스'], ['[오류 수정 요청]\n오류 메시지:\n', '오류 메시지 수정']]) {
+  for (const [value, label] of [['', '일반 코딩'], ['/ask ', '코드·프로젝트 질문'], ['/harness ', '자연어 하네스'], ['/langchain ', 'LangChain 구현'], ['/langchain 하네스 ', 'LangChain 하네스'], ['[오류 수정 요청]\n오류 메시지:\n', '오류 메시지 수정']]) {
     const option = document.createElement('option'); option.value = value; option.textContent = label; workMode.appendChild(option);
   }
   sendBtn.parentElement?.insertBefore(workMode, sendBtn);
@@ -141,6 +141,114 @@
     document.body.appendChild(menu);
     sync();
   }
+
+  // ---- 예시 프롬프트 · 요청 다듬기 ---------------------------------------------------
+  // 자연어로 쓰면 되지만, 에이전트가 잘 알아듣는 형태를 고를 수 있게 예시를 넣어 주고(「」는 직접 채울 칸),
+  // ✨ 다듬기는 지금 쓴 요청을 목표·대상·지킬 것·영향 확인·완료 조건으로 정리해 입력창에 다시 넣는다.
+  const TEMPLATES = [
+    ['기능 추가', '「화면·메뉴 이름」에 「추가할 기능」을 넣어줘.\n- 사용하는 사람·상황: 「누가 언제」\n- 동작: 「버튼을 누르면 …」\n기존 화면과 다른 기능은 그대로 두고, 연결된 곳(API·DTO·매퍼·프론트 타입·화면)을 모두 함께 맞춰줘.'],
+    ['버그 수정', '「화면·기능」에서 「어떤 문제」가 생겨.\n- 재현 방법: 「무엇을 하면」\n- 기대 동작: 「원래 이래야 함」\n원인을 찾아 최소한으로 고치고, 같은 코드를 쓰는 다른 곳이 깨지지 않는지 확인해줘.'],
+    ['오류 로그 수정', '아래 오류를 고쳐줘. (발생 상황: 「언제 났는지」)\n오류:\n「오류 메시지 붙여넣기」'],
+    ['필드·컬럼 추가 (DB→화면)', '「테이블/DTO 이름」에 「필드명 (타입, 의미)」을 추가해서 조회·저장·화면 표시까지 연결해줘.\nMapper XML, DTO, Service, Controller, 프론트 API 타입과 「화면 이름」을 모두 맞춰주고, 기존 데이터·다른 화면은 영향 없게 해줘.'],
+    ['화면·UI 수정', '「화면 이름」의 「영역·컴포넌트」를 「어떻게」 바꿔줘.\n다른 화면에서 같이 쓰는 공용 컴포넌트면 그 화면들도 깨지지 않게 확인해줘.'],
+    ['API 추가·변경', '「기능」용 API 를 「추가 / 변경」해줘.\n- 경로·방식: 「GET /api/… 」\n- 요청·응답: 「필드」\n이 API 를 부르는 프론트 코드와 권한·예외 처리도 함께 맞춰줘.'],
+    ['리팩터링', '「대상 파일·클래스」를 「목표: 중복 제거 / 이름 정리 / 분리」 하도록 정리해줘.\n동작은 그대로 유지하고, 이름·시그니처를 바꾸면 모든 사용처를 함께 고쳐줘.'],
+    ['영향 범위만 확인', '/ask 「함수·필드·API 경로」를 「어떻게」 바꾸면 어디에 영향이 있는지 사용처(경로:줄)와 함께 정리해줘. 아직 수정하지 마.'],
+    ['코드 질문', '/ask 「기능·화면」은 어떤 흐름으로 동작해? 관련 파일과 호출 순서를 알려줘.'],
+  ];
+  let prefs = { refine: 'button', thorough: true };
+  let refinedReady = false; // '보낼 때마다 다듬기'에서 정리안을 한 번 보여줬는지
+  const tplBtn = document.createElement('button');
+  tplBtn.type = 'button'; tplBtn.className = 'secondary'; tplBtn.id = 'templates'; tplBtn.textContent = '예시';
+  tplBtn.title = '잘 알아듣는 요청 예시를 입력창에 넣습니다 (「」 부분을 채우세요)';
+  const refineBtn = document.createElement('button');
+  refineBtn.type = 'button'; refineBtn.className = 'secondary'; refineBtn.id = 'refine'; refineBtn.textContent = '✨ 다듬기';
+  refineBtn.title = '쓴 요청을 목표·대상·지킬 것·영향 확인·완료 조건으로 정리해 입력창에 다시 넣습니다 (보내기 전에 고칠 수 있음)';
+  sendBtn.parentElement?.insertBefore(tplBtn, sendBtn);
+  sendBtn.parentElement?.insertBefore(refineBtn, sendBtn);
+  const tplMenu = document.createElement('div');
+  tplMenu.className = 'work-mode-menu'; tplMenu.id = 'template-menu'; tplMenu.setAttribute('role', 'menu'); tplMenu.hidden = true;
+  for (const [label, text] of TEMPLATES) {
+    const item = document.createElement('button');
+    item.type = 'button'; item.setAttribute('role', 'menuitem'); item.textContent = label; item.title = text;
+    item.addEventListener('click', () => { tplMenu.hidden = true; insertTemplate(text); });
+    tplMenu.appendChild(item);
+  }
+  document.body.appendChild(tplMenu);
+  tplBtn.addEventListener('click', () => {
+    if (!tplMenu.hidden) { tplMenu.hidden = true; return; }
+    const rect = tplBtn.getBoundingClientRect();
+    const width = Math.min(240, window.innerWidth - 12);
+    tplMenu.style.width = `${width}px`;
+    tplMenu.style.left = `${Math.max(6, Math.min(rect.left, window.innerWidth - width - 6))}px`;
+    tplMenu.style.bottom = `${window.innerHeight - rect.top + 6}px`;
+    tplMenu.style.maxHeight = `${Math.max(0, rect.top - 12)}px`;
+    tplMenu.hidden = false;
+    /** @type {HTMLElement} */ (tplMenu.firstElementChild)?.focus();
+  });
+  document.addEventListener('pointerdown', (e) => {
+    if (!tplMenu.contains(/** @type {Node} */ (e.target)) && e.target !== tplBtn) tplMenu.hidden = true;
+  });
+  tplMenu.addEventListener('keydown', (e) => {
+    const items = /** @type {HTMLElement[]} */ (Array.from(tplMenu.children));
+    const i = items.indexOf(/** @type {HTMLElement} */ (document.activeElement));
+    if (e.key === 'Escape') { tplMenu.hidden = true; tplBtn.focus(); }
+    else if (e.key === 'ArrowDown') { e.preventDefault(); items[(i + 1) % items.length].focus(); }
+    else if (e.key === 'ArrowUp') { e.preventDefault(); items[(i - 1 + items.length) % items.length].focus(); }
+  });
+
+  /** 예시를 넣고 첫 번째 「」 칸을 선택해 바로 덮어쓸 수 있게 */
+  function insertTemplate(text) {
+    const cur = input.value.trim();
+    input.value = cur ? `${cur}\n\n${text}` : text;
+    autosize();
+    input.focus();
+    selectNextBlank(cur ? cur.length : 0);
+    $('hint').textContent = '「」 칸을 채우세요 · Tab = 다음 칸 · ✨ 다듬기로 정리 가능';
+  }
+  function selectNextBlank(from = input.selectionEnd) {
+    const v = input.value;
+    let a = v.indexOf('「', from);
+    if (a < 0) a = v.indexOf('「');
+    if (a < 0) return false;
+    const b = v.indexOf('」', a);
+    if (b < 0) return false;
+    input.setSelectionRange(a, b + 1);
+    return true;
+  }
+  input.addEventListener('keydown', (e) => {
+    // 「」 빈칸이 남아 있으면 Tab 으로 다음 칸으로 이동
+    if (e.key === 'Tab' && !e.shiftKey && input.value.includes('「')) {
+      if (selectNextBlank(input.selectionEnd)) e.preventDefault();
+    }
+  });
+
+  function refine() {
+    const text = input.value.trim();
+    if (busy || refineBtn.hasAttribute('disabled')) return;
+    if (!text || text.startsWith('/')) { $('hint').textContent = '먼저 하고 싶은 일을 자연어로 적은 뒤 ✨ 다듬기를 누르세요'; return; }
+    refineBtn.setAttribute('disabled', '');
+    refineBtn.textContent = '정리 중…';
+    $('hint').textContent = '요청을 정리하는 중… (프로젝트 자료를 찾아 5~20초)';
+    vscode.postMessage({ type: 'refine', text });
+  }
+  refineBtn.addEventListener('click', refine);
+  function onRefined(m) {
+    refineBtn.removeAttribute('disabled');
+    refineBtn.textContent = '✨ 다듬기';
+    if (m.error) { $('hint').textContent = m.error; return; }
+    if (m.text) {
+      input.value = m.text;
+      autosize();
+      input.focus();
+      refinedReady = true;
+      if (!selectNextBlank(0)) input.setSelectionRange(input.value.length, input.value.length);
+      $('hint').textContent = input.value.includes('「')
+        ? '정리했습니다 · 「」 칸을 채우고(Tab = 다음 칸) 틀린 곳을 고친 뒤 보내세요'
+        : '정리했습니다 · 틀린 곳을 고친 뒤 보내세요 (Enter)';
+    }
+  }
+  vscode.postMessage({ type: 'hello' });
 
   // ---- 렌더링 유틸 ------------------------------------------------------------
   const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -345,6 +453,9 @@
         return;
       case 'notice': add(div(`notice ${m.level}`, markdown(m.text))); log.scrollTop = log.scrollHeight; return;
       case 'busy': return setBusy(m.busy);
+      case 'prefs': prefs = { ...prefs, ...m }; refineBtn.hidden = m.refine === 'off'; return;
+      case 'refining': refineBtn.setAttribute('disabled', ''); refineBtn.textContent = '정리 중…'; $('hint').textContent = '요청을 정리하는 중…'; return;
+      case 'refined': return onRefined(m);
       case 'cleared':
         log.innerHTML = '';
         assistants.clear();
@@ -440,6 +551,9 @@
       $('hint').textContent = '첨부 분석이 끝나면 보낼 수 있습니다';
       return;
     }
+    // '보낼 때마다 다듬기': 처음 Enter 는 정리안을 보여 주고, 확인·수정 후 한 번 더 Enter 로 보낸다
+    if (prefs.refine === 'always' && !refinedReady && text && !text.startsWith('/') && !workMode.value && text.length >= 6) { refine(); return; }
+    refinedReady = false;
     vscode.postMessage({
       type: 'send',
       text: (text.startsWith('/') ? '' : workMode.value) + (text || '첨부한 파일을 분석해서 무엇을 만들 수 있는지 정리해 주세요.'),

@@ -92,8 +92,8 @@ MCP>>>                             연결된 MCP 서버의 도구 호출 (아래
 """ + DebugKit.PLAY_DOC + "\n" + DebugKit.IMAGE_DOC
 
     private val SIMPLE_RE = Regex("""^<<<(READ|LIST|GREP|SEARCH|RUN|MODEL|CONNECT|ANALYZE|CHECK|PLAY|DELETE|MOVE|MKDIR|WEB|FETCH|DOWNLOAD|MCP)(?:[ \t]+([^\n]*?))?>>>[ \t]*$""", RegexOption.MULTILINE)
-    private val FILE_RE = Regex("""^<<<FILE[ \t]+([^\n>]+?)[ \t]*\n([\s\S]*?)\n?^FILE>>>""", RegexOption.MULTILINE)
-    private val EDIT_RE = Regex("""^<<<EDIT[ \t]+([^\n>]+?)[ \t]*\n([\s\S]*?)\n?^EDIT>>>""", RegexOption.MULTILINE)
+    private val FILE_RE = Regex("""^[ \t]*<<<FILE[ \t]+([^\n>]+?)[ \t]*\n([\s\S]*?)\n?^[ \t]*FILE>>>""", RegexOption.MULTILINE)
+    private val EDIT_RE = Regex("""^[ \t]*<<<EDIT[ \t]+([^\n>]+?)[ \t]*\n([\s\S]*?)\n?^[ \t]*EDIT>>>""", RegexOption.MULTILINE)
     private val REMEMBER_RE = Regex("""^<<<REMEMBER[ \t]*([^\n]*)\n([\s\S]*?)\n?^REMEMBER>>>""", RegexOption.MULTILINE)
     private val HARNESS_RE = Regex("""^<<<HARNESS[ \t]*\n([\s\S]*?)\n?^HARNESS>>>""", RegexOption.MULTILINE)
     private val MCP_RE = Regex("""^<<<MCP[ \t]+([^\n>]+?)[ \t]*\n([\s\S]*?)\n?^MCP>>>""", RegexOption.MULTILINE)
@@ -117,7 +117,14 @@ MCP>>>                             연결된 MCP 서버의 도구 호출 (아래
      * Qwen3.x 가 학습된 원래 도구 호출 형식(<tool_call><function=이름><parameter=키>값</parameter></function>)을
      * 이 에이전트의 블록 형식으로 바꾼다 (VS Code protocol.ts 의 convertNativeCalls 와 같은 규칙).
      */
-    fun convertNativeCalls(text: String): String {
+    // <tool:read>경로</tool:read> 처럼 지어낸 태그 형식 (모델이 가끔 씀)
+    private val TAGCALL_RE = Regex("""<tool:(read|grep|list|search|run|delete|mkdir)>([\s\S]*?)</tool:\1>""", RegexOption.IGNORE_CASE)
+
+    fun convertNativeCalls(input: String): String {
+        val text = TAGCALL_RE.replace(input) { m ->
+            val a = m.groupValues[2].trim().lineSequence().first()
+            if (a.isEmpty()) m.value else "\n<<<${m.groupValues[1].uppercase()} $a>>>\n"
+        }
         if (!text.contains("<function=")) return text
         return NATIVE_RE.replace(text) { m ->
             val whole = m.value

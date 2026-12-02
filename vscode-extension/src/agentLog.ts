@@ -7,6 +7,18 @@ const MARK = { info: '', head: '', tool: '', result: '', error: '[ERROR] ' } as 
 export class OutputAgentLog implements AgentLog {
   readonly channel: vscode.OutputChannel;
   private atLineStart = true;
+  private turn = '';
+
+  private keep(t: string) {
+    this.turn += t;
+    if (this.turn.length > 400_000) this.turn = this.turn.slice(-300_000);
+  }
+
+  takeTurn(): string {
+    const t = this.turn;
+    this.turn = '';
+    return t;
+  }
 
   constructor() {
     // languageId 'log' → ERROR/시간 등에 색이 입혀짐
@@ -16,12 +28,14 @@ export class OutputAgentLog implements AgentLog {
   line(text: string, level: 'info' | 'head' | 'tool' | 'result' | 'error' = 'info'): void {
     if (!this.atLineStart) this.channel.append('\n');
     this.channel.appendLine(MARK[level] + text);
+    this.keep((this.atLineStart ? '' : '\n') + MARK[level] + text + '\n');
     this.atLineStart = true;
   }
 
   raw(text: string): void {
     if (!text) return;
     this.channel.append(text);
+    this.keep(text);
     this.atLineStart = text.endsWith('\n');
   }
 

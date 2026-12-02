@@ -1,7 +1,7 @@
 import { randomBytes } from 'crypto';
 import { hostname } from 'os';
-import { backend } from './clients';
-import { WorkflowMode, workflowTask } from './workflow';
+import { backend, timeouts } from './clients';
+import { ExecutionReport, WorkflowMode, workflowTask } from './workflow';
 
 export async function generateWorkflow(goal: string, project: string, mode: WorkflowMode, signal: AbortSignal, notice: (s: string) => void): Promise<string> {
   const run = await backend.post('/api/langchain/runs', { goal, project, mode, review: true, retrieval: !!project });
@@ -25,13 +25,14 @@ export class RemoteInbox {
   private readonly id = randomBytes(16).toString('hex');
   private readonly key = randomBytes(32).toString('hex');
   private receiving = false;
-  private active?: { id: string; lease_token: string; abort: AbortController; executing: boolean; stopRequested: boolean; lastResponse: number; report?: { status: string; detail: string } };
+  private active?: { id: string; lease_token: string; abort: AbortController; executing: boolean; stopRequested: boolean; lastResponse: number; report?: { status: string; detail: string; report?: ExecutionReport } };
+  private claimFails = 0;
   private disposed = false;
   private readonly timer: NodeJS.Timeout;
   constructor(private readonly host: {
     target: () => { project: string; workspace: string } | undefined;
     busy: () => boolean;
-    run: (text: string, mode: WorkflowMode) => Promise<void>;
+    run: (text: string, mode: WorkflowMode, docRefs?: string[]) => Promise<ExecutionReport | void>;
     approve: (text: string, signal: AbortSignal) => Promise<boolean>;
     cancel: () => void;
     notice: (text: string) => void;
@@ -66,7 +67,7 @@ export class RemoteInbox {
       }
     } catch (e: any) {
       if (this.active !== active) return;
-      if ([403, 404, 409].includes(e.status) || Date.now() - active.lastResponse >= 60_000) this.requestStop();
+      if ([403, 404, 409].includes(e.status) || Date.now() - active.lastResponse >= Math.max(30, timeouts().remoteLease * 2 / 3) * 1000) this.requestStop();
       if (active.report && [403, 404, 409].includes(e.status) && this.active === active) {
         this.active = undefined;
         this.host.notice('이전 실행의 결과 보고를 종료했습니다. 서버 작업 상태를 확인하세요.');
@@ -85,10 +86,13 @@ export class RemoteInbox {
       if (this.receiving || this.active || this.host.busy() || this.disposed) return;
       this.receiving = true;
       try {
-        const { task } = await backend.post(`/api/remote/work/agents/${this.id}/claim`, { key: this.key }, 5000);
+        const { task } = await backend.post(`/api/remote/work/agents/${this.id}/claim`, { key: this.key }, 15_000);
+        this.claimFails = 0;
         if (!task) return;
-        const active: NonNullable<RemoteInbox['active']> = this.active = { id: task.id, lease_token: task.lease_token, abort: new AbortController(), executing: false, stopRequested: false, lastResponse: Date.now(), report: undefined as { status: string; detail: string } | undefined };
-        const report = (status: string, detail: string) => { active.report = { status, detail: detail.slice(0, 2000) }; };
+        const active: NonNullable<RemoteInbox['active']> = this.active = { id: task.id, lease_token: task.lease_token, abort: new AbortController(), executing: false, stopRequested: false, lastResponse: Date.now(), report: undefined };
+        const report = (status: string, detail: string, execReport?: ExecutionReport) => {
+          active.report = { status, detail: detail.slice(0, 2000), ...(execReport ? { report: execReport } : {}) };
+        };
         try {
           if (this.disposed || this.host.target()?.workspace !== target.workspace || !await this.host.approve(task.task, active.abort.signal)) {
             report(active.stopRequested ? 'cancelled' : 'rejected', '원격 IDE에서 작업 시작을 취소했습니다'); return;
@@ -97,13 +101,21 @@ export class RemoteInbox {
           await backend.post(`/api/remote/work/tasks/${task.id}`, { key: this.key, lease_token: task.lease_token, status: 'running', detail: '선택한 원격 PC에서 에이전트 실행 중' }, 5000);
           if (active.stopRequested || this.disposed) { report('cancelled', '실행 시작 전 중단했습니다'); return; }
           const text = task.attempt > 0 ? `[명시적 재개] 먼저 현재 파일·git diff·.yang/harness 진행률을 읽고 이미 완료한 변경이나 외부 명령을 무조건 반복하지 마세요. 남은 작업부터 이어서 수행하세요.\n\n${task.task}` : task.task;
+          const docRefs: string[] = Array.isArray(task.doc_refs) ? task.doc_refs.map(String) : [];
           active.executing = true;
-          await this.host.run(text, task.mode);
-          report(active.stopRequested ? 'cancelled' : 'completed', active.stopRequested ? '중단 요청 후 에이전트 실행 루틴이 종료되었습니다' : '에이전트 응답 종료. 테스트 통과 여부는 IDE 작업 로그에서 확인하세요.');
+          const execReport = await this.host.run(text, task.mode, docRefs);
+          const changedN = execReport?.changed_files?.length ?? 0;
+          const added = execReport?.changed_files?.reduce((n, f) => n + f.added, 0) ?? 0;
+          const removed = execReport?.changed_files?.reduce((n, f) => n + f.removed, 0) ?? 0;
+          const summaryDetail = execReport
+            ? `완료 · 변경 파일 ${changedN}개 (+${added} −${removed}) · ${execReport.steps}단계 (${execReport.duration_sec}s)`
+            : '에이전트 응답 종료. 테스트 통과 여부는 IDE 작업 로그에서 확인하세요.';
+          report(active.stopRequested ? 'cancelled' : 'completed', active.stopRequested ? '중단 요청 후 에이전트 실행 루틴이 종료되었습니다' : summaryDetail, execReport || undefined);
         } catch (e: any) { report(active.stopRequested ? 'cancelled' : 'failed', e.message || '실행 실패'); }
         finally { active.executing = false; await this.maintainActive(); }
       } catch (e: any) {
-        this.host.notice(`원격 작업 연결 오류: ${e.message}`);
+        // 작업 대기열 확인이 잠깐 느린 것(서버가 색인 중 등)은 채팅 작업과 무관 → 3번 연속 실패할 때만 한 번 알린다
+        if (++this.claimFails === 3) this.host.notice(`웹 원격 작업 대기열에 연결하지 못하고 있습니다 (${e.message === 'This operation was aborted' ? '응답 시간 초과' : e.message}). 채팅 작업에는 영향이 없으며 계속 재시도합니다.`);
       } finally { this.receiving = false; }
     } catch { /* Offline or older server: heartbeat retries without starting local work. */ }
   }

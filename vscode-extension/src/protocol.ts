@@ -54,7 +54,7 @@ EDIT>>>                            부분 수정 (큰 파일은 반드시 EDIT �
 (파일 삭제·이동·폴더 생성은 RUN 의 rm/mv/mkdir 대신 위 도구를 쓴다: Windows·macOS 모두 동작)
 <<<REMEMBER 종류 범위
 내용
-REMEMBER>>>                        사용자 스타일/선호/제약을 영구 저장. 종류: style|preference|constraint,
+REMEMBER>>>                        사용자 스타일/선호/제약/실수 교훈을 영구 저장 (세션이 끊겨도 유지). 종류: style|preference|constraint|mistake,
                                    범위: global | language:python | profile:flutter | project
 <<<HARNESS
 요구사항
@@ -89,8 +89,8 @@ IMAGE>>>                           프로젝트용 그림을 맥의 이미지 �
                                    sheet-split 은 경로_0.png, 경로_1.png … 로 저장. 웹 참고 이미지는 CC0·퍼블릭 도메인만 쓰고 ASSET_CREDITS.md 에 기록.`;
 
 const SIMPLE_RE = /^<<<(READ|LIST|GREP|SEARCH|RUN|MODEL|CONNECT|ANALYZE|CHECK|PLAY|DELETE|MOVE|MKDIR|WEB|FETCH|DOWNLOAD|MCP)(?:[ \t]+([^\n]*?))?>>>[ \t]*$/gm;
-const FILE_RE = /^<<<FILE[ \t]+([^\n>]+?)[ \t]*\n([\s\S]*?)\n?^FILE>>>/gm;
-const EDIT_RE = /^<<<EDIT[ \t]+([^\n>]+?)[ \t]*\n([\s\S]*?)\n?^EDIT>>>/gm;
+const FILE_RE = /^[ \t]*<<<FILE[ \t]+([^\n>]+?)[ \t]*\n([\s\S]*?)\n?^[ \t]*FILE>>>/gm;
+const EDIT_RE = /^[ \t]*<<<EDIT[ \t]+([^\n>]+?)[ \t]*\n([\s\S]*?)\n?^[ \t]*EDIT>>>/gm;
 const REMEMBER_RE = /^<<<REMEMBER[ \t]*([^\n]*)\n([\s\S]*?)\n?^REMEMBER>>>/gm;
 const HARNESS_RE = /^<<<HARNESS[ \t]*\n([\s\S]*?)\n?^HARNESS>>>/gm;
 const MCP_RE = /^<<<MCP[ \t]+([^\n>]+?)[ \t]*\n([\s\S]*?)\n?^MCP>>>/gm;
@@ -110,7 +110,14 @@ const PARAM_RE = /<parameter=([\w.-]+)>\n?([\s\S]*?)\n?<\/parameter>/g;
  * Qwen3.x 가 학습된 원래 도구 호출 형식(<tool_call><function=이름><parameter=키>값</parameter></function>)을
  * 이 에이전트의 블록 형식으로 바꾼다. 습관대로 이 형식을 쓰면 예전에는 도구 호출이 없는 답으로 보고 턴이 끝났다.
  */
+// <tool:read>경로</tool:read> 처럼 지어낸 태그 형식 (모델이 가끔 씀)
+const TAGCALL_RE = /<tool:(read|grep|list|search|run|delete|mkdir)>([\s\S]*?)<\/tool:\1>/gi;
+
 export function convertNativeCalls(text: string): string {
+  text = text.replace(TAGCALL_RE, (whole, name: string, arg: string) => {
+    const a = arg.trim().split('\n')[0];
+    return a ? `\n<<<${name.toUpperCase()} ${a}>>>\n` : whole;
+  });
   if (!text.includes('<function=')) return text;
   return text.replace(NATIVE_RE, (whole, rawName: string, body: string) => {
     const p: Record<string, string> = {};

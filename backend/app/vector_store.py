@@ -40,6 +40,9 @@ CODE_EXTENSIONS = {
     ".md": "markdown", ".yaml": "yaml", ".yml": "yaml", ".json": "json", ".toml": "toml", ".css": "css",
     # 문서 · MyBatis 매퍼 · Spring/Gradle 설정 (플러그인이 올리는 파일 — 예전에는 여기서 빠져 검색되지 않았다)
     ".xml": "xml", ".properties": "properties", ".gradle": "gradle", ".adoc": "asciidoc", ".rst": "rst", ".txt": "text",
+    # 게임(Godot·Unity)·웹 프런트
+    ".gd": "gdscript", ".gdshader": "gdshader", ".cs": "csharp", ".lua": "lua", ".vue": "vue", ".svelte": "svelte",
+    ".html": "html", ".scss": "scss",
 }
 # 색인이 관리하는 항목 종류 (재색인 때 사라진 파일의 것만 정리). history 등 다른 종류는 건드리지 않는다.
 INDEX_KINDS = ("code", "style-config", "methods")
@@ -389,6 +392,124 @@ class CodeVectorStore:
                 out[str(pt.id)] = ((pt.payload or {}).get("hash", ""), (pt.payload or {}).get("kind", ""))
             if offset is None:
                 return out
+
+    def find_usages(self, project: str, names: List[str], exclude: Optional[set] = None, per_name: int = 12,
+                    max_scan: int = 40000) -> Dict[str, List[Dict[str, str]]]:
+        """색인된 프로젝트 코드 전체에서 이름(함수·필드·API 경로 등)이 그대로 나오는 곳을 찾는다 (영향 범위 분석용).
+        벡터 검색이 아니라 문자열 일치 → 비슷한 뜻이 아니라 '실제로 쓰는 곳'만. 결과: 이름 → [{source, line}]"""
+        import re as _re
+        names = [n for n in dict.fromkeys(n.strip() for n in names) if len(n) >= 3][:20]
+        out: Dict[str, List[Dict[str, str]]] = {n: [] for n in names}
+        if not names:
+            return out
+        pats = {n: _re.compile(rf"\b{_re.escape(n)}\b" if _re.fullmatch(r"[\w$]+", n) else _re.escape(n)) for n in names}
+        seen = {n: set() for n in names}
+        exclude = exclude or set()
+
+        def scan(payload: Dict[str, Any]) -> None:
+            src, text = payload.get("source", ""), payload.get("content", "")
+            if src in exclude or payload.get("kind") not in (None, "code"):
+                return
+            for n, rx in pats.items():
+                if len(out[n]) >= per_name or src in seen[n] or n not in text:
+                    continue
+                for line in text.splitlines():
+                    if rx.search(line):
+                        out[n].append({"source": src, "line": line.strip()[:200]})
+                        seen[n].add(src)
+                        break
+
+        collection = self._c(self.collection_name)
+        if self.qdrant_client is None:
+            for p in self._memory.get(collection, []):
+                if p["payload"].get("project") == project:
+                    scan(p["payload"])
+            return out
+        if not self.qdrant_client.collection_exists(collection_name=collection):
+            return out
+        flt = Filter(must=[FieldCondition(key="project", match=MatchValue(value=project))])
+        offset, scanned = None, 0
+        while scanned < max_scan:
+            points, offset = self.qdrant_client.scroll(collection_name=collection, scroll_filter=flt, limit=1024, offset=offset,
+                                                       with_payload=["source", "content", "kind"], with_vectors=False)
+            for pt in points:
+                scan(pt.payload or {})
+            scanned += len(points)
+            if offset is None or all(len(v) >= per_name for v in out.values()):
+                break
+        return out
+
+    def list_project_docs(self, project: str, limit: int = 80, max_scan: int = 20000) -> List[str]:
+        """색인된 프로젝트에서 문서 파일(.md/.txt/.rst/.adoc 등) 목록을 반환한다."""
+        doc_exts = {".md", ".markdown", ".txt", ".rst", ".adoc"}
+        found: set[str] = set()
+        if not project:
+            return []
+
+        def collect(payload: Dict[str, Any]) -> None:
+            if payload.get("kind") not in (None, "code"):
+                return
+            src = str(payload.get("source", "")).strip()
+            if not src or src.startswith(".yang/"):
+                return
+            if Path(src).suffix.lower() in doc_exts or "/docs/" in f"/{src.lower()}/":
+                found.add(src)
+
+        collection = self._c(self.collection_name)
+        if self.qdrant_client is None:
+            for p in self._memory.get(collection, []):
+                if p["payload"].get("project") == project:
+                    collect(p["payload"])
+            return sorted(found)[:limit]
+        if not self.qdrant_client.collection_exists(collection_name=collection):
+            return []
+        flt = Filter(must=[FieldCondition(key="project", match=MatchValue(value=project))])
+        offset, scanned = None, 0
+        while scanned < max_scan:
+            points, offset = self.qdrant_client.scroll(collection_name=collection, scroll_filter=flt, limit=1024, offset=offset,
+                                                       with_payload=["source", "kind"], with_vectors=False)
+            for pt in points:
+                collect(pt.payload or {})
+            scanned += len(points)
+            if offset is None or len(found) >= limit:
+                break
+        return sorted(found)[:limit]
+
+    def read_source(self, project: str, rel_path: str, max_chars: int = 24000, max_scan: int = 30000) -> Optional[Tuple[str, str]]:
+        """색인된 프로젝트에서 특정 경로(정확 일치 또는 끝 경로 일치)의 전체 청크를 합쳐 반환한다."""
+        norm = rel_path.strip().replace("\\", "/").lstrip("./")
+        if not project or not norm:
+            return None
+        chunks_by_source: Dict[str, List[Tuple[int, str]]] = {}
+
+        def collect(payload: Dict[str, Any]) -> None:
+            if payload.get("kind") not in (None, "code"):
+                return
+            src = str(payload.get("source", "")).replace("\\", "/").lstrip("./")
+            if src == norm or src.endswith("/" + norm):
+                chunks_by_source.setdefault(src, []).append((int(payload.get("chunk", 0)), str(payload.get("content", ""))))
+
+        collection = self._c(self.collection_name)
+        if self.qdrant_client is None:
+            for p in self._memory.get(collection, []):
+                if p["payload"].get("project") == project:
+                    collect(p["payload"])
+        elif self.qdrant_client.collection_exists(collection_name=collection):
+            flt = Filter(must=[FieldCondition(key="project", match=MatchValue(value=project))])
+            offset, scanned = None, 0
+            while scanned < max_scan:
+                points, offset = self.qdrant_client.scroll(collection_name=collection, scroll_filter=flt, limit=1024, offset=offset,
+                                                           with_payload=["source", "content", "chunk", "kind"], with_vectors=False)
+                for pt in points:
+                    collect(pt.payload or {})
+                scanned += len(points)
+                if offset is None:
+                    break
+        if not chunks_by_source:
+            return None
+        best = norm if norm in chunks_by_source else sorted(chunks_by_source, key=len)[0]
+        body = "\n".join(text for _, text in sorted(chunks_by_source[best], key=lambda x: x[0]))
+        return best, body[:max_chars]
 
     def delete_where(self, collection: str, key: str, value: str) -> None:
         collection = self._c(collection)

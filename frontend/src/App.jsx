@@ -6,6 +6,7 @@ import ImageStudio from './ImageStudio';
 import ServerAdmin from './ServerAdmin';
 import Console from './Console';
 import LangChainBuilder from './LangChainBuilder';
+import HarnessDetail from './HarnessDetail';
 import ProjectChat from './ProjectChat';
 import ProjectCreator from './ProjectCreator';
 import ErrorFixer from './ErrorFixer';
@@ -27,6 +28,7 @@ const workspaceTabs = [
     { id: 'agent', label: 'Yang Coding' },
     { id: 'error-fix', label: '오류 메시지로 수정' },
     { id: 'langchain', label: 'LangChain 빌더' },
+    { id: 'harness-detail', label: '하네스 상세' },
     { id: 'console', label: '명령 창' },
     { id: 'overview', label: '프로젝트 생성' },
     { id: 'deploy', label: '배포 현황' },
@@ -564,6 +566,7 @@ function App() {
         {selectedView === 'review-chat' && <ProjectChat key="review" apiBase={API_BASE_URL} initialProject={chatProject} variant="review" />}
         {selectedView === 'error-fix' && <ErrorFixer apiBase={API_BASE_URL} />}
         {selectedView === 'langchain' && <LangChainBuilder apiBase={API_BASE_URL} onImplement={(task) => { setChainTask(task); navigate('agent'); }} />}
+        {selectedView === 'harness-detail' && <HarnessDetail apiBase={API_BASE_URL} onOpenLangChain={() => navigate('langchain')} />}
         {selectedView === 'images' && <ImageStudio apiBase={API_BASE_URL} />}
         {selectedView === 'server' && <ServerAdmin apiBase={API_BASE_URL} />}
         {selectedView === 'console' && <Console apiBase={API_BASE_URL} />}

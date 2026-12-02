@@ -2,7 +2,7 @@ from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -10,7 +10,7 @@ from pydantic import BaseModel
 import re
 from typing import Dict, List, Optional
 
-from . import llm_client
+from . import remote_access, llm_client, lessons as lesson_kit
 from .agent_service import LocalProjectAgent
 from .coding_agent import CodingAgent
 from .config import settings
@@ -18,11 +18,13 @@ from .harness import Harness
 from .model_manager import ModelManager
 from .langchain_builder import create_router as create_langchain_router
 from .remote_tasks import create_router as create_remote_work_router
+from .harness_overview import create_router as create_harness_overview_router
 from .project_chat import create_router as create_project_chat_router
 from .preferences import PreferenceStore
 from .profiles import PROFILES, get_profile
 from .repo_manager import RepoManager
 import threading
+import time
 
 import httpx
 
@@ -126,7 +128,9 @@ repos = RepoManager(vector_store)
 coding_agent = CodingAgent(vector_store, repos, preferences)
 models = ModelManager()
 app.include_router(create_langchain_router(vector_store, repos))
-app.include_router(create_remote_work_router())
+remote_work_router = create_remote_work_router()
+app.include_router(remote_work_router)
+app.include_router(create_harness_overview_router(vector_store, repos, preferences, coding_agent, getattr(remote_work_router, "snapshot_tasks", None)))
 app.include_router(create_project_chat_router(vector_store, repos, preferences))
 
 
@@ -310,20 +314,24 @@ def chat_context(request: ContextRequest):
     attachments.unload_now_if_pending()  # 코딩 시작 → 비전 모델을 내려 코딩 모델 속도 확보
     if request.project:  # 원격 PC 프로젝트
         rp = remote.get_project(request.project)
-        repo = {"name": rp["name"], "profile": rp.get("profile", ""), "language": rp.get("language", ""),
+        repo = {"name": rp["name"], "profile": rp.get("profile", ""), "language": rp.get("language", ""), "stack": rp.get("stack", ""),
                 "remote": True, "status": rp.get("status")} if rp else None
     else:
         record = _repo_for(request.workspace_path, request.repo)
         repo = asdict(record) if record else None
     project = repo["name"] if repo else ""
+    pref_project = project or request.project or request.attachment_project
+    pref_lang = repo["language"] if repo else ""
+    pref_prof = repo["profile"] if repo else ""
     search_query = rewrite_query(request.query, request.recent)
     return {
         "search_query": search_query,
         "success": True,
         "repo": repo,
-        "preferences": preferences.render_for(request.query, project=project,
-                                              language=repo["language"] if repo else "",
-                                              profile=repo["profile"] if repo else ""),
+        "preferences": preferences.render_for(request.query, project=pref_project,
+                                              language=pref_lang,
+                                              profile=pref_prof),
+        "preference_items": [asdict(i) for i in preferences.applicable_for(pref_project, pref_lang, pref_prof)],
         "methods": vector_store.project_methods(project) if project else None,
         "hits": vector_store.search(search_query, top_k=request.top_k, project=project or None) if request.query else [],
         "worklog": worklog.render(request.attachment_project or project),
@@ -361,6 +369,27 @@ class WorklogRequest(BaseModel):
     request: str
     summary: str
     files: List[str] = []
+
+
+class AgentLogRequest(BaseModel):
+    project: str
+    client: str = ""
+    text: str
+
+
+AGENTLOG_DIR = Path(settings.state_dir) / "ide_logs"
+
+
+@app.post("/api/agentlog")
+def add_agentlog(request: AgentLogRequest):
+    """원격 PC 의 IDE 작업 로그(요청 1건)를 저장 — 다른 PC 에서 생긴 문제를 서버에서 확인하기 위해. 프로젝트별 최근 2MB 만 유지."""
+    name = re.sub(r"[^\w.-]", "_", request.project)[:80] or "unknown"
+    AGENTLOG_DIR.mkdir(parents=True, exist_ok=True)
+    p = AGENTLOG_DIR / f"{name}.log"
+    entry = f"\n######## {time.strftime('%Y-%m-%dT%H:%M:%S')} · {request.client[:300]}\n{request.text[-300_000:]}\n"
+    old = p.read_text(encoding="utf-8") if p.exists() else ""
+    p.write_text((old + entry)[-2_000_000:], encoding="utf-8")
+    return {"success": True}
 
 
 @app.post("/api/worklog")
@@ -777,10 +806,24 @@ def run_repo_harness(name: str, full: bool = False):
     return {"success": True, "result": Harness(Path(record.path), get_profile(record.profile)).run(full=full)}
 
 
-# ---- 선호 / 스타일 / 제약 (영구 저장) ----------------------------------------------
+# ---- 선호 / 스타일 / 제약 / 반복 금지 교훈 (영구 저장) ------------------------------
+class PreferenceCaptureRequest(BaseModel):
+    text: str
+    project: str = ""
+
+
+class LessonReflectRequest(BaseModel):
+    project: str = ""
+    request: str = ""
+    failures: List[str] = []
+    files: List[str] = []
+    resolved: bool = True
+
+
 @app.get("/api/preferences")
-def list_preferences():
-    return {"success": True, "items": [asdict(i) for i in preferences.list()]}
+def list_preferences(project: str = "", language: str = "", profile: str = ""):
+    items = preferences.applicable_for(project, language, profile) if (project or language or profile) else preferences.list()
+    return {"success": True, "items": [asdict(i) for i in items]}
 
 
 @app.post("/api/preferences")
@@ -790,6 +833,47 @@ def add_preference(request: PreferenceRequest):
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     return {"success": True, "item": asdict(item)}
+
+
+@app.post("/api/preferences/capture")
+def capture_preference(request: PreferenceCaptureRequest):
+    item = preferences.capture_from_message(request.text, project=request.project)
+    return {"success": True, "captured": item is not None, "item": asdict(item) if item else None}
+
+
+@app.post("/api/lessons/reflect")
+def reflect_lesson(request: LessonReflectRequest):
+    """작업 중 실패 신호 → 코딩 모델이 재발 방지 규칙 한 줄 작성 → 실수 교훈으로 저장 (비슷하면 반복 횟수 +1)"""
+    failures = [f for f in request.failures if f.strip()][:8]
+    if not failures:
+        return {"success": True, "saved": False, "reason": "실패 신호 없음"}
+
+    def ask(prompt: str) -> str:
+        return llm_client.chat([{"role": "user", "content": prompt}], max_tokens=160, temperature=0.2).text
+
+    project = request.project.strip()
+    scope, scope_value = ("project", project) if project else ("global", "")
+    # 같은 범위의 기존 교훈(관련 높은 순 10개)을 보여 줘, 같은 실수면 새로 만들지 않고 반복 횟수만 올린다
+    pool = [i for i in preferences.lessons() if (i.scope, i.scope_value.lower()) == (scope, scope_value.lower()) or i.scope == "global"]
+    existing = preferences.relevant_lessons(request.request + " " + " ".join(failures), pool, limit=10)
+    try:
+        rule = lesson_kit.reflect(ask, request.request, failures, request.files, request.resolved, [i.text for i in existing])
+    except Exception as exc:  # noqa: BLE001 — 엔진이 바쁘거나 꺼져 있어도 작업에는 영향 없음
+        return {"success": False, "saved": False, "reason": f"모델 호출 실패: {exc}"}
+    if isinstance(rule, int):
+        same = existing[rule]
+        item = preferences.add(same.text, kind="mistake", scope=same.scope, scope_value=same.scope_value, source=same.source)
+        return {"success": True, "saved": True, "repeated": True, "item": asdict(item)}
+    if not rule:
+        return {"success": True, "saved": False, "reason": "교훈 없음"}
+    item = preferences.add(rule, kind="mistake", scope=scope, scope_value=scope_value, source="auto")
+    return {"success": True, "saved": True, "item": asdict(item)}
+
+
+@app.get("/api/lessons")
+def list_lessons():
+    """실수 교훈 (자주 반복된 순). hits 가 큰 것은 하네스 규칙으로 승격할 후보"""
+    return {"success": True, "items": [asdict(i) for i in preferences.lessons()]}
 
 
 @app.delete("/api/preferences/{item_id}")
@@ -1033,6 +1117,24 @@ def admin_switch_model(request: ModelSwitchRequest):
         return {"success": True, **sysadmin.switch_model(request.preset)}
     except (ValueError, RuntimeError) as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.get("/api/admin/remote-access")
+def admin_remote_access():
+    """이 맥 원격 접속 상태 (SSH · 화면 공유 · FileVault · Tailscale · 내부망 IP)"""
+    return {"success": True, **remote_access.status()}
+
+
+@app.websocket("/api/admin/terminal")
+async def admin_terminal(ws: WebSocket):
+    """웹 터미널: 소유자(이 맥 또는 허용된 Tailscale 계정)만 · 웹소켓은 HTTP 미들웨어를 거치지 않으므로 안에서 검사"""
+    await remote_access.terminal(ws)
+
+
+@app.get("/api/client-config")
+def client_config():
+    """플러그인이 쓰는 시간 제한 기본값 (관리 페이지 '서버 설정 → 시간 제한 · 세션')"""
+    return {"success": True, **sysadmin.client_config()}
 
 
 @app.get("/api/admin/config")
