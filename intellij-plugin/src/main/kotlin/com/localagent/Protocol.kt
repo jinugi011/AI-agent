@@ -120,8 +120,26 @@ MCP>>>                             연결된 MCP 서버의 도구 호출 (아래
     // <tool:read>경로</tool:read> 처럼 지어낸 태그 형식 (모델이 가끔 씀)
     private val TAGCALL_RE = Regex("""<tool:(read|grep|list|search|run|delete|mkdir)>([\s\S]*?)</tool:\1>""", RegexOption.IGNORE_CASE)
 
+    // 꺾쇠 없이 줄 하나에 쓴 조회 도구 (모델이 가끔 씀): "READ `a/b.ts`", "- READ a/b.ts", "LIST src/"
+    // 예전에는 도구 호출이 없는 답으로 보고 작업이 끝났다. 블록(<<< >>>)이 하나도 없을 때만, 조회 도구만 해석 (VS Code 와 같은 규칙)
+    private val BARE_RE = Regex("""^[ \t]*(?:[-*•]\s*|\d+[.)]\s*)?(READ|LIST|GREP)\s*:?\s+`?([^`\n]+?)`?[ \t]*$""", RegexOption.MULTILINE)
+
+    fun convertBareCalls(text: String): String {
+        if (text.contains("<<<") || text.contains("<function=")) return text
+        return BARE_RE.replace(text) { m ->
+            val tag = m.groupValues[1]
+            val a = m.groupValues[2].trim()
+            when {
+                tag == "READ" && !Regex("""[\\/.]""").containsMatchIn(a) -> m.value
+                tag == "READ" && Regex("""\s""").containsMatchIn(a.replace(Regex(""":\d+-\d+$"""), "")) && !Regex("""[\\/]""").containsMatchIn(a) -> m.value
+                tag == "LIST" && Regex("""\s""").containsMatchIn(a) -> m.value
+                else -> "<<<$tag $a>>>"
+            }
+        }
+    }
+
     fun convertNativeCalls(input: String): String {
-        val text = TAGCALL_RE.replace(input) { m ->
+        val text = TAGCALL_RE.replace(convertBareCalls(input)) { m ->
             val a = m.groupValues[2].trim().lineSequence().first()
             if (a.isEmpty()) m.value else "\n<<<${m.groupValues[1].uppercase()} $a>>>\n"
         }

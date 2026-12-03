@@ -37,6 +37,8 @@ _CONSTRAINT_RE = re.compile(
     r"never\s+|must\s+not|do\s+not\s+|always\s+use|remember\s+to|constraint\s*:)",
     re.I,
 )
+_VAGUE_META_RE = re.compile(r"오류\s*(가\s*)?없이|제대로|잘\s*좀|세션|처음부터|지금까지|똑바로")
+_CONCRETE_RE = re.compile(r"[A-Za-z_][\w.-]{2,}|\d|[`\"'「」]|#[0-9a-f]{3,6}", re.I)
 _STACKTRACE_RE = re.compile(r"traceback \(most recent call last\)|at\s+[\w.$]+\([\w.]+:\d+\)|^\s*File \"", re.I | re.M)
 
 
@@ -57,6 +59,9 @@ def detect_feedback_rule(text: str, project: str = "") -> Optional[Dict[str, str
         return None
     # 단순 질문("왜 잘못됐어?" 등)은 지시/제약이 없으면 제외
     if raw.endswith("?") and not is_constraint and not re.search(r"하지\s*마|말고|써|사용|지켜|유지", raw):
+        return None
+    # 구체적인 대상 없이 '오류 없이 잘 해줘' 같은 하소연은 규칙이 아님 (매 작업 프롬프트만 흐림)
+    if _VAGUE_META_RE.search(raw) and not _CONCRETE_RE.search(raw):
         return None
 
     # 여러 줄이면 관련 문장/줄 위주로 간결하게 정리 (최대 240자)

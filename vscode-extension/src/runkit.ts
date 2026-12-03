@@ -6,7 +6,7 @@
 const LONG_RUNNING: RegExp[] = [
   /\bgradlew?(\.bat)?\b[^|;&]*\bbootRun\b/i,
   /\bmvnw?(\.cmd)?\b[^|;&]*\bspring-boot:run\b/i,
-  /\b(npm|pnpm|yarn|bun)\s+(run\s+)?(dev|start|serve|preview|watch)\b/i,
+  /\b(npm|pnpm|yarn|bun)\s+(run\s+)?(dev|start|restart|serve|preview|watch)\b/i,
   /\b(npx\s+)?(vite|next\s+(dev|start)|nuxt\s+dev|ng\s+serve|webpack(-dev-server|\s+serve)|nodemon|ts-node-dev|tsx\s+watch)\b/i,
   /\b(uvicorn|gunicorn|hypercorn|daphne)\b/i,
   /\bflask\s+run\b/i,

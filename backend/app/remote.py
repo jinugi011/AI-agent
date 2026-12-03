@@ -18,9 +18,9 @@ from . import archinfo
 from .vector_store import STYLE_CONFIG_FILES, CodeVectorStore
 
 REGISTRY = Path(settings.state_dir) / "remote_projects.json"
-MAX_FILES = 8000
+MAX_FILES = 20000
 MAX_FILE_BYTES = 200_000
-MAX_TOTAL_BYTES = 60_000_000
+MAX_TOTAL_BYTES = 200_000_000
 HEARTBEAT_SECONDS = 15
 
 
@@ -152,7 +152,7 @@ def start_index(store: CodeVectorStore, project: str, files: List[dict], languag
             continue
         total += len(content)
         if total > MAX_TOTAL_BYTES:
-            raise ValueError("업로드 용량이 너무 큽니다 (최대 60MB)")
+            raise ValueError("업로드 용량이 너무 큽니다 (최대 200MB)")
         docs[rel] = content
 
     profile = detect_profile_from(lambda n: n in docs, lambda n: docs.get(n))

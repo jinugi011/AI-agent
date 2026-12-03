@@ -66,3 +66,7 @@ test('RUN 서버: 준비 완료 문구가 나오면 바로 돌아오고 백그�
   assert.equal(runningServers().length, 1);
   stopAllServers();
 });
+
+test('npm restart 도 서버 명령', () => {
+  assert.ok(isLongRunning('cd frontend && npm restart'));
+});

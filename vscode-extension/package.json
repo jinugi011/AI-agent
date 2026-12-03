@@ -2,7 +2,7 @@
   "name": "local-coding-agent",
   "displayName": "Yang Coding",
   "description": "Yang Coding — 로컬 코딩 모델(Rust + llama.cpp)로 자연어 채팅을 통해 코딩하는 에이전트",
-  "version": "0.9.17",
+  "version": "0.9.21",
   "publisher": "local",
   "license": "UNLICENSED",
   "private": true,
@@ -254,6 +254,12 @@
             "default": false,
             "order": 25,
             "markdownDescription": "**끝내기 전에 실행으로 확인**하도록 한 번 요청합니다 (코드를 바꿨는데 RUN/PLAY 를 안 했을 때). 남은 오류·임시 디버그 로그(YANG-DEBUG)는 이 설정과 관계없이 확인합니다."
+          },
+          "localAgent.confirmTarget": {
+            "type": "boolean",
+            "default": true,
+            "order": 19,
+            "markdownDescription": "**수정 대상 확인** (기본 켬). 요청에 이름이 나오지 않은 기존 파일(검색으로 찾은 파일)을 처음 고치기 전에 **이 파일이 맞는지** 물어봅니다. 화면 ID(예: PTW2011)나 파일 이름을 요청에 적었거나 지금 열어 둔 파일이면 묻지 않습니다. 거부하면 다른 후보를 찾거나 어떤 화면인지 되묻습니다."
           },
           "localAgent.learnFromMistakes": {
             "type": "boolean",

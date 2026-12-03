@@ -43,7 +43,7 @@ app.add_middleware(
 
 class GzipRequestMiddleware:
     """원격 PC 가 gzip 으로 압축해 보낸 요청 본문(대화 기록·색인 업로드)을 푼다 → 업로드량 1/4~1/6."""
-    MAX = 64 * 1024 * 1024
+    MAX = 256 * 1024 * 1024
 
     def __init__(self, app):
         self.app = app

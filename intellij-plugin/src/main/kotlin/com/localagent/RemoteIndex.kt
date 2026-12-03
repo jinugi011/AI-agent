@@ -29,13 +29,18 @@ object RemoteIndex {
     )
     // MyBatis 매퍼 XML · Spring 설정 · Gradle 설정 (EHS 같은 Spring 백엔드의 구조 분석에 필요)
     private val EXTRA_RE = Regex("""(^|/)docs?/.*\.(txt|adoc|rst)$|\.(adoc|rst)$|(^|/)(mapper|mappers|sqlmap|mybatis)/.*\.xml$|Mapper\.xml$|(^|/)pom\.xml$|(^|/)(application|bootstrap)(-\w+)?\.(ya?ml|properties)$|(^|/)(settings|build)\.gradle(\.kts)?$|(^|/)gradle\.properties$""")
-    private const val MAX_FILES = 6000
+    // 색인하면 검색만 흐리는 파일 (서버 vector_store.NOISE_RE 와 같게): 빌드 결과 복사본 · 정적 폴더의 외부 라이브러리 · 압축 파일 · 잠금 파일
+    val NOISE_RE = Regex("""(^|/)bin/(main|test)/|(^|/)static/(.+/)?(tinymce\w*|ckeditor\w*|jquery[\w.-]*|bootstrap[\w.-]*|pdfjs[\w.-]*|codemirror|ace-builds|summernote|fullcalendar|highcharts|echarts|plugins|libs?|vendors?)/|\.min\.(js|css)$|\.bundle\.js$|\.map$|(^|/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml)$""", RegexOption.IGNORE_CASE)
+    // 화면 문구 번역 파일 (Java 메시지 번들 · locales JSON): 스크린샷 문구 → 키 → 화면 코드를 찾는 데 필요해 소스 다음으로 먼저 올린다
+    val I18N_RE = Regex("""(^|/)(messages?|i18n|locales?|lang|translations?)(/|[-_.])[^/]*\.(properties|json)$|(^|/)(ko|en|ja|zh)(-\w+)?\.json$""", RegexOption.IGNORE_CASE)
+    private const val MAX_FILES = 20000
     private const val MAX_FILE = 200_000L
-    private const val MAX_TOTAL = 50_000_000L
+    private const val MAX_TOTAL = 150_000_000L
 
     /** 올릴 순서: 실제 소스 → 설정·SQL·매퍼 → 테스트 → 문서·JSON (한도에 걸려도 핵심 코드가 먼저 들어가게) */
     fun indexPriority(rel: String): Int {
         val low = rel.lowercase()
+        if (I18N_RE.containsMatchIn(rel)) return 1
         if (Regex("""(^|/)(tests?|__tests__|spec|e2e|test-results|fixtures?|mocks?)/""").containsMatchIn(low) || Regex("""\.(test|spec)\.\w+$""").containsMatchIn(low) || Regex("""test\.(java|kt|dart|go|py)$""").containsMatchIn(low)) return 2
         if (Regex("""\.(md|json|txt|adoc|rst)$""").containsMatchIn(low) || Regex("""(^|/)docs?/""").containsMatchIn(low)) return 3
         if (Regex("""\.(sql|xml|ya?ml|toml|properties|gradle|kts|css)$""").containsMatchIn(low)) return 1
@@ -63,11 +68,12 @@ object RemoteIndex {
         val t0 = System.currentTimeMillis()
         val files = mutableListOf<Map<String, String>>()
         var total = 0L
-        val rels = WorkspaceInfo.walkFiles(root, 30_000).mapNotNull { p ->
+        val rels = WorkspaceInfo.walkFiles(root, 80_000).mapNotNull { p ->
             val relPath = p.relativeTo(root)
             if (relPath.any { it.name in EXCLUDED }) return@mapNotNull null
             val rel = relPath.joinToString("/")
-            if (p.extension.lowercase() !in CODE_EXT && rel !in CONFIG_FILES && !EXTRA_RE.containsMatchIn(rel)) null else rel
+            if (NOISE_RE.containsMatchIn(rel)) null
+            else if (p.extension.lowercase() !in CODE_EXT && rel !in CONFIG_FILES && !EXTRA_RE.containsMatchIn(rel) && !I18N_RE.containsMatchIn(rel)) null else rel
         }.toList()
         run {
             for (rel in orderForIndex(rels)) {
@@ -81,7 +87,7 @@ object RemoteIndex {
             }
         }
         log.line("[원격 색인] $project: 파일 ${files.size}개 / 후보 ${rels.size}개 (${"%.1f".format(total / 1e6)}MB) 업로드 중…")
-        val res = Clients.post("/api/remote/index", mapOf("project" to project, "files" to files, "arch" to arch, "client_path" to root.toString()), 180)
+        val res = Clients.post("/api/remote/index", mapOf("project" to project, "files" to files, "arch" to arch, "client_path" to root.toString()), 600)
         indexedAt[project] = System.currentTimeMillis()
         val profile = res.getAsJsonObject("project")?.get("profile")?.asString?.ifBlank { null } ?: "감지 안 됨"
         log.line("[원격 색인] 서버에서 벡터화 시작 · 프로필 $profile · ${"%.1f".format((System.currentTimeMillis() - t0) / 1000.0)}s")

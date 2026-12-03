@@ -271,7 +271,7 @@ class SwingChatView(private val send: (String) -> Unit) {
     }
 
     private fun approvalCard(reqId: String, kind: String, title: String, detail: String): JComponent {
-        val head = when (kind) { "install" -> "패키지·프로그램 설치 승인"; "run" -> "명령 실행 승인"; "files" -> "파일·폴더 삭제/이동 승인"; "index" -> "프로젝트 분석·임베딩 승인"; else -> "파일 수정 승인" }
+        val head = when (kind) { "target" -> "🎯 수정 대상 확인 — 이 파일이 맞나요?"; "install" -> "패키지·프로그램 설치 승인"; "run" -> "명령 실행 승인"; "files" -> "파일·폴더 삭제/이동 승인"; "index" -> "프로젝트 분석·임베딩 승인"; else -> "파일 수정 승인" }
         val card = object : JPanel(BorderLayout()) {
             override fun getMaximumSize(): Dimension = Dimension(Int.MAX_VALUE, preferredSize.height)
         }.apply {

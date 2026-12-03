@@ -42,3 +42,9 @@ def test_preference_store_deduplicates_and_persists_mistake_lessons(tmp_path):
     assert "반복 금지·실수 교훈" in rendered
     assert "기존 결제 경로는 건드리지 마" in rendered
     assert security.remote_allowed("POST", "/api/preferences/capture")
+
+
+def test_vague_complaints_are_not_saved_as_rules():
+    assert detect_feedback_rule("이세션의 처음부터 지금까지 내가하고 싶은게 이거였어 기억하고 앞으로 오류 가 없이 진행해줘", project="gehs") is None
+    # 구체적인 대상이 있으면 저장
+    assert detect_feedback_rule("앞으로 barCard 색상은 common-wizard.ts 에서만 바꿔", project="gehs") is not None

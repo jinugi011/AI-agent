@@ -199,15 +199,28 @@ export const backend = {
   },
 };
 
+/** 마지막으로 확인한 엔진 컨텍스트 길이 (토큰) — 대화 압축 예산을 여기에 맞춘다 */
+let engineCtx = 0;
+export function engineContextTokens(): number { return engineCtx; }
+
+/** 대화 기록 예산 (글자): 엔진 컨텍스트에서 출력·생각·시스템 몫(2만 토큰)을 빼고 코드 기준 2.5자/토큰.
+ *  최소 45k(예전 값) · 최대 110k(≈3.5만 토큰: 실측 6만 토큰까지 27 tok/s, 10만 토큰은 16 tok/s 로 느려져 상한을 둠) */
+export function contextCharBudget(ctx = engineCtx): number {
+  if (!ctx) return 45_000;
+  return Math.max(45_000, Math.min(110_000, Math.round((ctx - 20_000) * 2.5)));
+}
+
 export const engine = {
   async health(): Promise<any | null> {
     try {
       if (isRemote()) {
         // 원격: 엔진은 서버 localhost 에만 있으므로 백엔드에 상태를 묻는다
         const st: any = await backend.get('/api/engine/status', 8000);
+        if (st.online && st.model?.n_ctx) engineCtx = Number(st.model.n_ctx) || engineCtx;
         return st.online && st.model?.model_name ? { model: st.model } : null;
       }
       const data: any = await request(cfg().engine, '/health', { timeoutMs: 2000 });
+      if (data?.model?.n_ctx) engineCtx = Number(data.model.n_ctx) || engineCtx;
       // 같은 포트의 다른 서버를 엔진으로 착각하지 않도록 모델 정보 확인
       return data?.model?.model_name ? data : null;
     } catch {

@@ -126,6 +126,12 @@ object Clients {
     // ---- 엔진 ----
     /** 모델 정보가 있는 응답만 엔진으로 인정 (같은 포트의 다른 서버를 착각하지 않도록). */
     fun engineHealth(): JsonObject? {
+        val h = engineHealthRaw()
+        h?.getAsJsonObject("model")?.get("n_ctx")?.takeIf { it.isJsonPrimitive }?.asInt?.let { if (it > 0) engineCtx = it }
+        return h
+    }
+
+    private fun engineHealthRaw(): JsonObject? {
         if (remote) { // 원격: 엔진은 서버 localhost 에만 있으므로 백엔드에 상태를 묻는다
             val st = runCatching { get("/api/engine/status", 8) }.getOrNull() ?: return null
             val model = st.get("model")?.takeIf { it.isJsonObject }?.asJsonObject
@@ -134,6 +140,14 @@ object Clients {
         return runCatching { call(AgentSettings.current.engineUrl.trimEnd('/') + "/health", "GET", null, 2, auth = false) }.getOrNull()
             ?.takeIf { it.get("model")?.takeIf { m -> m.isJsonObject }?.asJsonObject?.has("model_name") == true }
     }
+
+    /** 마지막으로 확인한 엔진 컨텍스트 길이 (토큰) — 대화 압축 예산을 여기에 맞춘다 */
+    @Volatile var engineCtx = 0
+
+    /** 대화 기록 예산 (글자): 엔진 컨텍스트에서 출력·생각·시스템 몫(2만 토큰)을 빼고 코드 기준 2.5자/토큰.
+     *  최소 45k(예전 값) · 최대 110k(≈3.5만 토큰: 실측 6만 토큰까지 27 tok/s, 10만 토큰은 16 tok/s 로 느려져 상한을 둠) — VS Code clients.ts 와 같게 */
+    fun contextCharBudget(ctx: Int = engineCtx): Int =
+        if (ctx <= 0) 45_000 else ((ctx - 20_000) * 2.5).toInt().coerceIn(45_000, 110_000)
 
     /** 스트리밍 생성. cancel 핸들의 스트림을 닫으면 연결이 끊겨 엔진도 생성을 멈춘다. */
     fun stream(

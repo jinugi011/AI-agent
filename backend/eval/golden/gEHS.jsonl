@@ -1,0 +1,25 @@
+// gehs 검색 평가: 실무형 자연어 요청 → 정답 파일(경로 일부). 실제 작업 로그(PTW2011 진행바 등)와 색인 내용을 보고 만듦
+{"q": "PTW2011 상단 Progress Status 바 배경색 바꿔줘", "expect": ["common-wizard.ts", "Ptw2011StatusFlow.tsx"]}
+{"q": "barCard 배경색을 연한 파랑으로", "expect": ["common-wizard.ts"]}
+{"q": "교육 화면에서 확정된 퀴즈 고르는 팝업에 등록일자 컬럼 추가", "expect": ["QuizPickModal.tsx"]}
+{"q": "비밀번호 정책 저장할 때 시스템관리자만 저장되게", "expect": ["usePwdValid.ts", "pwdValid"]}
+{"q": "대시보드 월별 사고 건수 막대 차트 클릭하면 목록으로 이동", "expect": ["SafetyMonthlyCard.tsx"]}
+{"q": "CAS 물질 검색 팝업에서 검색어 없을 때 경고 문구", "expect": ["SubstanceSearchModal.tsx"]}
+{"q": "이용약관 상세 모달에서 버전 글자를 빨간 굵은 글씨로", "expect": ["TermsOfUseModal.tsx"]}
+{"q": "단위 환산 목록 저장 API", "expect": ["unitConversion.ts", "UnitConversion"]}
+{"q": "모바일 현장 대시보드 CCTV 영상 다시 연결 버튼", "expect": ["FieldCctv.tsx"]}
+{"q": "법령 비교 화면 미리보기 줄 수 초과 확인", "expect": ["useLaw2011Comparison.ts"]}
+{"q": "온실가스 실적 검색조건에 폐기시설 포함 체크박스", "expect": ["GhgSearchFields.tsx"]}
+{"q": "업무 알림 모달에서 완료 처리 취소", "expect": ["BizAlertModal.tsx"]}
+{"q": "위험성평가 대책수립 현황 평가연도 기본값을 올해로", "expect": ["useRaaStats.ts"]}
+{"q": "CAPA 부서 이관 미리보기에 변경 사유 표시", "expect": ["CapaPreviewSections.tsx"]}
+{"q": "모바일 대시보드에서 작업허가서 탭 여는 기능", "expect": ["useOpenWorkPermit.ts"]}
+{"q": "홈 화면 My Job 건수 오늘까지 마감", "expect": ["useMyJobStatus.ts", "DashboardPage"]}
+{"q": "근본원인 특성요인도 카테고리별 그리드", "expect": ["Mim1021FishboneGrid.tsx", "useMim1021Rca"]}
+{"q": "API 추적 로그 조회 보관 기간", "expect": ["ApiTraceLogServiceImpl.java", "ApiTraceLog"]}
+{"q": "작업자 앱 영상통화로 관리자 실시간 연결", "expect": ["VideoCallMobController.java", "VideoCall"]}
+{"q": "온실가스 배출시설관리 기준정보 서비스", "expect": ["Egg101Service", "Egg101"]}
+{"q": "점검 및 순찰 계획 마스터", "expect": ["McpComServiceImpl.java", "Mcp"]}
+{"q": "CCS6111 화면", "expect": ["CCS6111.tsx", "useCcs6111.ts"]}
+{"q": "Ptw2011StatusFlow 컴포넌트", "expect": ["Ptw2011StatusFlow.tsx"]}
+{"q": "위저드 단계 이동 훅", "expect": ["useStepNav.tsx"]}

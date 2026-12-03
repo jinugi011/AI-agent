@@ -18,7 +18,7 @@ data class EditorContext(
     val openFiles: List<String> = emptyList(),
 )
 
-private const val CONTEXT_CHAR_BUDGET = 45_000 // ~13k 토큰 (문맥이 길면 생성이 느려짐: 1만→2만 토큰 49→25 tok/s)
+// 대화 예산은 엔진 컨텍스트에 맞춰 정한다 (Clients.contextCharBudget: 32K → 45k자 · 64K 이상 → 110k자 ≈ 3.5만 토큰)
 private const val COMPACT_TARGET = 0.6         // 넘치면 예산의 60% 까지 한 번에 (자주 조금씩 줄이면 엔진 KV 재사용이 깨짐)
 private const val MAX_IMAGES_PER_STEP = 4      // 한 응답에서 그림은 최대 4장
 
@@ -185,7 +185,7 @@ class AgentSession(
 
     private fun approve(kind: String, title: String, detail: String): Boolean {
         val s = AgentSettings.current
-        val mode = when (kind) { "edit" -> s.approveEdits; "files" -> s.approveFileOps; "index", "install" -> "ask"; else -> s.approveCommands }
+        val mode = when (kind) { "edit" -> s.approveEdits; "files" -> s.approveFileOps; "index", "install", "target" -> "ask"; else -> s.approveCommands }
         if (!AgentWorkflow.shouldAskApproval(kind, mode == "auto", kind in alwaysAllowed)) return true
         log.line("[승인 대기] $title")
         val answer = requestApproval(kind, title, detail)
@@ -288,21 +288,50 @@ $tree"""
     }
 
     /** 대화 기록 압축: 예산을 넘었을 때만 기록 자체를 60% 까지 한 번에 줄인다 (프리픽스 KV 재사용 유지). */
+    /** 이번 요청 메시지 — 대화 압축 때 절대 지우지 않는다 (지우면 모델이 무엇을 하라는지 잊고 엉뚱한 일을 함) */
+    private var turnRequest: ChatMessage? = null
+
     private fun compactHistory(systemLen: Int): Boolean = synchronized(history) {
         fun size() = systemLen + history.sumOf { it.content.length }
-        if (size() <= CONTEXT_CHAR_BUDGET) return@synchronized false
-        val target = CONTEXT_CHAR_BUDGET * COMPACT_TARGET
+        val budget = Clients.contextCharBudget()
+        if (size() <= budget) return@synchronized false
+        val target = budget * COMPACT_TARGET
+        fun pin() = turnRequest?.let { r -> history.indexOfFirst { it === r } } ?: -1
+        // 1) 오래된 도구 결과·긴 응답을 줄인다 (최근 2개 · 이번 요청은 그대로)
         var i = 0
         while (i < history.size - 2 && size() > target) {
             val m = history[i]
-            if (m.role == "user" && m.content.startsWith("[도구 결과]") && m.content.length > 600) {
-                history[i] = m.copy(content = m.content.take(500) + "\n…(이전 도구 결과 생략: 필요하면 다시 READ)")
-            } else if (m.role == "assistant" && m.content.length > 1500) {
-                history[i] = m.copy(content = Protocol.stripToolBlocks(m.content).take(800) + "\n(이전 응답의 코드 블록 생략)")
+            if (m !== turnRequest) {
+                if (m.role == "user" && m.content.startsWith("[도구 결과]") && m.content.length > 600) {
+                    history[i] = m.copy(content = m.content.take(500) + "\n…(이전 도구 결과 생략: 필요하면 다시 READ)")
+                } else if (m.role == "assistant" && m.content.length > 1500) {
+                    history[i] = m.copy(content = Protocol.stripToolBlocks(m.content).take(800) + "\n(이전 응답의 코드 블록 생략)")
+                }
             }
             i++
         }
-        while (size() > target && history.size > 2) history.removeAt(0)
+        // 2) 이전 요청들의 대화를 앞에서부터 지운다 — 이번 요청 앞까지만
+        if (pin() >= 0) { while (size() > target && pin() > 0) history.removeAt(0) }
+        else while (size() > target && history.size > 2) history.removeAt(0)
+        // 3) 그래도 넘치면 이번 작업 안의 오래된 도구 결과를 더 줄인다 (가장 최근 결과는 유지)
+        i = pin() + 1
+        while (i < history.size - 1 && size() > target) {
+            val m = history[i]
+            if (m.role == "user" && m.content.startsWith("[도구 결과]") && m.content.length > 400) {
+                history[i] = m.copy(content = m.content.take(300) + "\n…(앞 단계 도구 결과 생략: 필요하면 다시 READ)")
+            } else if (m.role == "assistant" && m.content.length > 600) {
+                history[i] = m.copy(content = Protocol.stripToolBlocks(m.content).take(400) + "\n(코드 블록 생략)")
+            }
+            i++
+        }
+        // 4) 마지막으로 이번 요청의 참고 자료(관련 코드 등)만 줄이고 '사용자 요청' 부분은 그대로 둔다
+        val r = turnRequest
+        val k = r?.content?.indexOf("\n\n## 사용자") ?: -1
+        if (size() > target && r != null && k > 0 && pin() >= 0) {
+            val slim = r.copy(content = "[참고 자료 — 길어서 생략: 필요하면 READ/GREP 로 다시 확인]" + r.content.substring(k))
+            history[pin()] = slim
+            turnRequest = slim
+        }
         true
     }
 
@@ -323,6 +352,9 @@ $tree"""
         val effectiveDebug = debug || repair
         // 정밀 모드: 느려도 전체를 확인하고 다른 코드에 영향이 없게 (설정 · 기본 켬)
         val thorough = !ask && AgentSettings.current.thorough
+        // 수정 대상 확인 (기본 켬): 새 프로젝트 생성·오류 로그 수정·하네스·디버그 작업은 대상이 분명하므로 묻지 않음
+        val confirmTarget = !ask && !creating && !repair && !harness && !debug && AgentSettings.current.confirmTarget
+        val targetOk = HashSet<String>()
         running = true
         cancelled.set(false)
         val checkpoint = Checkpoint().also { lastCheckpoint = it }
@@ -431,7 +463,9 @@ $tree"""
                     else "\n\n## 사용자 요청 (이것만 수행)\n$userText" +
                         (if (prevRequest.isNotBlank()) "\n(이어서 할 작업 — 직전 요청: \"$prevRequest\"\n이미 끝낸 부분은 건너뛰고 남은 부분을 끝까지 수행하세요. 파일 요약이나 \"무엇을 할까요?\"로 끝내지 마세요.)" else "") +
                         AgentWorkflow.guidance(prevRequest.ifBlank { userText }) +
+                        (if (attachments.any { it.kind == "image" } && AgentWorkflow.wantsChange(prevRequest.ifBlank { userText })) AgentWorkflow.SCREENSHOT_GUIDE else "") +
                         (if (thorough && AgentWorkflow.wantsChange(prevRequest.ifBlank { userText })) AgentWorkflow.THOROUGH_GUIDE else "")))
+                turnRequest = history.last()
             }
             // 같은 대화에서 시스템 프롬프트가 그대로면 엔진이 앞부분을 재사용한다
             val system = systemPrompt(ctx, repoInfo, tree, root.toString(), gitInfo)
@@ -698,6 +732,19 @@ $tree"""
                         results += AgentWorkflow.blindEditMessage(call is ToolCall.Write, relPath)
                         log.line("    [정밀 모드] $relPath 은(는) 아직 READ 하지 않은 기존 파일 → 먼저 READ 요청 (건너뜀)")
                         continue
+                    }
+                    // 수정 대상 확인: 요청에 나오지 않은 기존 파일을 처음 고칠 때 '이 파일이 맞는지' 묻는다 (엉뚱한 화면 수정 방지)
+                    if (confirmTarget && editKey.isNotEmpty() && beforeText != null && relPath !in targetOk) {
+                        if (AgentWorkflow.needsTargetConfirm(relPath, "$userText\n${gate.request}", editor.file ?: "")) {
+                            val reason = Protocol.stripToolBlocks(synchronized(history) { history.lastOrNull()?.content } ?: "").trim()
+                            if (!approve("target", "수정 대상 확인: $relPath", AgentWorkflow.targetConfirmDetail(relPath, reason))) {
+                                results += AgentWorkflow.targetDeniedMessage(relPath)
+                                AgentWorkflow.noteFailure(failures, "수정 대상이 틀림(사용자가 거부)", "$relPath — 요청: ${userText.take(200)}")
+                                log.line("    [대상 확인] $relPath 거부 → 다른 후보를 찾게 함", "error")
+                                continue
+                            }
+                        }
+                        targetOk += relPath
                     }
                     val result = executeTool(call, h)
                     results += result

@@ -1,8 +1,8 @@
 /** 채팅 에이전트 루프: 사용자 메시지 → (모델 스트리밍 → 도구 실행 → 결과 피드백) 반복 → 최종 답변. */
 import * as vscode from 'vscode';
-import { AGENT_WORKFLOW_RULES, ApprovalKind, autoFixRequest, detectFeedbackRule, mergePreferencesText, requestGuidance, shouldAskApproval, similar, verificationOutcome, announcesAction, wantsChange, unclosedBlock, markdownOnlyFiles, THOROUGH_GUIDE, blindEditMessage, newProblems, REFINE_SYSTEM, refineUserMessage, cleanRefined, noteFailure } from './agentWorkflow';
+import { AGENT_WORKFLOW_RULES, ApprovalKind, autoFixRequest, detectFeedbackRule, mergePreferencesText, requestGuidance, shouldAskApproval, similar, verificationOutcome, announcesAction, wantsChange, unclosedBlock, markdownOnlyFiles, THOROUGH_GUIDE, blindEditMessage, newProblems, REFINE_SYSTEM, refineUserMessage, cleanRefined, noteFailure, needsTargetConfirm, targetConfirmDetail, targetDeniedMessage, SCREENSHOT_GUIDE } from './agentWorkflow';
 import { folderTree, gitNow, gitStable } from './workspace';
-import { backend, ChatMessage, engine, isRemote, refreshServerTimeouts, retryableError, timeouts } from './clients';
+import { backend, ChatMessage, contextCharBudget, engine, isRemote, refreshServerTimeouts, retryableError, timeouts } from './clients';
 import { ensureRemoteIndex, remoteProjectName, syncPendingProjects } from './remoteIndex';
 import { describeCall, parseToolCalls, stripToolBlocks, TOOL_DOCS } from './protocol';
 import { DEBUG_RULES } from './debugkit';
@@ -75,7 +75,7 @@ function attachmentBlock(atts: Attachment[], paths: Map<string, string>): string
 }
 
 const READ_ONLY = new Set(['read', 'list', 'grep', 'search', 'check', 'web', 'fetch', 'mcp']);
-const CONTEXT_CHAR_BUDGET = 45_000; // ~13k 토큰. 문맥이 길면 생성이 느려지고(1만→2만 토큰: 49→25 tok/s) 캐시를 놓칠 때 재계산이 길어진다
+// 대화 예산은 엔진 컨텍스트에 맞춰 정한다 (clients.contextCharBudget: 32K → 45k자 · 64K 이상 → 110k자 ≈ 3.5만 토큰)
 const COMPACT_TARGET = 0.6;          // 넘치면 예산의 60% 까지 한 번에 줄인다 (자주 조금씩 줄이면 엔진 KV 재사용이 깨짐)
 const MAX_IMAGES_PER_STEP = 4;       // 한 응답에서 그림은 최대 4장 (장당 10~40초 → 몇 분씩 멈춘 것처럼 보이지 않게)
 
@@ -323,7 +323,7 @@ export class AgentSession {
   }
 
   private async approve(kind: ApprovalKind, title: string, detail: string): Promise<boolean> {
-    const setting = kind === 'index' || kind === 'install' ? 'ask' : vscode.workspace.getConfiguration('localAgent').get<string>(kind === 'edit' ? 'approveEdits' : kind === 'files' ? 'approveFileOps' : 'approveCommands') ?? (kind === 'files' ? 'ask' : undefined);
+    const setting = kind === 'index' || kind === 'install' || kind === 'target' ? 'ask' : vscode.workspace.getConfiguration('localAgent').get<string>(kind === 'edit' ? 'approveEdits' : kind === 'files' ? 'approveFileOps' : 'approveCommands') ?? (kind === 'files' ? 'ask' : undefined);
     if (!shouldAskApproval(kind, setting === 'auto', this.approvalsAlways.has(kind))) return true;
     this.log.line(`[승인 대기] ${title}`, 'info');
     const answer = await this.requestApproval(kind, title, detail, this.abort?.signal);
@@ -338,19 +338,44 @@ export class AgentSession {
    * 매 단계 복사본을 조금씩 줄이면 앞부분이 계속 바뀌어 엔진의 프리픽스(KV) 재사용이 깨지고
    * 단계마다 2만 토큰을 다시 계산하게 된다 (20~50초씩 멈춘 것처럼 보임).
    */
+  /** 이번 요청 메시지 — 대화 압축 때 절대 지우지 않는다 (지우면 모델이 무엇을 하라는지 잊고 엉뚱한 일을 함) */
+  private turnRequest?: ChatMessage;
+
   private compactHistory(systemLen: number): boolean {
     const size = () => systemLen + this.history.reduce((n, m) => n + m.content.length, 0);
-    if (size() <= CONTEXT_CHAR_BUDGET) return false;
-    const target = CONTEXT_CHAR_BUDGET * COMPACT_TARGET;
+    const budget = contextCharBudget();
+    if (size() <= budget) return false;
+    const target = budget * COMPACT_TARGET;
+    const pin = () => (this.turnRequest ? this.history.indexOf(this.turnRequest) : -1);
+    // 1) 오래된 도구 결과·긴 응답을 줄인다 (최근 2개 · 이번 요청은 그대로)
     for (let i = 0; i < this.history.length - 2 && size() > target; i++) {
       const m = this.history[i];
+      if (m === this.turnRequest) continue;
       if (m.role === 'user' && m.content.startsWith('[도구 결과]') && m.content.length > 600) {
         this.history[i] = { ...m, content: m.content.slice(0, 500) + '\n…(이전 도구 결과 생략: 필요하면 다시 READ)' };
       } else if (m.role === 'assistant' && m.content.length > 1500) {
         this.history[i] = { ...m, content: stripToolBlocks(m.content).slice(0, 800) + '\n(이전 응답의 코드 블록 생략)' };
       }
     }
-    while (size() > target && this.history.length > 2) this.history.splice(0, 1);
+    // 2) 이전 요청들의 대화를 앞에서부터 지운다 — 이번 요청 앞까지만
+    if (pin() >= 0) { while (size() > target && pin() > 0) this.history.splice(0, 1); }
+    else while (size() > target && this.history.length > 2) this.history.splice(0, 1);
+    // 3) 그래도 넘치면 이번 작업 안의 오래된 도구 결과를 더 줄인다 (가장 최근 결과는 유지)
+    for (let i = pin() + 1; i < this.history.length - 1 && size() > target; i++) {
+      const m = this.history[i];
+      if (m.role === 'user' && m.content.startsWith('[도구 결과]') && m.content.length > 400) {
+        this.history[i] = { ...m, content: m.content.slice(0, 300) + '\n…(앞 단계 도구 결과 생략: 필요하면 다시 READ)' };
+      } else if (m.role === 'assistant' && m.content.length > 600) {
+        this.history[i] = { ...m, content: stripToolBlocks(m.content).slice(0, 400) + '\n(코드 블록 생략)' };
+      }
+    }
+    // 4) 마지막으로 이번 요청의 참고 자료(관련 코드 등)만 줄이고 '사용자 요청' 부분은 그대로 둔다
+    const k = this.turnRequest?.content.indexOf('\n\n## 사용자') ?? -1;
+    if (size() > target && this.turnRequest && k > 0 && pin() >= 0) {
+      const slim = { ...this.turnRequest, content: '[참고 자료 — 길어서 생략: 필요하면 READ/GREP 로 다시 확인]' + this.turnRequest.content.slice(k) };
+      this.history[pin()] = slim;
+      this.turnRequest = slim;
+    }
     return true;
   }
 
@@ -407,6 +432,10 @@ export class AgentSession {
 
       // 정밀 모드: 느려도 전체를 확인하고 다른 코드에 영향이 없게 (설정 localAgent.thorough · 기본 켬)
       const thorough = !opts.ask && vscode.workspace.getConfiguration('localAgent').get<boolean>('thorough', true);
+      // 수정 대상 확인 (기본 켬): 새 프로젝트 생성·오류 로그 수정·하네스·디버그 작업은 대상이 분명하므로 묻지 않음
+      const confirmTarget = !opts.ask && !creating && !repair && !opts.harness && !opts.debug
+        && vscode.workspace.getConfiguration('localAgent').get<boolean>('confirmTarget', true);
+      const targetOk = new Set<string>();
       const baseline = thorough ? projectProblems(root) : [];
       let ctx: any = null;
       try {
@@ -501,8 +530,10 @@ export class AgentSession {
             : `\n\n## 사용자 요청 (이것만 수행)\n${userText}` +
               (prevRequest ? `\n(이어서 할 작업 — 직전 요청: "${prevRequest}"\n이미 끝낸 부분은 건너뛰고 남은 부분을 끝까지 수행하세요. 파일 요약이나 "무엇을 할까요?"로 끝내지 마세요.)` : '') +
               requestGuidance(prevRequest || userText) +
+              (attachments.some((a) => a.kind === 'image') && wantsChange(prevRequest || userText) ? SCREENSHOT_GUIDE : '') +
               (thorough && wantsChange(prevRequest || userText) ? THOROUGH_GUIDE : '')),
       });
+      this.turnRequest = this.history[this.history.length - 1];
       // 같은 대화에서 시스템 프롬프트가 그대로면 엔진이 앞부분을 재사용한다
       const system = systemPrompt(ctx, repoInfo, tree, root.fsPath, gitInfo);
       const prefCount = (ctx?.preferences ?? '').split('\n').filter(Boolean).length;
@@ -796,6 +827,20 @@ export class AgentSession {
             results.push(r);
             this.log.line(`    ${r.split(' 이라 ')[0]} → 먼저 READ 요청 (건너뜀)`, 'info');
             continue;
+          }
+          // 수정 대상 확인: 요청에 나오지 않은 기존 파일을 처음 고칠 때 '이 파일이 맞는지' 사용자에게 묻는다 (엉뚱한 화면 수정 방지)
+          if (confirmTarget && editKey && beforeText !== null && !targetOk.has(relPath)) {
+            if (needsTargetConfirm(relPath, `${userText}\n${gate.request}`, editor.file ?? '')) {
+              const reason = stripToolBlocks(this.history[this.history.length - 1]?.content ?? '').trim();
+              if (!(await this.approve('target', `수정 대상 확인: ${relPath}`, targetConfirmDetail(relPath, reason)))) {
+                const r = targetDeniedMessage(relPath);
+                results.push(r);
+                noteFailure(failures, '수정 대상이 틀림(사용자가 거부)', `${relPath} — 요청: ${userText.slice(0, 200)}`);
+                this.log.line(`    [대상 확인] ${relPath} 거부 → 다른 후보를 찾게 함`, 'error');
+                continue;
+              }
+            }
+            targetOk.add(relPath);
           }
           const result = await executeTool(call, host, this.diffProvider);
           let impact = '';

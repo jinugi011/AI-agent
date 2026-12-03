@@ -31,6 +31,7 @@ class AgentSettings : PersistentStateComponent<AgentSettings.Data> {
         var autoCheck: Boolean = true,
         var verifyBeforeFinish: Boolean = false, // 기본 끔 (매 턴 모델 호출 +1 → 느림). /debug 에서는 항상 켬
         // 시간 제한 (-1 = 웹 관리 페이지(서버) 값을 따름)
+        var confirmTarget: Boolean = true, // 수정 대상 확인: 요청에 없는 파일을 처음 고치기 전에 묻기
         var learnFromMistakes: Boolean = true, // 실수에서 배우기: 실패·지적 → 재발 방지 교훈 자동 저장
         var thorough: Boolean = true, // 정밀 모드: 사용처 먼저 찾기 · READ 안 한 파일 수정 금지 · 마지막 전체 확인
         var refinePrompt: String = "button", // 요청 다듬기: button · always · off
@@ -129,6 +130,7 @@ class AgentConfigurable : Configurable {
     private val maxSteps = com.intellij.ui.JBIntSpinner(30, 1, 100)
     private val autoCheck = javax.swing.JCheckBox("파일을 고칠 때마다 자동 검사 (IDE 오류 + 문법·타입 검사 + 이미지·사운드 경로)")
     private val verifyBeforeFinish = javax.swing.JCheckBox("끝내기 전에 실행(RUN/PLAY)으로 확인하도록 한 번 요청")
+    private val confirmTarget = javax.swing.JCheckBox("수정 대상 확인 (요청에 이름이 없는 파일을 처음 고치기 전에 '이 파일이 맞나요?' 묻기)")
     private val learnFromMistakes = javax.swing.JCheckBox("실수에서 배우기 (실패·지적 → 재발 방지 교훈을 자동 저장해 다음 작업에 반영)")
     private val thorough = javax.swing.JCheckBox("정밀 모드 (느려도 전체 확인 · 다른 코드에 영향 없게)")
     private val refinePrompt = combo(
@@ -222,6 +224,8 @@ class AgentConfigurable : Configurable {
             .addTooltip("자동 검사 결과를 에이전트에게 바로 돌려줘 오류를 스스로 고치게 합니다. 고정된 분석 명령만 실행하므로 승인을 묻지 않습니다.")
             .addComponentToRightColumn(thorough)
             .addTooltip("코드를 바꾸는 요청에서 바꿀 정의의 사용처를 먼저 모두 찾게 하고, 이번 요청에서 READ 하지 않은 기존 파일은 고치지 못하게 하며, 끝내기 전에 바꾼 파일과 사용처를 다시 검사합니다.")
+            .addComponentToRightColumn(confirmTarget)
+            .addTooltip("검색으로 찾은 파일을 고치기 전에 확인합니다. 화면 ID(예: PTW2011)나 파일 이름을 요청에 적었거나 지금 열어 둔 파일이면 묻지 않습니다. 거부하면 다른 후보를 찾거나 어떤 화면인지 되묻습니다.")
             .addComponentToRightColumn(learnFromMistakes)
             .addTooltip("작업 중 자동 검사 오류·영향 범위 경고·완료 관문·사용자 지적(\"잘못 고쳤어\")이 있었으면, 끝난 뒤 서버의 코딩 모델이 재발 방지 규칙 한 줄을 실수 교훈으로 저장합니다. 다음 작업부터 관련 있는 교훈만 최대 5개 들어가고, 반복되면 횟수가 올라갑니다. 웹 관리 화면에서 보고 지울 수 있습니다.")
             .addLabeledComponent("요청 다듬기", refinePrompt)
@@ -266,7 +270,7 @@ class AgentConfigurable : Configurable {
             maxSteps.number != s.maxSteps || autoCheck.isSelected != s.autoCheck || verifyBeforeFinish.isSelected != s.verifyBeforeFinish || maxTokens.number != s.maxTokens || temp() != s.temperature ||
             tIdle.number != s.timeoutIdle || tGen.number != s.timeoutGeneration || tTurn.number != s.timeoutTurnMinutes ||
             tRetries.number != s.timeoutRetries || tRequest.number != s.timeoutRequest ||
-            thorough.isSelected != s.thorough || learnFromMistakes.isSelected != s.learnFromMistakes || refinePrompt.value() != s.refinePrompt
+            thorough.isSelected != s.thorough || learnFromMistakes.isSelected != s.learnFromMistakes || confirmTarget.isSelected != s.confirmTarget || refinePrompt.value() != s.refinePrompt
     }
 
     override fun apply() {
@@ -290,6 +294,7 @@ class AgentConfigurable : Configurable {
         s.temperature = temp()
         s.thorough = thorough.isSelected
         s.learnFromMistakes = learnFromMistakes.isSelected
+        s.confirmTarget = confirmTarget.isSelected
         s.refinePrompt = refinePrompt.value()
         s.timeoutIdle = tIdle.number.let { if (it in 0..19) 20 else it }
         s.timeoutGeneration = tGen.number
@@ -319,6 +324,7 @@ class AgentConfigurable : Configurable {
         temperature.text = s.temperature.toString()
         thorough.isSelected = s.thorough
         learnFromMistakes.isSelected = s.learnFromMistakes
+        confirmTarget.isSelected = s.confirmTarget
         refinePrompt.select(s.refinePrompt)
         tIdle.number = s.timeoutIdle; tGen.number = s.timeoutGeneration; tTurn.number = s.timeoutTurnMinutes
         tRetries.number = s.timeoutRetries; tRequest.number = s.timeoutRequest

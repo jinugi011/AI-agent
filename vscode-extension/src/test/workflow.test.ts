@@ -41,3 +41,25 @@ test('noteFailure: 요약 · 중복 제거 · 최대 12개', () => {
   for (let i = 0; i < 20; i++) noteFailure(list, 'r', `e${i}`);
   assert.equal(list.length, 12);
 });
+
+test('스타일 변경 요청에는 정의를 따라가 찾는 안내', () => {
+  const { requestGuidance } = require('../agentWorkflow');
+  assert.match(requestGuidance('Ptw2011StatusFlow 의 배경색상을 FFFFD2 로 변경해줘'), /화면 스타일 변경/);
+  assert.match(requestGuidance('연한 노랑색 말고 연한 파랑색으로 변경해줘'), /화면 스타일 변경/);
+  assert.equal(requestGuidance('이 색상은 어디서 정의돼?'), '');
+});
+
+test('수정 대상 확인: 요청에 없는 파일만 묻는다', () => {
+  const { needsTargetConfirm, screenIds } = require('../agentWorkflow');
+  assert.deepEqual(screenIds('PTW2011 의 Progress Status 배경색'), ['ptw2011']);
+  // 오늘 실제 사례: PTW2011 요청인데 SCJ1040 을 고치려 함 → 묻기
+  assert.equal(needsTargetConfirm('frontend/src/styles/safety/SCJ1040.ts', 'PTW2011 의 배경색을 밑에 섹션이랑 같게 해줘'), true);
+  // 화면 ID 가 파일 이름에 있음 → 묻지 않음
+  assert.equal(needsTargetConfirm('frontend/src/styles/safety/PTW2011.ts', 'PTW2011 의 배경색 바꿔줘'), false);
+  assert.equal(needsTargetConfirm('frontend/src/views/safety/PTW2010/component/Ptw2011StatusFlow.tsx', 'ptw2011 상태바'), false);
+  // 공통 스타일 파일 → 묻기 (여러 화면에 영향)
+  assert.equal(needsTargetConfirm('frontend/src/styles/ehscommon/common-wizard.ts', 'PTW2011 의 Progress Status 배경색'), true);
+  // 파일 이름을 말했거나 지금 열린 파일이면 묻지 않음
+  assert.equal(needsTargetConfirm('frontend/src/styles/ehscommon/common-wizard.ts', 'common-wizard.ts 파일의 barCard 배경색'), false);
+  assert.equal(needsTargetConfirm('frontend/src/styles/ehscommon/common-wizard.ts', '이거 파랑으로', 'frontend/src/styles/ehscommon/common-wizard.ts'), false);
+});

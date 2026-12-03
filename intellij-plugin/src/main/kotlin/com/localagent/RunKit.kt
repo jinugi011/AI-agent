@@ -12,7 +12,7 @@ object RunKit {
     private val LONG_RUNNING = listOf(
         """\bgradlew?(\.bat)?\b[^|;&]*\bbootRun\b""",
         """\bmvnw?(\.cmd)?\b[^|;&]*\bspring-boot:run\b""",
-        """\b(npm|pnpm|yarn|bun)\s+(run\s+)?(dev|start|serve|preview|watch)\b""",
+        """\b(npm|pnpm|yarn|bun)\s+(run\s+)?(dev|start|restart|serve|preview|watch)\b""",
         """\b(npx\s+)?(vite|next\s+(dev|start)|nuxt\s+dev|ng\s+serve|webpack(-dev-server|\s+serve)|nodemon|ts-node-dev|tsx\s+watch)\b""",
         """\b(uvicorn|gunicorn|hypercorn|daphne)\b""",
         """\bflask\s+run\b""",

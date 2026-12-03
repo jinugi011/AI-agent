@@ -67,3 +67,13 @@ def test_reflect_returns_index_when_model_says_same_as_existing():
     assert lessons.reflect(chat, "Button variant 삭제", ["CHECK 오류: variant does not exist"], [], True, existing) == 1
     assert "2. 컴포넌트 prop" in prompts[0]
     assert lessons.reflect(lambda p: "같음 9", "x", ["e"], [], True, existing) is None  # 범위 밖 번호 → 규칙 아님
+
+
+def test_query_identifiers_and_definition_regex():
+    from app.vector_store import definition_re, query_identifiers
+    assert query_identifiers("barCard 배경색") == ["barCard"]
+    assert query_identifiers("PTW2011 상단 Progress Status 바") == ["PTW2011"]
+    assert query_identifiers("배경색 바꿔줘") == []
+    assert definition_re("barCard").search("export const x = {\n  barCard:\n    'flex ...',\n}")
+    assert definition_re("Card").search("export function Card({ title }) {")
+    assert not definition_re("barCard").search("<div className={wizStep.barCard}>")

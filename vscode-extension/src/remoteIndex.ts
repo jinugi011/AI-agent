@@ -19,13 +19,18 @@ const CONFIG_FILES = new Set([
 ]);
 // MyBatis 매퍼 XML · Spring 설정 · Gradle 설정 (EHS 같은 Spring 백엔드의 구조 분석에 필요)
 const EXTRA_RE = /(^|\/)docs?\/.*\.(txt|adoc|rst)$|\.(adoc|rst)$|(^|\/)(mapper|mappers|sqlmap|mybatis)\/.*\.xml$|Mapper\.xml$|(^|\/)pom\.xml$|(^|\/)(application|bootstrap)(-\w+)?\.(ya?ml|properties)$|(^|\/)(settings|build)\.gradle(\.kts)?$|(^|\/)gradle\.properties$/;
-const MAX_FILES = 6000;
+// 색인하면 검색만 흐리는 파일 (서버 vector_store.NOISE_RE 와 같게): 빌드 결과 복사본 · 정적 폴더의 외부 라이브러리 · 압축 파일 · 잠금 파일
+export const NOISE_RE = /(^|\/)bin\/(main|test)\/|(^|\/)static\/(.+\/)?(tinymce\w*|ckeditor\w*|jquery[\w.-]*|bootstrap[\w.-]*|pdfjs[\w.-]*|codemirror|ace-builds|summernote|fullcalendar|highcharts|echarts|plugins|libs?|vendors?)\/|\.min\.(js|css)$|\.bundle\.js$|\.map$|(^|\/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml)$/i;
+// 화면 문구 번역 파일 (Java 메시지 번들 · locales JSON): 스크린샷 문구 → 키 → 화면 코드를 찾는 데 필요해 소스 다음으로 먼저 올린다
+export const I18N_RE = /(^|\/)(messages?|i18n|locales?|lang|translations?)(\/|[-_.])[^/]*\.(properties|json)$|(^|\/)(ko|en|ja|zh)(-\w+)?\.json$/i;
+const MAX_FILES = 20000;
 const MAX_FILE = 200_000;
-const MAX_TOTAL = 50_000_000;
+const MAX_TOTAL = 150_000_000;
 
 /** 올릴 순서: 실제 소스 → 설정·SQL·매퍼 → 테스트 → 문서·JSON (한도에 걸려도 핵심 코드가 먼저 들어가게) */
 export function indexPriority(rel: string): number {
   const low = rel.toLowerCase();
+  if (I18N_RE.test(rel)) return 1;
   if (/(^|\/)(tests?|__tests__|spec|e2e|test-results|fixtures?|mocks?)\//.test(low) || /\.(test|spec)\.\w+$/.test(low) || /test\.(java|kt|dart|go|py)$/.test(low)) return 2;
   if (/\.(md|json|txt|adoc|rst)$/.test(low) || /(^|\/)docs?\//.test(low)) return 3;
   if (/\.(sql|xml|ya?ml|toml|properties|gradle|kts|css)$/.test(low)) return 1;
@@ -61,9 +66,9 @@ export async function ensureRemoteIndex(root: vscode.Uri, log: AgentLog, force =
   if (!force && Date.now() - last < REINDEX_AFTER_MS) return;
 
   const t0 = Date.now();
-  const found = await vscode.workspace.findFiles(new vscode.RelativePattern(root, '**/*'), EXCLUDE, 30000);
+  const found = await vscode.workspace.findFiles(new vscode.RelativePattern(root, '**/*'), EXCLUDE, 80000);
   const rels = found.map((uri) => path.relative(root.fsPath, uri.fsPath).split(path.sep).join('/'))
-    .filter((rel) => CODE_EXT.has(path.extname(rel).toLowerCase()) || CONFIG_FILES.has(rel) || EXTRA_RE.test(rel));
+    .filter((rel) => !NOISE_RE.test(rel) && (CODE_EXT.has(path.extname(rel).toLowerCase()) || CONFIG_FILES.has(rel) || EXTRA_RE.test(rel) || I18N_RE.test(rel)));
   const files: { path: string; content: string }[] = [];
   let total = 0;
   for (const rel of orderForIndex(rels)) {
@@ -80,7 +85,7 @@ export async function ensureRemoteIndex(root: vscode.Uri, log: AgentLog, force =
     if (files.length >= MAX_FILES) break;
   }
   log.line(`[원격 색인] ${project}: 파일 ${files.length}개 / 후보 ${rels.length}개 (${(total / 1e6).toFixed(1)}MB) 업로드 중…`, 'info');
-  const res = await backend.post('/api/remote/index', { project, files, arch, client_path: root.fsPath }, 180_000);
+  const res = await backend.post('/api/remote/index', { project, files, arch, client_path: root.fsPath }, 600_000);
   indexedAt.set(project, Date.now());
   log.line(`[원격 색인] 서버에서 벡터화 시작 · 프로필 ${res.project?.profile || '감지 안 됨'} · ${((Date.now() - t0) / 1000).toFixed(1)}s`, 'info');
 }

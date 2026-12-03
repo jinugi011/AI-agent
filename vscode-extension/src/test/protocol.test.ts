@@ -150,3 +150,14 @@ test('경로 정리: res:// · 앞의 / · 작업 폴더 절대 경로', async (
   assert.equal(cleanRel('/Users/a/proj', '/Users/a/proj/src/x.ts'), 'src/x.ts');
   assert.equal(cleanRel('/Users/a/proj', './src/x.ts'), 'src/x.ts');
 });
+
+test('꺾쇠 없이 쓴 조회 도구 줄도 실행 (실제 모델 출력: READ `경로`)', () => {
+  const { parseToolCalls } = require('../protocol');
+  const calls = parseToolCalls('\n\nREAD `frontend/src/styles/safety/PTW2011.ts`\nREAD `frontend/src/views/safety/PTW2010/component/Ptw2011StatusFlow.tsx`');
+  assert.deepEqual(calls.map((c: any) => `${c.kind}:${c.path}`), ['read:frontend/src/styles/safety/PTW2011.ts', 'read:frontend/src/views/safety/PTW2010/component/Ptw2011StatusFlow.tsx']);
+  assert.deepEqual(parseToolCalls('READ frontend/src/a.ts').map((c: any) => c.kind), ['read']);
+  assert.deepEqual(parseToolCalls('- GREP `barCard`').map((c: any) => `${c.kind}:${c.pattern}`), ['grep:barCard']);
+  // 일반 문장·블록이 있는 응답은 건드리지 않음
+  assert.deepEqual(parseToolCalls('READ the file first and then change it'), []);
+  assert.deepEqual(parseToolCalls('먼저 확인합니다\n<<<READ a.ts>>>\nREAD b.ts').map((c: any) => c.path), ['a.ts']);
+});

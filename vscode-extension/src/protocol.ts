@@ -113,11 +113,27 @@ const PARAM_RE = /<parameter=([\w.-]+)>\n?([\s\S]*?)\n?<\/parameter>/g;
 // <tool:read>경로</tool:read> 처럼 지어낸 태그 형식 (모델이 가끔 씀)
 const TAGCALL_RE = /<tool:(read|grep|list|search|run|delete|mkdir)>([\s\S]*?)<\/tool:\1>/gi;
 
+// 꺾쇠 없이 줄 하나에 쓴 조회 도구 (모델이 가끔 씀): "READ `a/b.ts`", "- READ a/b.ts", "LIST src/"
+// 예전에는 도구 호출이 없는 답으로 보고 그 말만 남긴 채 작업이 끝났다. 블록(<<< >>>)이 하나도 없을 때만, 조회 도구만 해석한다.
+const BARE_RE = /^[ \t]*(?:[-*•]\s*|\d+[.)]\s*)?(READ|LIST|GREP)\s*:?\s+`?([^`\n]+?)`?[ \t]*$/gm;
+
+export function convertBareCalls(text: string): string {
+  if (text.includes('<<<') || text.includes('<function=')) return text;
+  return text.replace(BARE_RE, (whole, tag: string, arg: string) => {
+    const a = arg.trim();
+    if (tag === 'READ' && !/[\/.]/.test(a)) return whole;           // 경로처럼 보여야 함
+    if (tag === 'READ' && /\s/.test(a.replace(/:\d+-\d+$/, '')) && !/[\/]/.test(a)) return whole; // 문장
+    if (tag === 'LIST' && /\s/.test(a)) return whole;
+    return `<<<${tag} ${a}>>>`;
+  });
+}
+
 export function convertNativeCalls(text: string): string {
   text = text.replace(TAGCALL_RE, (whole, name: string, arg: string) => {
     const a = arg.trim().split('\n')[0];
     return a ? `\n<<<${name.toUpperCase()} ${a}>>>\n` : whole;
   });
+  text = convertBareCalls(text);
   if (!text.includes('<function=')) return text;
   return text.replace(NATIVE_RE, (whole, rawName: string, body: string) => {
     const p: Record<string, string> = {};

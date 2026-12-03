@@ -444,9 +444,9 @@
       case 'approval': {
         const card = add(div('approval'));
         card.dataset.req = m.reqId;
-        card.innerHTML = `<div><strong>${m.kind === 'install' ? '패키지·프로그램 설치 승인' : m.kind === 'run' ? '명령 실행 승인' : m.kind === 'files' ? '파일·폴더 삭제/이동 승인' : m.kind === 'index' ? '프로젝트 분석·임베딩 승인' : '파일 수정 승인'}</strong></div>
-          <pre>${esc(m.kind === 'run' ? m.detail : `${m.title}  ${m.detail}`)}</pre>
-          <div class="buttons"><button data-answer="allow">허용</button>${m.kind === 'install' ? '' : '<button class="secondary" data-answer="always">항상 허용</button>'}<button class="secondary" data-answer="deny">거부</button></div>`;
+        card.innerHTML = `<div><strong>${m.kind === 'target' ? '🎯 수정 대상 확인 — 이 파일이 맞나요?' : m.kind === 'install' ? '패키지·프로그램 설치 승인' : m.kind === 'run' ? '명령 실행 승인' : m.kind === 'files' ? '파일·폴더 삭제/이동 승인' : m.kind === 'index' ? '프로젝트 분석·임베딩 승인' : '파일 수정 승인'}</strong></div>
+          <pre>${esc(m.kind === 'run' || m.kind === 'target' ? m.detail : `${m.title}  ${m.detail}`)}</pre>
+          <div class="buttons"><button data-answer="allow">허용</button>${m.kind === 'install' ? '' : `<button class="secondary" data-answer="always">${m.kind === 'target' ? '이번 대화에선 묻지 않기' : '항상 허용'}</button>`}<button class="secondary" data-answer="deny">거부</button></div>`;
         log.scrollTop = log.scrollHeight;
         return;
       }

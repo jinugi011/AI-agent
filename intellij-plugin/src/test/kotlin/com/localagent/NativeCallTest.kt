@@ -173,3 +173,58 @@ class RunKitTest {
         RunKit.stopAllServers()
     }
 }
+
+class BareCallTest {
+    @org.junit.Test
+    fun parsesBareReadLines() {
+        val calls = Protocol.parseToolCalls("\n\nREAD `frontend/src/styles/safety/PTW2011.ts`\nREAD `frontend/src/views/safety/PTW2010/component/Ptw2011StatusFlow.tsx`")
+        org.junit.Assert.assertEquals(listOf("frontend/src/styles/safety/PTW2011.ts", "frontend/src/views/safety/PTW2010/component/Ptw2011StatusFlow.tsx"), calls.map { (it as ToolCall.Read).path })
+        org.junit.Assert.assertEquals(1, Protocol.parseToolCalls("- GREP `barCard`").size)
+        org.junit.Assert.assertTrue(Protocol.parseToolCalls("READ the file first and then change it").isEmpty())
+        org.junit.Assert.assertEquals(listOf("a.ts"), Protocol.parseToolCalls("먼저 확인합니다\n<<<READ a.ts>>>\nREAD b.ts").map { (it as ToolCall.Read).path })
+    }
+}
+
+class StyleGuideTest {
+    @org.junit.Test
+    fun styleRequestsGetTracingGuide() {
+        org.junit.Assert.assertTrue(AgentWorkflow.guidance("Ptw2011StatusFlow 의 배경색상을 FFFFD2 로 변경해줘").contains("화면 스타일 변경"))
+        org.junit.Assert.assertEquals("", AgentWorkflow.guidance("이 색상은 어디서 정의돼?"))
+    }
+}
+
+class TargetConfirmTest {
+    @org.junit.Test
+    fun asksOnlyForFilesNotNamed() {
+        org.junit.Assert.assertTrue(AgentWorkflow.needsTargetConfirm("frontend/src/styles/safety/SCJ1040.ts", "PTW2011 의 배경색을 밑에 섹션이랑 같게 해줘"))
+        org.junit.Assert.assertFalse(AgentWorkflow.needsTargetConfirm("frontend/src/views/safety/PTW2010/component/Ptw2011StatusFlow.tsx", "ptw2011 상태바"))
+        org.junit.Assert.assertTrue(AgentWorkflow.needsTargetConfirm("frontend/src/styles/ehscommon/common-wizard.ts", "PTW2011 의 Progress Status 배경색"))
+        org.junit.Assert.assertFalse(AgentWorkflow.needsTargetConfirm("frontend/src/styles/ehscommon/common-wizard.ts", "common-wizard.ts 파일의 barCard 배경색"))
+        org.junit.Assert.assertFalse(AgentWorkflow.needsTargetConfirm("a/b/common-wizard.ts", "이거 파랑으로", "a/b/common-wizard.ts"))
+        org.junit.Assert.assertTrue(RunKit.isLongRunning("cd frontend && npm restart"))
+    }
+}
+
+class RemoteIndexFilterTest {
+    @Test
+    fun noiseAndI18n() {
+        assert(RemoteIndex.NOISE_RE.containsMatchIn("modules/system/bin/main/static/js/app.js"))
+        assert(RemoteIndex.NOISE_RE.containsMatchIn("modules/system/src/main/resources/static/js/tinymceEditor/plugins/help/x.js"))
+        assert(!RemoteIndex.NOISE_RE.containsMatchIn("modules/system/src/main/resources/static/js/law/legal-version/parsers/generic-parser.js"))
+        assert(RemoteIndex.I18N_RE.containsMatchIn("modules/system/src/main/resources/message/message-common_ko.properties"))
+        assert(RemoteIndex.indexPriority("src/main/resources/message/message-common_en.properties") == 1)
+        assert(RemoteIndex.indexPriority("frontend/src/locales/ko.json") == 1)
+        assert(!RemoteIndex.I18N_RE.containsMatchIn("frontend/src/views/PTW2011.tsx"))
+    }
+}
+
+class ContextBudgetTest {
+    @Test
+    fun followsEngineCtx() {
+        assertEquals(45_000, Clients.contextCharBudget(0))
+        assertEquals(45_000, Clients.contextCharBudget(32768))
+        assertEquals(110_000, Clients.contextCharBudget(65536))
+        assertEquals(110_000, Clients.contextCharBudget(131072))
+        assertEquals(72_880, Clients.contextCharBudget(49152))
+    }
+}
