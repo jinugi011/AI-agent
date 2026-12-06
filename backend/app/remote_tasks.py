@@ -70,6 +70,7 @@ class FileChangeReport(BaseModel):
 
 
 class TestResultReport(BaseModel):
+    kind: Optional[Literal["test", "build", "smoke", "static"]] = None
     command: str = Field(default="", max_length=500)
     passed: bool = False
     output: str = Field(default="", max_length=8000)
@@ -80,6 +81,7 @@ class ExecutionReport(BaseModel):
     steps: int = Field(default=0, ge=0)
     duration_sec: float = Field(default=0.0, ge=0)
     outcome: str = Field(default="", max_length=64)
+    verification_status: Optional[Literal["passed", "failed", "not_run"]] = None
     changed_files: list[FileChangeReport] = Field(default_factory=list, max_length=100)
     test_results: list[TestResultReport] = Field(default_factory=list, max_length=30)
     tool_logs: list[str] = Field(default_factory=list, max_length=120)

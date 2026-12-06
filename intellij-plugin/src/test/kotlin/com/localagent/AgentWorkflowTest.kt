@@ -20,10 +20,31 @@ class AgentWorkflowTest {
     @Test fun installationOrMetadataDoesNotCountAsVerification() {
         assertEquals(true, AgentWorkflow.verificationOutcome("npm test", "[RUN npm test] exit code 0\npassed"))
         assertEquals(false, AgentWorkflow.verificationOutcome("npm test", "[RUN npm test] exit code 1\nexit code 0"))
-        assertEquals(false, AgentWorkflow.verificationOutcome("npm test", "사용자가 실행을 거부했습니다."))
+        assertNull(AgentWorkflow.verificationOutcome("npm test", "사용자가 실행을 거부했습니다."))
         assertNull(AgentWorkflow.verificationOutcome("npm install", "[RUN npm install] exit code 0"))
         assertNull(AgentWorkflow.verificationOutcome("git status", "[RUN git status] exit code 0"))
+        assertNull(AgentWorkflow.verificationOutcome("node -e 0", "[RUN node -e 0] exit code 0"))
+        assertNull(AgentWorkflow.verificationOutcome("npm test || true", "[RUN npm test || true] exit code 0"))
+        assertEquals(false, AgentWorkflow.verificationOutcome("node --test", "[RUN node --test] exit code 0\n# tests 0"))
+        assertEquals("test", AgentWorkflow.runVerificationKind("./gradlew :app:testDebugUnitTest"))
+        assertEquals("build", AgentWorkflow.runVerificationKind("npm run build"))
         assertFalse(AgentWorkflow.autoFixRequest("[새 프로젝트 생성]\nTypeError: 표시 화면 만들기"))
+    }
+
+    @Test fun verificationTracksCurrentFilesAndRetainsHistory() {
+        val verification = AgentWorkflow.TurnVerification()
+        verification.record("build", "npm run build", true, "")
+        assertEquals("not_run", verification.status)
+        verification.record("test", "npm test", false, "")
+        verification.record("smoke", "PLAY web", true, "")
+        assertEquals("failed", verification.status)
+        verification.record("test", "npm test", true, "")
+        assertEquals("passed", verification.status)
+        verification.changed(".yang/harness/request.md")
+        assertEquals("passed", verification.status)
+        verification.changed("src/app.ts")
+        assertEquals("not_run", verification.status)
+        assertEquals(4, verification.history.size)
     }
 
     @Test fun projectCreationPreservesSelectionsAndRejectsUnsafeTargets() {

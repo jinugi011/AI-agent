@@ -1,5 +1,5 @@
 /** 도구 실행기: 모델이 요청한 도구를 VS Code 안에서 실행하고, 결과 텍스트를 모델에게 돌려준다. */
-import { ApprovalKind, LocalRule, cleansIgnored, dangerDetail, destructiveCommand, needsInstallApproval } from './agentWorkflow';
+import { ApprovalKind, LocalRule, cleansIgnored, dangerDetail, destructiveCommand, needsInstallApproval, runMayChangeWorkspace, runVerificationKind, TurnVerification, verificationOutcome } from './agentWorkflow';
 import { isLongRunning } from './runkit';
 import { runServer, runShell } from './proc';
 import * as path from 'path';
@@ -36,6 +36,7 @@ export interface ToolHost {
   approve(kind: ApprovalKind, title: string, detail: string): Promise<boolean>;
   emit(ev: UiEvent): void;
   checkpoint: Checkpoint;
+  verification?: TurnVerification;
 }
 
 /** 대화 턴 단위 변경 기록: 원본 스냅샷으로 diff 표시·되돌리기. */
@@ -637,6 +638,7 @@ export async function executeTool(call: ToolCall, host: ToolHost, diffProvider: 
           return `[${title}] 사용자가 거부했습니다.`;
         }
         await writeDocument(uri, after, { text: before, disk, beforeWrite: () => host.checkpoint.record(uri, before) });
+        host.verification?.changed(cleanRel(host.root.fsPath, call.path));
         host.checkpoint.reads.delete(uri.fsPath);
         if (call.kind === 'edit') {
           // 결과에 줄 번호로 보여 준 구간은 READ 한 것으로 친다 (같은 곳을 이어서 고칠 때 다시 READ 하지 않게)
@@ -682,12 +684,18 @@ export async function executeTool(call: ToolCall, host: ToolHost, diffProvider: 
           emit(title, r.ok ? 'done' : 'error', { detail: r.text.slice(-3000) });
           return truncate(r.text);
         }
+        const kind = !danger && !updatesTestBaseline(call.command) ? runVerificationKind(call.command) : undefined;
+        if (!kind && !isReadOnlyGit(call.command) && runMayChangeWorkspace(call.command)) host.verification?.changed();
         const res = await runShell(call.command, host.root.fsPath, host.signal, commandTimeout(call.command));
         const out = truncate(res.output.trim());
         const hint = res.code === 0 ? '' : installFailureHint(res.output);
         if (res.code !== 0 && (install || /command not found|is not recognized/.test(res.output))) (await import('./debugRunner')).invalidateEnv(host.root);
         if (install && res.code === 0) (await import('./debugRunner')).invalidateEnv(host.root);
         emit(title, res.code === 0 ? 'done' : 'error', { detail: `exit ${res.code}\n${out.slice(-3000)}${hint}` });
+        if (kind && !host.signal.aborted) {
+          const outcome = verificationOutcome(call.command, `[RUN ${call.command}] exit code ${res.code}\n${res.output}`);
+          if (outcome !== undefined) host.verification?.record(kind, call.command, outcome, out);
+        }
         return `[RUN ${call.command}] exit code ${res.code}${res.code === null ? ` (시간 제한 ${Math.round(commandTimeout(call.command) / 60000)}분 초과로 중단)` : ''}\n${out}${hint}${backupNote}`;
       }
 
@@ -702,6 +710,7 @@ export async function executeTool(call: ToolCall, host: ToolHost, diffProvider: 
         emit(title, 'running');
         const { runTests, invalidateEnv } = await import('./debugRunner');
         const rep = await runTests(host.root, call.targets, host.signal, (d) => emit(title, 'running', { detail: d }));
+        if (!host.signal.aborted && rep.ran.length) host.verification?.record('test', title, rep.ok, rep.text);
         if (/찾지 못했습니다/.test(rep.text)) invalidateEnv(host.root);
         emit(`${title} — ${rep.ok ? '통과' : `실패 ${rep.failed}`}`, rep.ok ? 'done' : 'error', { detail: rep.text.slice(0, 4000) });
         return rep.text;
@@ -711,6 +720,7 @@ export async function executeTool(call: ToolCall, host: ToolHost, diffProvider: 
         emit('Check (정적 검사)', 'running');
         const rep = await runCheck(host.root, null);
         emit('Check (정적 검사)', rep.errors ? 'error' : 'done', { detail: rep.text.slice(0, 3000) });
+        if (!host.signal.aborted) host.verification?.record('static', 'CHECK', rep.errors === 0, rep.text);
         return rep.text.replace('[자동 검사]', '[CHECK]');
       }
 
@@ -723,6 +733,7 @@ export async function executeTool(call: ToolCall, host: ToolHost, diffProvider: 
         }
         emit(title, 'running');
         const res = await runPlay(host.root, r, host.signal, (s) => emit(title, 'running', { detail: s }));
+        if (!host.signal.aborted && (res.observed || res.errors)) host.verification?.record('smoke', title, res.observed && res.errors === 0, res.text);
         emit(title, res.errors ? 'error' : 'done', { detail: res.text.slice(0, 4000) });
         return res.text;
       }
@@ -774,11 +785,15 @@ export async function executeTool(call: ToolCall, host: ToolHost, diffProvider: 
           const last = current.logs[current.logs.length - 1];
           if (last) emit(title, 'running', { detail: `${last.step}: ${last.message}` });
         }
+        const finalTest = current.regression_test?.passed === false ? current.regression_test : current.last_test;
+        if (!host.signal.aborted && host.verification?.hasChanges === false && ['passed', 'failed'].includes(current.status)) {
+          host.verification?.record('test', title, current.status === 'passed', finalTest?.output ?? '');
+        }
         const summary = current.logs.map((l: any) => `${l.step}: ${l.message}`).join('\n');
         emit(title, current.status === 'passed' ? 'done' : 'error', { detail: `${current.status} · ${current.branch} ${current.commit}\n${summary}` });
         return `[HARNESS] ${current.status} (브랜치 ${current.branch}, 커밋 ${current.commit || '없음'})\n` +
           `요구사항: ${JSON.stringify(current.harness?.requirements ?? []).slice(0, 2000)}\n` +
-          `로그:\n${summary}\n마지막 테스트 출력:\n${truncate(current.last_test?.output ?? '', 3000)}`;
+          `로그:\n${summary}\n마지막 테스트 출력:\n${truncate(finalTest?.output ?? '', 3000)}`;
       }
 
       case 'model': {
@@ -912,6 +927,7 @@ async function runImage(call: Extract<ToolCall, { kind: 'image' }>, host: ToolHo
     host.checkpoint.recordBinary(uri, before);
     await vscode.workspace.fs.createDirectory(vscode.Uri.file(path.dirname(uri.fsPath)));
     await vscode.workspace.fs.writeFile(uri, Buffer.from(images[i], 'base64'));
+    host.verification?.changed(targets[i]);
   }
   // 웹 참고 이미지를 썼으면 출처 기록 (CC0·퍼블릭 도메인은 표기 의무는 없지만 추적용)
   if (res.credits?.length) {
@@ -1260,6 +1276,7 @@ async function fileOp(call: Extract<ToolCall, { kind: 'delete' | 'move' | 'mkdir
       }
       if (await vscode.workspace.fs.stat(src).then(() => true, () => false)) throw new Error('삭제 후에도 파일이 남아 있습니다 (다른 프로그램이 사용 중이거나 권한 문제)');
       emit(title, 'done', { detail: isDir ? '폴더 → 휴지통' : '파일 삭제 (/undo 로 복구)' });
+      host.verification?.changed(cleanRel(host.root.fsPath, call.path));
       return `[DELETE ${label}] 완료${isDir ? ' (폴더는 휴지통으로)' : ''}`;
     }
     const dst = resolveInRoot(host.root, call.to);
@@ -1267,6 +1284,7 @@ async function fileOp(call: Extract<ToolCall, { kind: 'delete' | 'move' | 'mkdir
     await vscode.workspace.fs.createDirectory(vscode.Uri.file(path.dirname(dst.fsPath)));
     await vscode.workspace.fs.rename(src, dst, { overwrite: false });
     host.checkpoint.moves.push([src.fsPath, dst.fsPath]);
+    host.verification?.changed(cleanRel(host.root.fsPath, call.from), cleanRel(host.root.fsPath, call.to));
     emit(title, 'done');
     return `[MOVE ${label}] 완료 (코드에서 옛 경로를 쓰는 곳이 있으면 GREP 으로 찾아 고치세요)`;
   } catch (e: any) {
@@ -1313,6 +1331,7 @@ async function internetTool(call: Extract<ToolCall, { kind: 'web' | 'fetch' | 'd
       host.checkpoint.recordBinary(uri, before);
       await vscode.workspace.fs.createDirectory(vscode.Uri.file(path.dirname(uri.fsPath)));
       await vscode.workspace.fs.writeFile(uri, Buffer.from(r.base64, 'base64'));
+      host.verification?.changed(cleanRel(host.root.fsPath, call.path));
       let credit = '';
       if (/^image\/|^audio\/|^font\//.test(r.content_type) || /\.(png|jpe?g|gif|webp|svg|mp3|ogg|wav|ttf|otf)$/i.test(call.path)) {
         const credits = vscode.Uri.joinPath(host.root, 'ASSET_CREDITS.md');

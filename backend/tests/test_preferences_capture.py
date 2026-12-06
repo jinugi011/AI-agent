@@ -48,3 +48,24 @@ def test_vague_complaints_are_not_saved_as_rules():
     assert detect_feedback_rule("이세션의 처음부터 지금까지 내가하고 싶은게 이거였어 기억하고 앞으로 오류 가 없이 진행해줘", project="gehs") is None
     # 구체적인 대상이 있으면 저장
     assert detect_feedback_rule("앞으로 barCard 색상은 common-wizard.ts 에서만 바꿔", project="gehs") is not None
+    # 단순 확인·복구 언급은 규칙으로 저장하지 않음
+    assert detect_feedback_rule("아니 내가 복구했어 앞으로 기억만 해줘", project="gehs") is None
+    assert detect_feedback_rule("알겠어 앞으로 잘 기억해줘", project="gehs") is None
+
+
+def test_preference_store_consolidate_and_top_k_render(tmp_path):
+    path = tmp_path / "prefs.json"
+    store = PreferenceStore(vector_store=None, path=path)
+    for i in range(12):
+        store.add(f"규칙 {i}: 모듈{i}의 공개 API 시그니처를 변경하지 않는다", kind="constraint", scope="project", scope_value="gehs")
+    # render_for 는 MAX_CONSTRAINTS 이하로 선별 주입하며 관련 항목을 우선 포함한다
+    rendered = store.render_for("모듈11 공개 API 수정", project="gehs")
+    constraint_lines = [l for l in rendered.splitlines() if "제약(반드시 준수)" in l]
+    assert len(constraint_lines) <= store.MAX_CONSTRAINTS
+    assert any("모듈11" in l for l in constraint_lines)
+
+    # 유사 중복 병합
+    store.add("git clean -fd 명령은 절대 실행하지 않는다", kind="constraint", scope="global", source="user")
+    store.add("git clean -fd 명령을 절대 실행하지 않는다", kind="constraint", scope="global", source="user")
+    res = store.consolidate()
+    assert res["removed"] >= 1

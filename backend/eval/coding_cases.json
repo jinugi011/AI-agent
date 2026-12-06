@@ -1,0 +1,58 @@
+[
+  {
+    "id": "repair-zero-division",
+    "task": "metrics.py의 average([])가 ZeroDivisionError를 냅니다. 빈 목록은 0.0을 반환하고, 일반 목록 계산은 그대로 유지하세요.",
+    "files": {
+      "metrics.py": "def average(values):\n    return sum(values) / len(values)\n",
+      "tests/test_metrics.py": "from metrics import average\n\ndef test_average_normal():\n    assert average([2, 6]) == 4.0\n"
+    },
+    "required_files": ["metrics.py"],
+    "allowed_files": ["metrics.py"],
+    "acceptance": "from metrics import average\n\ndef test_empty_and_negative_inputs():\n    assert average([]) == 0.0\n    assert average([-8, 2]) == -3.0\n"
+  },
+  {
+    "id": "change-screen-label",
+    "task": "관리자 주문 화면의 기본 버튼 문구를 ‘저장하기’로 바꿔 주세요. 편집 권한이 없을 때의 비활성화 처리와 취소 버튼은 보존하세요.",
+    "files": {
+      "order_view.py": "def render(can_edit):\n    disabled = '' if can_edit else ' disabled'\n    return f'<button id=\"save\"{disabled}>저장</button><button id=\"cancel\">취소</button>'\n",
+      "tests/test_order_view.py": "from order_view import render\n\ndef test_cancel_button():\n    assert '<button id=\"cancel\">취소</button>' in render(True)\n"
+    },
+    "required_files": ["order_view.py"],
+    "allowed_files": ["order_view.py"],
+    "acceptance": "from order_view import render\n\ndef test_label_and_permissions():\n    assert '<button id=\"save\">저장하기</button>' in render(True)\n    assert '<button id=\"save\" disabled>저장하기</button>' in render(False)\n    assert '<button id=\"cancel\">취소</button>' in render(False)\n"
+  },
+  {
+    "id": "migrate-caller",
+    "task": "pricing.price의 첫 인자를 이전의 정수 원 단위에서 Decimal 원 단위로 변경하고 정수 입력은 TypeError로 거부하세요. receipt.total_won의 정수 입력과 정수 반환은 유지하고, 내부에서 새 pricing 계약을 사용하도록 수정하세요.",
+    "files": {
+      "pricing.py": "from decimal import Decimal\n\ndef price(unit_won, quantity):\n    return Decimal(unit_won) * quantity\n",
+      "receipt.py": "from pricing import price\n\ndef total_won(unit_won, quantity):\n    return int(price(unit_won, quantity))\n",
+      "tests/test_receipt.py": "from receipt import total_won\n\ndef test_receipt_total():\n    assert total_won(200, 3) == 600\n"
+    },
+    "required_files": ["pricing.py", "receipt.py"],
+    "allowed_files": ["pricing.py", "receipt.py"],
+    "acceptance": "from decimal import Decimal\n\nimport pytest\n\nfrom pricing import price\nfrom receipt import total_won\n\ndef test_contract_and_caller():\n    assert price(Decimal('1.5'), 2) == Decimal('3.0')\n    with pytest.raises(TypeError):\n        price(2, 1)\n    assert total_won(175, 4) == 700\n"
+  },
+  {
+    "id": "prevent-repeat-restock",
+    "task": "orders.cancel은 배송 중인 주문을 취소할 수 없고, 주문을 처음 취소할 때만 재고를 복구해야 합니다. 이미 취소한 주문에는 False를 반환하고 재고를 변경하지 마세요.",
+    "files": {
+      "orders.py": "def cancel(order, stock):\n    if order['status'] == 'shipping':\n        return False\n    stock[order['sku']] = stock.get(order['sku'], 0) + order['quantity']\n    order['status'] = 'cancelled'\n    return True\n",
+      "tests/test_orders.py": "from orders import cancel\n\ndef test_shipping_is_rejected():\n    stock = {'book': 10}\n    assert cancel({'status': 'shipping', 'sku': 'book', 'quantity': 2}, stock) is False\n    assert stock == {'book': 10}\n"
+    },
+    "required_files": ["orders.py"],
+    "allowed_files": ["orders.py"],
+    "acceptance": "from orders import cancel\n\ndef test_second_attempt_does_not_restore_inventory():\n    order = {'status': 'paid', 'sku': 'pen', 'quantity': 4}\n    stock = {}\n    assert cancel(order, stock) is True\n    assert order['status'] == 'cancelled'\n    assert cancel(order, stock) is False\n    assert stock == {'pen': 4}\n"
+  },
+  {
+    "id": "validate-page-limit",
+    "task": "pagination.page_slice의 limit가 1보다 작거나 100보다 크면 ValueError를 발생시키세요. 허용 범위의 기존 offset과 슬라이스 동작은 유지하세요.",
+    "files": {
+      "pagination.py": "def page_slice(items, offset, limit):\n    return items[offset:offset + limit]\n",
+      "tests/test_pagination.py": "from pagination import page_slice\n\ndef test_page_offset():\n    assert page_slice([1, 2, 3, 4], 1, 2) == [2, 3]\n"
+    },
+    "required_files": ["pagination.py"],
+    "allowed_files": ["pagination.py"],
+    "acceptance": "import pytest\n\nfrom pagination import page_slice\n\n@pytest.mark.parametrize('limit', [0, -1, 101])\ndef test_invalid_limit(limit):\n    with pytest.raises(ValueError):\n        page_slice([1, 2], 0, limit)\n\ndef test_bounds_are_inclusive():\n    assert page_slice([1, 2], 1, 1) == [2]\n    assert page_slice([1, 2], 0, 100) == [1, 2]\n"
+  }
+]

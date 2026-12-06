@@ -10,6 +10,13 @@ import com.intellij.openapi.fileTypes.FileTypeManager
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.openapi.vfs.VfsUtil
+import com.intellij.psi.PsiDocumentManager
+import com.intellij.psi.PsiElement
+import com.intellij.psi.PsiManager
+import com.intellij.psi.PsiNameIdentifierOwner
+import com.intellij.psi.search.GlobalSearchScope
+import com.intellij.psi.search.searches.ReferencesSearch
+import com.intellij.psi.util.PsiTreeUtil
 import com.google.gson.JsonObject
 import java.io.File
 import java.nio.file.FileSystems
@@ -36,6 +43,7 @@ interface ToolHost {
     val root: Path
     val repoName: String
     val checkpoint: Checkpoint
+    val verification: AgentWorkflow.TurnVerification? get() = null
     val originals: MutableMap<String, String> // diff id → 변경 전 내용
     fun isCancelled(): Boolean
     fun approve(kind: String, title: String, detail: String): Boolean
@@ -391,7 +399,8 @@ fun executeTool(call: ToolCall, host: ToolHost): String {
                     "[OUTLINE ${call.path}] 파일이 없습니다. FIND 로 정확한 경로를 찾으세요."
                 } else {
                     val totalLines = text.replace("\r\n", "\n").count { it == '\n' } + 1
-                    val items = ScreenFind.extractOutline(text, call.path)
+                    val psiItems = psiOutline(host.project, path)
+                    val items = if (psiItems.isNotEmpty()) psiItems else ScreenFind.extractOutline(text, call.path)
                     emit("Outline ${call.path}", "done", "${items.size}개 심볼 · ${totalLines}줄")
                     if (items.isEmpty()) "[OUTLINE ${call.path}] (전체 ${totalLines}줄 · 추출된 심볼 없음 — READ ${call.path}:1-120 으로 직접 확인하세요)"
                     else "[OUTLINE ${call.path}] 총 ${totalLines}줄 · 심볼 ${items.size}개\n${items.joinToString("\n")}"
@@ -411,16 +420,24 @@ fun executeTool(call: ToolCall, host: ToolHost): String {
             is ToolCall.Refs -> {
                 emit("Refs ${call.target}", "running")
                 val locM = Regex("""^(.+?):(\d+)(?::(\d+))?$""").find(call.target)
-                val symbolName = if (locM != null) {
+                val psiRefs = if (locM != null) {
                     val p = FileOps.resolveInRoot(host.root, locM.groupValues[1])
-                    val lineIdx = (locM.groupValues[2].toInt() - 1).coerceAtLeast(0)
-                    val lineText = FileOps.read(p)?.replace("\r\n", "\n")?.split("\n")?.getOrNull(lineIdx).orEmpty()
-                    val mId = Regex("""(?:export|public|private|protected|const|let|var|function|class|interface|type|enum|def|fun|val)\s+([A-Za-z_${'$'}][\w${'$'}]*)|([A-Za-z_${'$'}][\w${'$'}]*)\s*[:=(]""").find(lineText)
-                    mId?.groupValues?.get(1)?.ifEmpty { mId.groupValues[2] } ?: Regex("""[A-Za-z_${'$'}][\w${'$'}]{2,}""").find(lineText)?.value.orEmpty()
-                } else call.target
-                val out = if (symbolName.isNotEmpty()) {
-                    grepFiles(host.root, symbolName, null, ignoreCase = false, word = true, filesOnly = false, context = 0) { host.isCancelled() }
+                    val lineNum = locM.groupValues[2].toInt().coerceAtLeast(1)
+                    val colNum = locM.groupValues[3].toIntOrNull()
+                    psiReferences(host.project, host.root, p, lineNum, colNum)
                 } else emptyList()
+                val out = if (psiRefs.isNotEmpty()) psiRefs else {
+                    val symbolName = if (locM != null) {
+                        val p = FileOps.resolveInRoot(host.root, locM.groupValues[1])
+                        val lineIdx = (locM.groupValues[2].toInt() - 1).coerceAtLeast(0)
+                        val lineText = FileOps.read(p)?.replace("\r\n", "\n")?.split("\n")?.getOrNull(lineIdx).orEmpty()
+                        val mId = Regex("""(?:export|public|private|protected|const|let|var|function|class|interface|type|enum|def|fun|val)\s+([A-Za-z_${'$'}][\w${'$'}]*)|([A-Za-z_${'$'}][\w${'$'}]*)\s*[:=(]""").find(lineText)
+                        mId?.groupValues?.get(1)?.ifEmpty { mId.groupValues[2] } ?: Regex("""[A-Za-z_${'$'}][\w${'$'}]{2,}""").find(lineText)?.value.orEmpty()
+                    } else call.target
+                    if (symbolName.isNotEmpty()) {
+                        grepFiles(host.root, symbolName, null, ignoreCase = false, word = true, filesOnly = false, context = 0) { host.isCancelled() }
+                    } else emptyList()
+                }
                 emit("Refs ${call.target}", "done", "${out.size}건")
                 if (out.isEmpty()) "[REFS ${call.target}] 참조를 찾지 못했습니다."
                 else "[REFS ${call.target}] ${out.size}건\n${truncate(ScreenFind.formatGrep(out))}"
@@ -538,6 +555,7 @@ fun executeTool(call: ToolCall, host: ToolHost): String {
                     }
                     host.checkpoint.record(path, before)
                 })
+                host.verification?.changed(rel)
                 host.checkpoint.reads.remove(path)
                 if (call is ToolCall.Edit) {
                     // 결과에 줄 번호로 보여 준 구간은 READ 한 것으로 친다 (같은 곳을 이어서 고칠 때 다시 READ 하지 않게)
@@ -584,12 +602,18 @@ fun executeTool(call: ToolCall, host: ToolHost): String {
                     emit(title, if (ok) "done" else "error", text.takeLast(3000))
                     return truncate(text)
                 }
+                val kind = if (danger.isEmpty() && DevKit.updatesTestBaseline(call.command).isEmpty()) AgentWorkflow.runVerificationKind(call.command) else null
+                if (kind == null && !WorkspaceInfo.isReadOnlyGit(call.command) && AgentWorkflow.runMayChangeWorkspace(call.command)) host.verification?.changed()
                 val (code, out) = runProcess(Shell.command(call.command), host.root, host, DevKit.commandTimeoutMs(call.command) / 1000)
                 val t = truncate(out.trim())
                 val hint = if (code == 0) "" else DevKit.installFailureHint(out)
                 if (install || (code != 0 && Regex("command not found|is not recognized").containsMatchIn(out))) DevRunner.invalidateEnv(host.root)
                 emit(title, if (code == 0) "done" else "error", "exit $code\n${t.takeLast(3000)}$hint")
-                "[RUN ${call.command}] exit code $code\n$t$hint$backupNote"
+                val header = "[RUN ${call.command}] exit code $code"
+                if (kind != null && !host.isCancelled()) {
+                    AgentWorkflow.verificationOutcome(call.command, "$header\n$out")?.let { host.verification?.record(kind, call.command, it, t) }
+                }
+                "$header\n$t$hint$backupNote"
             }
 
             is ToolCall.Image -> runImage(call, host) { t, st, d, imgs -> host.emit(mapOf("type" to "tool", "id" to id, "title" to t, "status" to st, "detail" to d, "images" to imgs)) }
@@ -601,6 +625,7 @@ fun executeTool(call: ToolCall, host: ToolHost): String {
                 }
                 emit(title, "running")
                 val rep = DevRunner.runTests(host.root, call.targets, { host.isCancelled() }) { d -> emit(title, "running", d) }
+                if (!host.isCancelled() && rep.ran.isNotEmpty()) host.verification?.record("test", title, rep.ok, rep.text)
                 if ("찾지 못했습니다" in rep.text) DevRunner.invalidateEnv(host.root)
                 emit("$title — ${if (rep.ok) "통과" else "실패 ${rep.failed}"}", if (rep.ok) "done" else "error", rep.text.take(4000))
                 rep.text
@@ -610,6 +635,7 @@ fun executeTool(call: ToolCall, host: ToolHost): String {
                 emit("Check (정적 검사)", "running")
                 val rep = DebugRunner.runCheck(host.project, host.root, null)
                 emit("Check (정적 검사)", if (rep.errors > 0) "error" else "done", rep.text.take(3000))
+                if (!host.isCancelled()) host.verification?.record("static", "CHECK", rep.errors == 0, rep.text)
                 rep.text.replace("[자동 검사]", "[CHECK]")
             }
 
@@ -622,6 +648,7 @@ fun executeTool(call: ToolCall, host: ToolHost): String {
                 }
                 emit(title, "running")
                 val res = DebugRunner.runPlay(host.root, r, { host.isCancelled() }) { emit(title, "running", it) }
+                if (!host.isCancelled() && (res.observed || res.errors > 0)) host.verification?.record("smoke", title, res.observed && res.errors == 0, res.text)
                 emit(title, if (res.errors > 0) "error" else "done", res.text.take(4000))
                 res.text
             }
@@ -669,10 +696,15 @@ fun executeTool(call: ToolCall, host: ToolHost): String {
                 }
                 val summary = job.getAsJsonArray("logs").joinToString("\n") { val l = it.asJsonObject; "${l.str("step")}: ${l.str("message")}" }
                 val status = job.str("status")
+                val regression = job.getAsJsonObject("regression_test")
+                val finalTest = if (regression?.get("passed")?.asBoolean == false) regression else job.getAsJsonObject("last_test")
+                if (!host.isCancelled() && host.verification?.hasChanges == false && status in setOf("passed", "failed")) {
+                    host.verification?.record("test", title, status == "passed", finalTest?.str("output").orEmpty())
+                }
                 emit(title, if (status == "passed") "done" else "error", "$status · ${job.str("branch")} ${job.str("commit")}\n$summary")
                 "[HARNESS] $status (브랜치 ${job.str("branch")}, 커밋 ${job.str("commit").ifBlank { "없음" }})\n" +
                     "요구사항: ${job.getAsJsonObject("harness")?.get("requirements")?.toString()?.take(2000)}\n로그:\n$summary\n" +
-                    "마지막 테스트 출력:\n${truncate(job.getAsJsonObject("last_test")?.str("output") ?: "", 3000)}"
+                    "마지막 테스트 출력:\n${truncate(finalTest?.str("output").orEmpty(), 3000)}"
             }
 
             is ToolCall.Model -> when (call.action) {
@@ -808,6 +840,7 @@ private fun runImage(call: ToolCall.Image, host: ToolHost, emit: (String, String
         val p = FileOps.resolveInRoot(host.root, targets[i])
         host.checkpoint.recordBinary(p, if (Files.exists(p)) Files.readAllBytes(p) else null)
         FileOps.writeBytes(host.project, p, dec.decode(img))
+        host.verification?.changed(targets[i])
     }
     val credits = res.getAsJsonArray("credits")?.map { it.asJsonObject } ?: emptyList()
     if (credits.isNotEmpty()) {
@@ -836,6 +869,70 @@ private fun runImage(call: ToolCall.Image, host: ToolHost, emit: (String, String
         "\n(코드에서 이 경로로 불러오세요. 확인이 필요하면 PLAY 로 화면을 보세요.)"
 }
 
+
+// ---- IntelliJ PSI 네이티브 탐색 (OUTLINE · REFS — Java/Kotlin/TS/JS/Python 등 IDE 인덱스 직접 활용) ------------
+private fun psiOutline(project: Project, path: Path, maxItems: Int = 120): List<String> = runCatching {
+    ApplicationManager.getApplication().runReadAction<List<String>> {
+        val vf = LocalFileSystem.getInstance().findFileByNioFile(path) ?: return@runReadAction emptyList()
+        val psiFile = PsiManager.getInstance(project).findFile(vf) ?: return@runReadAction emptyList()
+        val doc = PsiDocumentManager.getInstance(project).getDocument(psiFile) ?: return@runReadAction emptyList()
+        val out = mutableListOf<String>()
+        val seen = HashSet<Pair<Int, String>>()
+        for (el in PsiTreeUtil.findChildrenOfType(psiFile, PsiNameIdentifierOwner::class.java)) {
+            if (out.size >= maxItems) break
+            val name = el.name?.takeIf { it.isNotBlank() } ?: continue
+            val idEl = el.nameIdentifier ?: el
+            val offset = idEl.textOffset.coerceIn(0, doc.textLength)
+            val line = doc.getLineNumber(offset) + 1
+            if (!seen.add(line to name)) continue
+            val lineStart = doc.getLineStartOffset(line - 1)
+            val lineEnd = doc.getLineEndOffset(line - 1)
+            val lineText = doc.charsSequence.subSequence(lineStart, lineEnd).toString().trim().take(100)
+            out += "${line.toString().padStart(4)}| $lineText"
+        }
+        out.sortedBy { it.substringBefore('|').trim().toIntOrNull() ?: Int.MAX_VALUE }
+    }
+}.getOrDefault(emptyList())
+
+private fun psiReferences(project: Project, root: Path, path: Path, lineNum: Int, colNum: Int?, limit: Int = 60): List<String> = runCatching {
+    ApplicationManager.getApplication().runReadAction<List<String>> {
+        val vf = LocalFileSystem.getInstance().findFileByNioFile(path) ?: return@runReadAction emptyList()
+        val psiFile = PsiManager.getInstance(project).findFile(vf) ?: return@runReadAction emptyList()
+        val doc = PsiDocumentManager.getInstance(project).getDocument(psiFile) ?: return@runReadAction emptyList()
+        if (lineNum < 1 || lineNum > doc.lineCount) return@runReadAction emptyList()
+        val lineStart = doc.getLineStartOffset(lineNum - 1)
+        val lineEnd = doc.getLineEndOffset(lineNum - 1)
+        val lineText = doc.charsSequence.subSequence(lineStart, lineEnd).toString()
+        val offset = if (colNum != null) {
+            (lineStart + (colNum - 1).coerceAtLeast(0)).coerceAtMost(lineEnd)
+        } else {
+            val mId = Regex("""(?:export|public|private|protected|const|let|var|function|class|interface|type|enum|def|fun|val)\s+([A-Za-z_${'$'}][\w${'$'}]*)|([A-Za-z_${'$'}][\w${'$'}]*)\s*[:=(]""").find(lineText)
+            val sym = mId?.groupValues?.get(1)?.ifEmpty { mId.groupValues[2] }
+            val idx = if (sym != null) lineText.indexOf(sym).coerceAtLeast(0) else lineText.indexOfFirst { !it.isWhitespace() }.coerceAtLeast(0)
+            (lineStart + idx).coerceAtMost(lineEnd)
+        }
+        val leaf = psiFile.findElementAt(offset) ?: return@runReadAction emptyList()
+        val target: PsiElement = PsiTreeUtil.getParentOfType(leaf, PsiNameIdentifierOwner::class.java, false)
+            ?: leaf.parent?.reference?.resolve()
+            ?: return@runReadAction emptyList()
+        val scope = GlobalSearchScope.projectScope(project)
+        val out = mutableListOf<String>()
+        val rootNorm = root.normalize().toString().replace('\\', '/').trimEnd('/').lowercase()
+        for (ref in ReferencesSearch.search(target, scope).findAll()) {
+            if (out.size >= limit) break
+            val refFile = ref.element.containingFile ?: continue
+            val rvf = refFile.virtualFile ?: continue
+            val fp = rvf.path.replace('\\', '/')
+            if (!fp.lowercase().startsWith("$rootNorm/")) continue
+            val rel = fp.substring(rootNorm.length + 1)
+            val rdoc = PsiDocumentManager.getInstance(project).getDocument(refFile) ?: continue
+            val ln = rdoc.getLineNumber(ref.element.textOffset.coerceIn(0, rdoc.textLength)) + 1
+            val txt = rdoc.charsSequence.subSequence(rdoc.getLineStartOffset(ln - 1), rdoc.getLineEndOffset(ln - 1)).toString().trim().take(200)
+            out += "$rel:$ln: $txt"
+        }
+        out.distinct()
+    }
+}.getOrDefault(emptyList())
 
 // ---- GREP (ripgrep 우선 → 없으면 JVM 순회 · scope/플래그/문맥줄 지원) --------------------------------
 private val rgBin: String? by lazy {
@@ -969,12 +1066,14 @@ private fun fileOp(call: ToolCall, host: ToolHost, emit: (String, String, String
             FileOps.delete(host.project, src)
             if (Files.exists(src)) error("삭제 후에도 파일이 남아 있습니다 (다른 프로그램이 사용 중이거나 권한 문제)")
             emit(title, "done", if (isDir) "폴더 삭제" else "파일 삭제 (/undo 로 복구)")
+            host.verification?.changed(FileOps.cleanRel(host.root.toString(), call.path))
             "[DELETE $label] 완료"
         } else {
             val dst = FileOps.resolveInRoot(host.root, (call as ToolCall.Move).to)
             if (Files.exists(dst)) return "[MOVE $label] 오류: 대상이 이미 있습니다 (${call.to})"
             FileOps.move(host.project, src, dst)
             host.checkpoint.moves += src.toString() to dst.toString()
+            host.verification?.changed(FileOps.cleanRel(host.root.toString(), call.from), FileOps.cleanRel(host.root.toString(), call.to))
             emit(title, "done", null)
             "[MOVE $label] 완료 (코드에서 옛 경로를 쓰는 곳이 있으면 GREP 으로 찾아 고치세요)"
         }
@@ -1023,6 +1122,7 @@ private fun internetTool(call: ToolCall, host: ToolHost, emit: (String, String, 
                 val p = FileOps.resolveInRoot(host.root, call.path)
                 host.checkpoint.recordBinary(p, if (Files.exists(p)) Files.readAllBytes(p) else null)
                 FileOps.writeBytes(host.project, p, java.util.Base64.getDecoder().decode(r.str("base64")))
+                host.verification?.changed(FileOps.cleanRel(host.root.toString(), call.path))
                 val ct = r.str("content_type")
                 val bytes = r.get("bytes")?.asLong ?: 0
                 var credit = ""

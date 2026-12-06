@@ -90,7 +90,8 @@ function ExecutionReportView({ report }) {
   const activeFile = files[safeIdx];
   const totalAdded = files.reduce((n, f) => n + (f.added || 0), 0);
   const totalRemoved = files.reduce((n, f) => n + (f.removed || 0), 0);
-  const passedTests = tests.filter((t) => t.passed).length;
+  const status = report.verification_status;
+  const verification = { passed: '검증 통과', failed: '검증 실패', not_run: '검증 미실행' }[status] || '검증 상태 미기록';
 
   return (
     <div className="lc-exec-report">
@@ -102,11 +103,9 @@ function ExecutionReportView({ report }) {
           <span className="lc-kpi">소요 <strong>{Number(report.duration_sec || 0).toFixed(1)}s</strong></span>
           <span className="lc-kpi">변경 파일 <strong>{files.length}개</strong></span>
           <span className="lc-kpi lc-kpi-diff"><em className="lc-add">+{totalAdded}</em> / <em className="lc-del">−{totalRemoved}</em></span>
-          {tests.length > 0 && (
-            <span className={`lc-kpi ${passedTests === tests.length ? 'ok' : 'fail'}`}>
-              검증 <strong>{passedTests}/{tests.length} 통과</strong>
-            </span>
-          )}
+          <span className={`lc-kpi ${status === 'passed' ? 'ok' : status === 'failed' ? 'fail' : ''}`}>
+            <strong>{verification}</strong>
+          </span>
         </div>
       </div>
 
@@ -167,12 +166,13 @@ function ExecutionReportView({ report }) {
 
       {tests.length > 0 && (
         <details className="lc-report-block" open>
-          <summary>테스트 · 정적 검사 결과 ({passedTests}/{tests.length} 통과)</summary>
+          <summary>검사 실행 이력 ({tests.length}건)</summary>
           <div className="lc-test-list">
             {tests.map((t, i) => (
               <details key={i} className={`lc-test-item ${t.passed ? 'passed' : 'failed'}`}>
                 <summary>
                   <span className={`lc-pill ${t.passed ? 'ok' : 'err'}`}>{t.passed ? '통과' : '실패'}</span>
+                  {t.kind && <span>{{ test: '테스트', build: '빌드', smoke: '동작 확인', static: '정적 검사' }[t.kind]}</span>}
                   <code>{t.command}</code>
                 </summary>
                 {t.output && <pre>{t.output}</pre>}

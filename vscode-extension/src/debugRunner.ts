@@ -1,3 +1,4 @@
+import { emptyTestRun } from './agentWorkflow';
 /**
  * 디버깅 강화: 자동 검사(CHECK) · 실행 오류 수집(PLAY) · 화면 캡처 분석.
  *
@@ -355,7 +356,7 @@ export async function runCheck(root: vscode.Uri, changed: string[] | null): Prom
 }
 
 // ---- PLAY ---------------------------------------------------------------------------------
-export interface PlayResult { text: string; screenshot?: Buffer; errors: number }
+export interface PlayResult { text: string; screenshot?: Buffer; errors: number; observed: boolean }
 
 interface Collected {
   title: string;
@@ -366,6 +367,7 @@ interface Collected {
   frames?: number;     // 게임 루프 프레임 수
   screenshot?: Buffer;
   notes: string[];
+  observed?: boolean;
 }
 
 const newCollected = (title: string): Collected => ({ title, started: [], errors: [], failed: [], console: [], notes: [] });
@@ -760,6 +762,7 @@ async function playPython(root: string, req: dk.PlayRequest, files: string[], c:
   if (fm) c.frames = Number(fm[1]);
   if (exists(shot)) c.screenshot = fs.readFileSync(shot);
   else if (!c.errors.length && /import pygame|from pygame/.test(readRel(root, entry) ?? '')) c.notes.push('pygame 화면을 캡처하지 못했습니다 (pygame.display.flip/update 가 한 번도 호출되지 않았을 수 있음)');
+  c.observed = (r.code === 0 || !r.exitedEarly) && c.frames !== 0;
   fs.rmSync(hookDir, { recursive: true, force: true });
 }
 
@@ -847,6 +850,7 @@ async function playFlutter(root: string, req: dk.PlayRequest, c: Collected, sign
       }
     },
   });
+  c.observed = r.ready;
   if (!r.ready) c.errors.push(`앱이 시작되지 않았습니다 (빌드 실패 가능):\n${dk.errorLines(r.out, 25).join('\n') || r.out.slice(-2500)}`);
   // 런타임 예외 블록(══╡ EXCEPTION CAUGHT … ════)과 E/flutter 줄
   for (const m of r.out.matchAll(/══╡ EXCEPTION CAUGHT[\s\S]*?(?=\n═{20,}|$)/g)) {
@@ -868,6 +872,8 @@ async function playGodot(root: string, req: dk.PlayRequest, c: Collected, signal
   if (req.target) args.push(req.target.startsWith('res://') ? req.target : `res://${req.target}`);
   c.started.push(`godot ${args.join(' ')} (화면 없이)`);
   const r = await longRun(bin, args, { cwd: root, seconds: seconds + 20, signal });
+  c.observed = r.code === 0;
+  if (!c.observed) c.errors.push(`Godot 실행이 정상 종료되지 않았습니다 (exit ${r.code})`);
   const blocks = [...r.out.matchAll(/(SCRIPT ERROR|Parse Error|ERROR|USER ERROR):[^\n]*(\n\s+at:[^\n]*)*/g)].map((m) => m[0]);
   c.errors.push(...[...new Set(blocks)].slice(0, 12));
   c.console.push(...r.out.split('\n').filter((l) => l.trim() && !/^Godot Engine v/.test(l)).slice(-30));
@@ -970,7 +976,8 @@ export async function runPlay(root: vscode.Uri, req: dk.PlayRequest, signal: Abo
     lines.push(`\n화면 분석 (${req.expect ? '기대: ' + req.expect : '실행 마지막 화면'}):\n${await inspectScreen(c.screenshot, req.expect, kind)}`);
   }
   if (c.notes.length) lines.push(`\n참고:\n${c.notes.map((n) => '- ' + n).join('\n')}`);
-  return { text: lines.join('\n'), screenshot: c.screenshot, errors: c.errors.length + c.failed.length };
+  const observed = !signal.aborted && (c.observed || !!c.screenshot);
+  return { text: lines.join('\n'), screenshot: c.screenshot, errors: c.errors.length + c.failed.length, observed };
 }
 
 // ---- 완료 전 빌드 확인 (Gradle · Maven · tsc) ---------------------------------------------------------
@@ -1071,6 +1078,7 @@ export async function runTests(rootUri: vscode.Uri, targets: string[], signal: A
   const out: string[] = [];
   let failed = 0;
   let ok = true;
+  const ran: string[] = [];
   for (const p of plans) {
     if (signal.aborted) break;
     const cwd = path.join(root, p.dir);
@@ -1086,12 +1094,14 @@ export async function runTests(rootUri: vscode.Uri, targets: string[], signal: A
         if (lines) progress(`🧪 테스트 실행 중: ${p.label} · ${lines}개 끝 · ${Math.round((Date.now() - t0) / 1000)}초`);
       },
     });
+    ran.push(p.label);
     if (r.timedOut) { out.push(`[TEST ${p.label}] 15분 안에 끝나지 않아 멈췄습니다 (무한 대기 테스트가 있는지 확인).`); ok = false; continue; }
     const sum = p.kind === 'flutter' || p.kind === 'dart' ? dev.parseDartJson(r.out, root) : dev.parseTestText(p.kind, r.out, r.code);
     if (p.kind === 'flutter' || p.kind === 'dart') {
       if (!sum.parsed) { sum.ok = r.code === 0; }
       else if (r.code !== 0 && sum.failed.length === 0) sum.ok = false;
     }
+    if (!sum.passed && emptyTestRun(r.out)) sum.ok = false;
     const tail = bc.failureTail(r.out.split('\n').filter((l) => !l.trim().startsWith('{')).join('\n'), 12);
     let text = dev.formatTestSummary(p.label, sum, tail) + ` (${Math.round((Date.now() - t0) / 1000)}초)`;
     if (!sum.ok) text += dev.installFailureHint(tail);
@@ -1099,7 +1109,7 @@ export async function runTests(rootUri: vscode.Uri, targets: string[], signal: A
     failed += sum.failed.length;
     ok &&= sum.ok;
   }
-  return { ok, failed, ran: plans.map((p) => p.label), text: out.join('\n\n') };
+  return { ok: ok && !signal.aborted && ran.length === plans.length, failed, ran, text: out.join('\n\n') };
 }
 
 // ---- 의존성 후속 작업 (pub get · build_runner) ---------------------------------------------------

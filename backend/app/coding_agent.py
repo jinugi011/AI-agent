@@ -17,7 +17,7 @@ from typing import Dict, List, Optional
 
 from . import llm_client
 from .config import settings
-from .harness import FILE_FORMAT_RULES, Harness, apply_changes, parse_file_blocks
+from .harness import FILE_FORMAT_RULES, Harness, apply_changes, parse_file_blocks, safe_path
 from .preferences import PreferenceStore
 from .profiles import get_profile
 from .repo_manager import RepoManager, run_git, slugify
@@ -37,7 +37,9 @@ class Job:
     iterations: int = 0
     logs: List[Dict] = field(default_factory=list)
     harness: Dict = field(default_factory=dict)
+    baseline_test: Dict = field(default_factory=dict)
     last_test: Dict = field(default_factory=dict)
+    regression_test: Dict = field(default_factory=dict)
     changed_files: List[str] = field(default_factory=list)
     commit: str = ""
     test_fixes: List[str] = field(default_factory=list)
@@ -152,7 +154,7 @@ class CodingAgent:
 ## 관련 파일 현재 내용
 {chr(10).join(file_blobs) or '(없음)'}"""
 
-    def _review_harness(self, job: Job, harness: Harness, profile, repo: Path, test_output: str) -> bool:
+    def _review_harness(self, job: Job, profile, repo: Path, test_output: str) -> bool:
         """정체 시 '테스트가 틀렸나, 구현이 틀렸나'만 묻는 집중 판정. 테스트를 고쳤으면 True."""
         self._log(job, "review", "같은 실패가 반복되어 하네스 테스트 자체를 검토합니다")
         tests = "\n".join(
@@ -190,9 +192,12 @@ If the implementation is wrong, answer only `VERDICT: implementation` and explai
         if not reasons or not fixes:
             self._log(job, "review", "판정: 구현 쪽 문제 → 계속 구현 수정")
             return False
-        apply_changes(repo, fixes, allowed_prefix=profile.harness_dir)
+        applied = apply_changes(repo, fixes, allowed_prefix=profile.harness_dir)
+        if not applied:
+            return False
         job.test_fixes += reasons
-        self._log(job, "test-fix", "하네스 테스트 수정: " + " / ".join(reasons))
+        self._log(job, "test-fix", "하네스 테스트 수정: " + " / ".join(reasons), files=applied,
+                  before=job.last_test)
         return True
 
     def _run(self, job: Job, max_iterations: int) -> None:
@@ -217,11 +222,17 @@ If the implementation is wrong, answer only `VERDICT: implementation` and explai
         self._save_raw(job, "00-harness", job.harness.pop("raw", ""))
         self._log(job, "harness", f"요구사항 {len(job.harness['requirements'])}개, 테스트 {len(job.harness['test_files'])}개 작성",
                   files=job.harness["test_files"])
-        test_files_text = "\n".join(
-            f"--- {p} ---\n{(repo / p).read_text(encoding='utf-8', errors='replace')}"
-            for p in (f[2:] for f in job.harness["test_files"])
-            if (repo / p).is_file()
-        )
+        test_files = sorted({str(safe_path(repo, f[2:]).relative_to(repo.resolve())) for f in job.harness["test_files"]})
+        if not test_files:
+            raise RuntimeError("이번 요구사항을 검증할 하네스 테스트 파일이 생성되지 않았습니다.")
+        job.baseline_test = harness.run(test_files=test_files)
+        baseline = job.baseline_test["outcome"]
+        baseline_label = {
+            "passed": "이미 통과", "failed": "테스트 실패 확인",
+            "no_tests": "실행된 테스트 없음", "execution_error": "실행·수집 오류",
+        }[baseline]
+        self._log(job, "baseline-test", f"구현 전: {baseline_label} ({job.baseline_test['command']})",
+                  output=job.baseline_test["output"])
 
         system = (
             f"You are an expert {profile.language} engineer working inside an existing git repository "
@@ -230,13 +241,21 @@ If the implementation is wrong, answer only `VERDICT: implementation` and explai
             "Do NOT modify the harness tests; fix the implementation instead. "
             "Before the files, write at most 5 short lines of plan.\n\n" + FILE_FORMAT_RULES
         )
-        base_user = f"""{context}
+        def implementation_context() -> str:
+            tests = "\n".join(
+                f"--- {p} ---\n{(repo / p).read_text(encoding='utf-8', errors='replace')}"
+                for p in test_files
+            )
+            return f"""{context}
 
 ## 요구사항 (하네스)
 {json.dumps(job.harness['requirements'], ensure_ascii=False, indent=1)}
 
 ## 하네스 테스트 (수정 금지)
-{test_files_text}
+{tests}
+
+## 구현 전 테스트 ({baseline_label})
+{job.baseline_test["output"][-3000:]}
 
 ## 작업
 {job.task}"""
@@ -245,10 +264,12 @@ If the implementation is wrong, answer only `VERDICT: implementation` and explai
         last_output = ""
         prev_failures: frozenset = frozenset()
         stall_reviewed = False
+        verified = False
+        harness_dir = safe_path(repo, profile.harness_dir)
         for i in range(1, max_iterations + 1):
             job.iterations = i
             self._log(job, "implement", f"[{i}/{max_iterations}] 구현 생성 중")
-            messages = [{"role": "system", "content": system}, {"role": "user", "content": base_user}]
+            messages = [{"role": "system", "content": system}, {"role": "user", "content": implementation_context()}]
             if feedback:
                 messages += [{"role": "assistant", "content": last_output}, {"role": "user", "content": feedback}]
             res = llm_client.chat(messages, max_tokens=8000, temperature=0.15)
@@ -256,37 +277,62 @@ If the implementation is wrong, answer only `VERDICT: implementation` and explai
             self._save_raw(job, f"{i:02d}-implement", res.text)
             # 하네스 테스트는 원칙적으로 수정 금지. 테스트 자체가 요구사항과 모순될 때만
             # 'TEST-FIX: 이유' 를 명시한 경우에 한해 허용하고, 이유를 로그·커밋에 남긴다.
-            fix_reasons = TEST_FIX_RE.findall(res.text) if i > 1 else []
-            in_harness = lambda c: c.path.strip().removeprefix("./").startswith(profile.harness_dir)
-            changes = [c for c in parse_file_blocks(res.text) if fix_reasons or not in_harness(c)]
+            fix_reasons = TEST_FIX_RE.findall(res.text) if job.last_test and not job.last_test["passed"] else []
+            changes = []
+            amended_tests = []
+            for change in parse_file_blocks(res.text):
+                if harness_dir in safe_path(repo, change.path).parents:
+                    if fix_reasons and change.content is not None:
+                        amended_tests.append(change.path)
+                    else:
+                        continue
+                changes.append(change)
             applied = apply_changes(repo, changes)
-            if fix_reasons and any(in_harness(c) for c in changes):
+            if amended_tests:
                 job.test_fixes += fix_reasons
-                self._log(job, "test-fix", "하네스 테스트 수정: " + " / ".join(fix_reasons))
+                self._log(job, "test-fix", "하네스 테스트 수정: " + " / ".join(fix_reasons),
+                          files=amended_tests, before=job.last_test)
             job.changed_files = sorted(set(job.changed_files) | {a[2:] for a in applied})
             self._log(job, "implement", f"파일 {len(applied)}개 반영 ({res.backend}, {res.tokens_per_second:.1f} tok/s)", files=applied)
-            if not applied:
+            if not applied and (job.changed_files or not job.baseline_test["passed"]):
                 feedback = "No files were produced. Output the implementation using the exact <<<FILE ... FILE>>> format."
                 continue
 
-            result = harness.run()
+            job.regression_test = {}
+            result = harness.run(test_files=test_files)
             job.last_test = result
             self._log(job, "test", f"{'통과' if result['passed'] else '실패'} ({result['command']}, {result['duration']}s)",
                       output=result["output"][-2500:])
-            if result["passed"]:
-                break
+            if amended_tests:
+                self._log(job, "test-fix-result", "하네스 테스트 수정 후 재실행", after=result, output=result["output"])
 
             # 같은 실패가 반복되면(정체) 구현이 아니라 테스트가 틀렸을 가능성을 별도 질문으로 판정한다.
-            failures = _failure_signature(result["output"])
+            failures = _failure_signature(result["output"]) if not result["passed"] else frozenset()
             if failures and failures == prev_failures and not stall_reviewed:
                 stall_reviewed = True
-                if self._review_harness(job, harness, profile, repo, result["output"]):
-                    result = harness.run()
+                if self._review_harness(job, profile, repo, result["output"]):
+                    result = harness.run(test_files=test_files)
                     job.last_test = result
-                    self._log(job, "test", f"{'통과' if result['passed'] else '실패'} (테스트 수정 후 재실행)",
-                              output=result["output"][-2500:])
-                    if result["passed"]:
-                        break
+                    self._log(job, "test-fix-result", "하네스 테스트 수정 후 재실행", after=result, output=result["output"])
+            if result["passed"]:
+                same_suite = (
+                    profile.harness_command == profile.full_test_command
+                    and profile.harness_dir not in profile.harness_command
+                    and profile.key != "godot"
+                )
+                regression = result if same_suite else harness.run(full=True)
+                job.regression_test = regression
+                self._log(job, "regression-test", f"{'통과' if regression['passed'] else '실패'} ({regression['command']})",
+                          output=regression["output"])
+                if regression["passed"]:
+                    verified = True
+                    break
+                prev_failures = frozenset()
+                feedback = (
+                    "The new harness passed, but the project regression suite failed. Fix the cause while preserving "
+                    f"existing behavior and test expectations. Regression output:\n{regression['output'][-5000:]}"
+                )
+                continue
             prev_failures = failures
             feedback = (
                 "The harness failed. Test output:\n"
@@ -297,7 +343,7 @@ If the implementation is wrong, answer only `VERDICT: implementation` and explai
                 "corrected test file. Never weaken a correct test. Output every changed file again in full."
             )
 
-        job.status = "passed" if job.last_test.get("passed") else "failed"
+        job.status = "passed" if verified else "failed"
         run_git(repo, "add", "-A")
         if run_git(repo, "status", "--porcelain", check=False):
             msg = f"agent: {job.task.strip().splitlines()[0][:72]}\n\nharness: {job.status} after {job.iterations} iteration(s)\njob: {job.id}"

@@ -115,6 +115,7 @@ def test_change_mode_doc_refs_and_detailed_execution_report(client):
         "steps": 4,
         "duration_sec": 12.5,
         "outcome": "완료",
+        "verification_status": "passed",
         "changed_files": [{
             "path": "src/order.py",
             "action": "modified",
@@ -123,7 +124,7 @@ def test_change_mode_doc_refs_and_detailed_execution_report(client):
             "diff": "--- a/src/order.py\n+++ b/src/order.py\n@@ -1,2 +1,4 @@\n-return True\n+if shipping:\n+    raise ValueError('배송 중')\n+return True",
             "content": "def cancel(shipping):\n    if shipping:\n        raise ValueError('배송 중')\n    return True\n",
         }],
-        "test_results": [{"command": "pytest -q", "passed": True, "output": "3 passed"}],
+        "test_results": [{"kind": "test", "command": "pytest -q", "passed": True, "output": "3 passed"}],
         "tool_logs": ["READ src/order.py", "EDIT src/order.py (+3 -1)", "RUN pytest -q -> exit 0"],
         "docs_used": [{"source": "docs/spec.md", "status": "loaded"}],
     }
@@ -133,5 +134,7 @@ def test_change_mode_doc_refs_and_detailed_execution_report(client):
     assert fetched["report"]["changed_files"][0]["path"] == "src/order.py"
     assert fetched["report"]["changed_files"][0]["added"] == 3
     assert fetched["report"]["test_results"][0]["passed"] is True
+    assert fetched["report"]["test_results"][0]["kind"] == "test"
+    assert fetched["report"]["verification_status"] == "passed"
     listed = client.get("/api/remote/work/tasks", params={"project": "shop"}).json()["tasks"]
     assert any(t["id"] == task["id"] for t in listed)

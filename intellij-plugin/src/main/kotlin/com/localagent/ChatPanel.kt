@@ -850,6 +850,7 @@ class ChatPanel(private val project: Project) : Disposable {
             "duration_sec" to (run?.durationSec ?: 0.0),
             "outcome" to (run?.outcome ?: "완료"),
             "changed_files" to changedFiles,
+            "verification_status" to (run?.verificationStatus ?: "not_run"),
             "test_results" to (run?.testResults ?: emptyList()),
             "tool_logs" to (run?.toolLogs ?: emptyList()),
             "docs_used" to docsUsed.take(30),

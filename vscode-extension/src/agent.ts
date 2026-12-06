@@ -2,15 +2,15 @@
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { candidatesText, confident, screenIdsIn, screenLabels } from './screenFind';
-import { AGENT_WORKFLOW_RULES, ApprovalKind, autoFixRequest, detectFeedbackRule, mergePreferencesText, requestGuidance, shouldAskApproval, rememberable, similar, verificationOutcome, announcesAction, wantsChange, unclosedBlock, markdownOnlyFiles, THOROUGH_GUIDE, blindEditMessage, newProblems, REFINE_SYSTEM, refineUserMessage, cleanRefined, noteFailure, needsTargetConfirm, targetConfirmDetail, targetDeniedMessage, SCREENSHOT_GUIDE } from './agentWorkflow';
+import { AGENT_WORKFLOW_RULES, ApprovalKind, autoFixRequest, detectFeedbackRule, mergePreferencesText, requestGuidance, shouldAskApproval, rememberable, similar, TurnVerification, VerificationResult, VerificationStatus, announcesAction, wantsChange, unclosedBlock, markdownOnlyFiles, THOROUGH_GUIDE, blindEditMessage, newProblems, REFINE_SYSTEM, refineUserMessage, cleanRefined, noteFailure, needsTargetConfirm, targetConfirmDetail, targetDeniedMessage, SCREENSHOT_GUIDE } from './agentWorkflow';
 import { folderTree, gitNow, gitStable } from './workspace';
 import { backend, ChatMessage, contextCharBudget, engine, isRemote, refreshServerTimeouts, retryableError, timeouts } from './clients';
 import { ensureRemoteIndex, remoteProjectName, syncPendingProjects } from './remoteIndex';
-import { describeCall, parseToolCalls, stripToolBlocks, ToolCall, TOOL_DOCS } from './protocol';
+import { describeCall, parseToolCalls, stripToolBlocks, ToolCall, toolDocs } from './protocol';
 import { DEBUG_RULES } from './debugkit';
 import { buildCheck, envSummary, runCheck, runDepsAction, runTests } from './debugRunner';
 import { depsFollowUp, relatedTests } from './devkit';
-import { RecoveryLedger } from './recovery';
+import { RecoveryLedger, findRepetition } from './recovery';
 import { dropStaleReads, historyChars, rebuildWithSummary, SUMMARY_PROMPT } from './compress';
 import * as fs from 'fs';
 import { Checkpoint, cleanRel, collectRelated, locateScreen, screenFileExists, executeTool, findUsages, loadLocalRules, OriginalContentProvider, preflightWrite, readText, resolveInRoot, saveLocalRule, ToolHost, UiEvent } from './tools';
@@ -88,28 +88,38 @@ const COMPACT_TARGET = 0.6;          // 넘치면 예산의 60% 까지 한 번�
 const MAX_IMAGES_PER_STEP = 4;       // 한 응답에서 그림은 최대 4장 (장당 10~40초 → 몇 분씩 멈춘 것처럼 보이지 않게)
 
 // 시스템 프롬프트는 대화 중 바뀌지 않는 내용만 담는다 → 엔진 KV 캐시 재사용으로 다음 요청이 빨라짐.
-// 자주 바뀌는 에디터 상태·관련 코드는 사용자 메시지에 붙인다(editorBlock).
-export function systemPrompt(ctx: any, repoInfo: string, tree: string, rootPath: string, gitInfo: string): string {
+// 프로젝트 성격(게임/앱/아트/MCP/원격 여부)에 맞는 도구·규칙만 조건부 주입해 프롬프트 잡음을 줄인다.
+export function systemPrompt(
+  ctx: any,
+  repoInfo: string,
+  tree: string,
+  rootPath: string,
+  gitInfo: string,
+  opts: { debug?: boolean; remote?: boolean } = {},
+): string {
+  const isGameOrApp = /\b(godot|unity|pygame|flutter|game|mobile|android|ios)\b/i.test(`${repoInfo} ${ctx?.repo?.profile ?? ''} ${ctx?.repo?.stack ?? ''}`);
+  const includeImage = Boolean(ctx?.art) || isGameOrApp;
+  const includePlay = Boolean(opts.debug) || isGameOrApp;
+  const includeMcp = Boolean(ctx?.mcp);
+  const docs = toolDocs({ includeImage, includePlay, includeMcp, isRemote: opts.remote ?? isRemote() });
+  const imageRules = includeImage
+    ? `\n- 프로젝트에 필요한 그림(캐릭터·배경·아이콘·UI)은 기본적으로 IMAGE 로 생성한다. 인터넷 이미지가 필요하면 WEB image: → DOWNLOAD 한다.\n- 이미 있는 그림은 다시 만들지 않는다 (LIST 로 먼저 확인). 한 응답에 IMAGE 는 최대 4개, kind 와 영어 prompt 를 구체적으로 쓴다.`
+    : '';
   return `당신은 "Yang Coding" — 사용자의 VS Code 안에서 동작하는 로컬 코딩 에이전트입니다 (Claude Code 와 유사). 이름을 물으면 Yang Coding 이라고 답한다.
 사용자 PC 운영체제: ${process.platform === 'win32' ? 'Windows (RUN 은 PowerShell 로 실행됨: rm/mv 대신 DELETE/MOVE 도구, 경로 구분은 / 로 써도 됨)' : process.platform === 'darwin' ? 'macOS' : 'Linux'}
 사용자의 자연어 요청을 이해해 코드를 읽고, 수정하고, 명령을 실행해 작업을 끝까지 완료합니다.
 
 ## 일하는 방식
-- 추측하지 말고 먼저 READ/GREP/SEARCH 로 확인한 뒤 수정한다.
+- 추측하지 말고 먼저 FIND/SYMBOL/OUTLINE/GREP/READ 로 확인한 뒤 수정한다.
 - 기존 코드의 스타일·구조·네이밍을 그대로 따른다. 아래 선호/제약은 반드시 지킨다.
 - 파일을 고치면 [자동 검사] 결과(문법·타입·IDE 오류·리소스 경로)가 도구 결과에 붙는다. 오류가 있으면 먼저 고친다.
-- 수정 후에는 RUN(테스트·빌드) 또는 PLAY(게임·앱 실행)로 실제 동작을 확인한다. 확인하지 못했으면 그 사실을 답변에 적는다.
+- 수정 후에는 TEST/RUN(테스트·빌드)${includePlay ? ' 또는 PLAY(게임·앱 실행)' : ''}로 실제 동작을 확인한다. 확인하지 못했으면 그 사실을 답변에 적는다.
 - 사용자가 지정한 함수 이름·시그니처·동작은 절대 바꾸지 않는다 (예: total(prices) 를 total() 로 바꾸지 말 것).
-- 테스트가 실패하면 테스트를 구현에 맞추지 말고, 요구사항에 맞게 구현을 고친다. 테스트 자체가 요구사항과
-  모순될 때만 테스트를 고치고, 그 이유를 답변에 명시한다. 테스트를 약화시켜 통과시키는 것은 금지.
+- 테스트가 실패하면 테스트를 구현에 맞추지 말고, 요구사항에 맞게 구현을 고친다. 테스트 자체가 요구사항과 모순될 때만 테스트를 고치고 이유를 명시한다.
 - 완료라고 말하기 전에 사용자 요청을 항목별로 다시 대조하고, 빠진 것이 있으면 계속 작업한다.
 - 큰 기능(여러 파일, 명확한 요구사항)은 HARNESS 로 테스트 우선 구현을 수행해도 된다.
 - 사용자가 "기억해", "앞으로는", "항상", "제약사항" 등으로 스타일/선호/제약을 알려주거나 잘못된 점·실수를 지적하면 즉시 REMEMBER (constraint 또는 mistake, 프로젝트 범위)로 영구 저장해 세션이 끊겨도 같은 실수를 반복하지 않는다.
-- 사용자가 모델 다운로드/교체/엔진 관련 요청을 하면 MODEL 도구를 쓴다.
-- 프로젝트에 필요한 그림(캐릭터·배경·아이콘·UI)은 기본적으로 IMAGE 로 생성한다. 사용자가 인터넷 이미지·실제 사진을 원하면 WEB image: 로 자유 라이선스 이미지를 찾아 DOWNLOAD 한다.
-- 모르는 라이브러리 사용법·오류 메시지·최신 정보가 필요하면 추측하지 말고 WEB → FETCH (또는 MCP 문서 도구)로 확인한다. prompt 는 영어로 쓴다. 생성한 경로를 코드에서 정확히 불러온다.
-- 이미 있는 그림은 다시 만들지 않는다 (LIST 로 먼저 확인). 한 응답에 IMAGE 는 최대 4개, 꼭 필요한 그림만.
-- IMAGE 에는 kind 를 꼭 쓰고, prompt 는 프로젝트 아트 컨셉·캐릭터 설명에 맞춰 무엇을 그릴지 구체적으로 쓴다.
+- 모르는 라이브러리 사용법·오류 메시지·최신 정보가 필요하면 추측하지 말고 WEB → FETCH${includeMcp ? ' (또는 MCP 문서 도구)' : ''}로 확인한다.${imageRules}
 - 답변은 사용자의 언어(기본 한국어)로 간결하게. 완료 후에는 무엇을 바꿨는지 1~3줄로 요약한다.
 - 도구 결과를 기다려야 하면 그 응답에서는 도구 블록까지만 쓰고 멈춘다. 파일을 READ 하기 전에는 EDIT 하지 않는다.
 
@@ -126,19 +136,12 @@ export function systemPrompt(ctx: any, repoInfo: string, tree: string, rootPath:
 - EDIT 가 실패하면 결과에 보여 준 실제 원문(줄 번호 부분)으로 SEARCH 를 고쳐 다시 EDIT 한다. 실패했다고 FILE 로 갈아엎지 않는다.
 
 ## 작업 폴더 · 권한
-- 모든 도구(READ/LIST/GREP/FILE/EDIT/RUN/DELETE/MOVE/MKDIR/CHECK/PLAY)는 사용자 PC 의 작업 폴더에서 직접 실행된다.
-  서버(맥)는 이 폴더를 직접 보지 못하므로, 작업 폴더나 그 하위 폴더를 CONNECT 하지 않는다 (이미 연결·색인되어 있음).
-- 파일·폴더의 생성·삭제·이동 권한이 있다. 사용자가 요청하면 망설이지 말고 DELETE / MOVE / MKDIR 를 쓴다
-  (실행 전에 사용자 승인 창이 뜬다). "권한이 없다", "직접 지워 달라"고 답하지 않는다.
-- git 은 사용자 PC 에서 RUN git … 으로 실행한다. status·log·diff·branch·show 같은 조회는 승인 없이 바로 실행된다.
-  커밋·푸시·브랜치 변경은 사용자가 요청할 때만 한다.
-- 폴더 내용은 LIST 폴더경로 (예: LIST lib/screens) 로, 파일 찾기는 LIST 글롭 (예: LIST **/*.dart) 로 본다.
+- 모든 도구는 사용자 PC 의 작업 폴더에서 직접 실행된다. 파일 삭제·이동·폴더 생성은 DELETE / MOVE / MKDIR 를 쓴다.
+- git 은 RUN git … 으로 실행한다 (조회 명령은 승인 없이 실행 · 커밋/푸시/브랜치 변경은 요청 시에만).
 
-${AGENT_WORKFLOW_RULES}
+${AGENT_WORKFLOW_RULES}${includePlay ? `\n\n${DEBUG_RULES}` : ''}
 
-${DEBUG_RULES}
-
-${TOOL_DOCS}
+${docs}
 
 ## 레포
 ${repoInfo}
@@ -205,7 +208,8 @@ export class AgentSession {
     durationSec: number;
     outcome: string;
     toolLogs: string[];
-    testResults: { command: string; passed: boolean; output: string }[];
+    testResults: VerificationResult[];
+    verificationStatus: VerificationStatus;
   };
   directionState: {
     mode: string;
@@ -463,7 +467,7 @@ export class AgentSession {
     let outcome = '완료';
     let finalText = '';
     const toolLogs: string[] = [];
-    const testResults: { command: string; passed: boolean; output: string }[] = [];
+    const verification = new TurnVerification();
     const failures: string[] = []; // 이번 작업의 실패 신호 → 끝나면 서버가 재발 방지 교훈으로 정리
     this.lastRun = undefined;
     this.log.show();
@@ -635,6 +639,7 @@ export class AgentSession {
       this.recentRequests = [...this.recentRequests, userText.slice(0, 300)].slice(-5);
       // 참고 자료를 먼저, 실제 요청을 맨 끝에 둔다: 로컬 모델은 마지막에 읽은 내용을 가장 잘 따른다.
       // (요청이 앞에 있고 뒤에 작업 기록·git 변경 파일이 길게 붙으면, 시키지 않은 이전 작업을 이어서 하는 일이 있었다)
+      const repoMapText = String(ctx?.repo_map ?? '').trim();
       const prefs = mergePreferencesText(String(ctx?.preferences ?? '').trim(), localRules);
       this.history.push({
         role: 'user',
@@ -642,6 +647,7 @@ export class AgentSession {
           (isNewChat && ctx?.worklog ? `\n\n(이 프로젝트의 최근 작업 기록 — 이전 대화에서 한 일. 사용자가 이어서 하라고 할 때만 참고)\n${ctx.worklog}` : '') +
           (pastAtts ? `\n\n(참고: 이전에 첨부한 자료 중 관련 부분)\n${pastAtts}` : '') +
           (envBlock ? `\n\n${envBlock}` : '') +
+          (repoMapText ? `\n\n(참고: 코드 연결 맵 — 화면·스타일·API·Controller·Mapper 경로)\n${repoMapText}` : '') +
           (related ? `\n\n(참고: 검색으로 찾은 관련 코드 — 맞는 파일인지 READ 로 확인 후 사용)\n${related}` : '') +
           (prefs ? `\n\n(사용자 선호·제약·반복 금지 교훈 — 항상 준수)\n${prefs}` : '') +
           attachmentBlock(attachments, attPaths) +
@@ -657,7 +663,7 @@ export class AgentSession {
       });
       this.turnRequest = this.history[this.history.length - 1];
       // 같은 대화에서 시스템 프롬프트가 그대로면 엔진이 앞부분을 재사용한다
-      const system = systemPrompt(ctx, repoInfo, tree, root.fsPath, gitInfo);
+      const system = systemPrompt(ctx, repoInfo, tree, root.fsPath, gitInfo, { debug: !!opts.debug, remote: isRemote() });
       this.lastSystem = system;
       this.ledger = new RecoveryLedger();
       const prefCount = (ctx?.preferences ?? '').split('\n').filter(Boolean).length;
@@ -668,7 +674,7 @@ export class AgentSession {
       let stepSignal: AbortSignal = abort.signal; // 지금 단계의 신호 (끼어들기 · 중단)
       let interrupted = '';                        // 끼어들기로 끊은 것 (다음 지시에 표시)
       const host: ToolHost = {
-        root, repoName: this.repoName, get signal() { return stepSignal; }, checkpoint,
+        root, repoName: this.repoName, get signal() { return stepSignal; }, checkpoint, verification,
         approve: (k, t, d) => this.approve(k, t, d),
         emit: (ev) => {
           // 하네스 등 오래 걸리는 도구의 진행 상황을 콘솔에도 표시
@@ -706,7 +712,7 @@ export class AgentSession {
       const autoCheck = !opts.ask && (repair || creating || cfg.get<boolean>('autoCheck', true));
       const verify = cfg.get<boolean>('verifyBeforeFinish', false) || !!opts.harness || repair || creating; // 기본 끔: 매 턴 모델 호출이 한 번 더 늘어 느려짐 (/debug 에서는 항상 켬)
       // 완료 관문 상태: 남은 오류 · 실행 확인 여부 · 같은 독촉을 반복하지 않기 위한 횟수
-      const gate = { errors: 0, errorText: '', ran: false, codeChanged: false, edited: false, wants: false, request: '', impact: new Map<string, string[]>(), thorough, baseline, nudges: { errors: 0, markers: 0, verify: 0, intent: 0, change: 0, impact: 0, project: 0, build: 0, test: 0, recover: 0 }, buildSig: '', buildErrors: 0, testSig: '' };
+      const gate = { errors: 0, errorText: '', verification, codeChanged: false, edited: false, wants: false, request: '', impact: new Map<string, string[]>(), thorough, baseline, nudges: { errors: 0, markers: 0, verify: 0, intent: 0, change: 0, impact: 0, project: 0, build: 0, test: 0, recover: 0, review: 0 }, buildSig: '', buildErrors: 0, testSig: '' };
       const touched = new Set<string>(); // 이번 요청에서 READ·수정한 파일
       const impactFiles = new Set<string>(); // 다음 자동 검사에 함께 넣을 사용처 파일
       // 생각(계획): 요청 첫 단계 · 파일 읽은 직후 첫 수정 직전 · 실패 직후에 계획하게 한다
@@ -797,18 +803,25 @@ export class AgentSession {
         const showProgress = () => this.emit({ type: 'assistant-progress', id, text: progressText(prog) });
         showProgress();
         const progTimer = setInterval(showProgress, 1000);
+        // 한 응답 안에서 같은 문장을 되풀이하면(퇴화 루프) 그 자리에서 끊는다
+        const repCtl = new AbortController();
+        let repeatCut = -1;
         try {
         for (let attempt = 0; !gen; attempt++) {
           try {
             gen = await engine.stream(
           messages,
-          { maxTokens: maxTok, temperature, signal: stepSignal,
+          { maxTokens: maxTok, temperature, signal: AbortSignal.any([stepSignal, repCtl.signal]),
             // 반복 루프에 빠졌으면 이번 단계만 반복 벌점
             ...(loopHits ? { presencePenalty: 0.8 } : {}),
             // 첫 단계: 요청을 대상·결과·완료 조건으로 정리하고 계획 · 실패 직후: 원인을 다시 생각 (실패 때는 짧게)
             ...(think ? { think: true, thinkBudget: step === 0 ? thinkBudget : Math.min(800, thinkBudget) } : { think: false }) },
           (tok) => {
             raw += tok;
+            if (repeatCut < 0 && /[\n.!?。]/.test(tok)) {
+              const cut = findRepetition(raw);
+              if (cut > 0) { repeatCut = cut; repCtl.abort(); return; }
+            }
             if (prog.phase !== 'answer') { const prev = prog.phase; applyToken(prog, tok); const l = phaseLog(prev, prog); if (l) this.log.line(l, 'info'); } else applyToken(prog, tok);
             this.log.raw(tok);
             const shown = stripToolBlocks(raw);
@@ -826,6 +839,12 @@ export class AgentSession {
           },
             );
           } catch (e: any) {
+            if (repeatCut > 0 && !stepSignal.aborted) {
+              gen = { text: raw.slice(0, repeatCut) };
+              this.emit({ type: 'assistant-delta', id, text: stripToolBlocks(gen.text) });
+              this.log.line(`\n[반복 감지] 응답 안에서 같은 문장을 되풀이해 ${raw.length.toLocaleString()}자 중 ${repeatCut.toLocaleString()}자에서 끊었습니다`, 'info');
+              break;
+            }
             if (stepCtl.signal.aborted && !abort.signal.aborted) break; // 끼어들기 → 이 응답은 버리고 다음 단계에서 반영
             if (abort.signal.aborted || attempt >= tmo.retries || !retryableError(e)) {
               if (!abort.signal.aborted && retryableError(e)) {
@@ -873,6 +892,19 @@ export class AgentSession {
           }
           this.history.push({ role: 'user', content: '[반복 경고] 방금 응답이 이전 응답과 같습니다. 같은 도구 호출은 같은 결과를 냅니다. ' +
             '위 도구 결과(특히 오류·실패 메시지)를 다시 읽고 원인을 한 줄로 말한 뒤, 다른 방법으로 진행하세요 (예: 파일을 다시 READ 해 실제 원문으로 EDIT, 다른 파일 확인).' });
+          lastFailed = true;
+          continue;
+        }
+        if (repeatCut > 0 && !/<<<[A-Z]/.test(text)) {
+          loopHits++;
+          temperature = Math.min(1.0, baseTemp + 0.2 * loopHits);
+          if (loopHits >= 3) {
+            finalText = '모델이 같은 문장을 반복해서 멈췄습니다. "계속"이라고 입력하면 이어서 진행합니다.';
+            this.emit({ type: 'notice', level: 'warn', text: finalText });
+            break;
+          }
+          this.history.push({ role: 'user', content: '[반복 경고] 방금 같은 문장을 계속 되풀이해서 응답을 끊었습니다. 계획을 다시 말하지 말고, ' +
+            '지금 필요한 도구 호출 하나로 바로 시작하세요 (예: 읽으려던 파일이면 <<<READ 경로>>>, 경로를 모르면 <<<FIND 이름>>>).' });
           lastFailed = true;
           continue;
         }
@@ -1055,21 +1087,16 @@ export class AgentSession {
           results.push(result);
           if (related) results.push(related);
           if (impact) { results.push(impact); noteFailure(failures, '영향 범위(다른 파일이 쓰는 정의를 바꿈)', impact.split('\n').slice(1).join('\n')); }
+          if (call.kind === 'check' && result.startsWith('[CHECK]')) {
+            gate.errors = Number(/오류 (\d+)개/.exec(result)?.[1] ?? 0);
+            gate.errorText = gate.errors ? result : '';
+            if (gate.errors) noteFailure(failures, 'CHECK 오류', result);
+          }
           const firstLine = result.split('\n')[0] ?? '';
           const failed = /오류\]|실패|거부|exit code [1-9]/.test(firstLine);
           if (toolLogs.length < 120) toolLogs.push(`${describeCall(call)} → ${firstLine.slice(0, 180)}`);
-          if (call.kind === 'run') {
-            const verified = verificationOutcome(call.command, result);
-            if (verified === false) noteFailure(failures, `실행 실패 (${call.command.slice(0, 80)})`, result.split('\n').filter((l) => /error|오류|fail|exception/i.test(l)).slice(0, 4).join('\n') || firstLine);
-            if (verified !== undefined && testResults.length < 30) {
-              testResults.push({ command: call.command, passed: verified, output: result.slice(0, 4000) });
-            }
-          } else if (call.kind === 'check' && testResults.length < 30) {
-            const errs = Number(/오류 (\d+)개/.exec(result)?.[1] ?? 0);
-            testResults.push({ command: 'CHECK (정적 검사)', passed: errs === 0, output: result.slice(0, 4000) });
-          } else if (call.kind === 'play' && testResults.length < 30) {
-            const ok = !/거부|실패|오류\]|오류 [1-9]|찾지 못|실행하지|없습니다|not found|unavailable/.test(result);
-            testResults.push({ command: describeCall(call), passed: ok, output: result.slice(0, 4000) });
+          if (call.kind === 'run' && failed) {
+            noteFailure(failures, `실행 실패 (${call.command.slice(0, 80)})`, result.split('\n').filter((l) => /error|오류|fail|exception/i.test(l)).slice(0, 4).join('\n') || firstLine);
           }
           this.log.line(`${indent(result, call.kind === 'read' ? 3 : 40)}\n    (${((Date.now() - t0) / 1000).toFixed(1)}s)`, failed ? 'error' : 'result');
         }
@@ -1084,17 +1111,6 @@ export class AgentSession {
         if (imgDeferred) {
           results.push(`(주의: 그림은 한 번에 최대 ${MAX_IMAGES_PER_STEP}장만 만듭니다. 남은 IMAGE ${imgDeferred}개는 실행하지 않았습니다. 필요한 것만 다음 응답에서 다시 요청하세요.)`);
         }
-        // 실행으로 확인했는지 · CHECK 결과 기록
-        calls.forEach((c, i) => {
-          if (c.kind === 'write' || c.kind === 'edit') gate.ran = false;
-          if (c.kind === 'run') { const verified = verificationOutcome(c.command, results[i] ?? ''); if (verified !== undefined) gate.ran = verified; }
-          if ((c.kind === 'play' || c.kind === 'harness') && !/거부|실패|오류\]|오류 [1-9]|찾지 못|실행하지|없습니다|not found|unavailable/.test(results[i] ?? '')) gate.ran = true;
-          if (c.kind === 'check') {
-            gate.errors = Number(/오류 (\d+)개/.exec(results[i] ?? '')?.[1] ?? 0);
-            gate.errorText = gate.errors ? results[i] : '';
-            if (gate.errors) noteFailure(failures, 'CHECK 오류', results[i]);
-          }
-        });
         // 막힘 대응: 같은 실패가 반복되면 원인 파악 → 다른 방법 → 다시 확인 순서로 진행하게 한다
         const recov = calls.map((c, i) => this.ledger.observe(c.kind, attemptTarget(c), results[i] ?? '', steps)).filter(Boolean);
         if (recov.length) {
@@ -1118,6 +1134,7 @@ export class AgentSession {
             }
             this.emit({ type: 'tool', id: tid, title: `Run: ${label}`, status: 'running', detail: a.why });
             const t0 = Date.now();
+            verification.changed();
             const r = await runDepsAction(root, a, abort.signal);
             this.emit({ type: 'tool', id: tid, title: `Run: ${label}`, status: r.ok ? 'done' : 'error', detail: r.text.slice(0, 3000) });
             this.log.line(`[자동 후속 작업] ${r.text.split('\n')[0]} (${((Date.now() - t0) / 1000).toFixed(0)}s)`, r.ok ? 'result' : 'error');
@@ -1133,6 +1150,7 @@ export class AgentSession {
             const deps = [...impactFiles].filter((f) => !changed.includes(f) && /\.(py|m?jsx?|cjs|tsx?|dart|gd|cs|kt|java|rs|go|vue|svelte)$/i.test(f)).slice(0, 15);
             impactFiles.clear();
             const rep = await runCheck(root, [...changed, ...deps]).catch((e) => ({ errors: 0, warnings: 0, problems: [], text: `[자동 검사] 실패: ${e.message}` }));
+            if (rep.errors) verification.record('static', 'CHECK', false, rep.text);
             gate.errors = rep.errors;
             gate.errorText = rep.errors ? rep.text : '';
             results.push(rep.text);
@@ -1177,7 +1195,12 @@ export class AgentSession {
       this.directionState.filesRead = [...checkpoint.readPaths].slice(0, 20);
       this.directionState.filesEdited = [...checkpoint.originals.keys()].map((f) => vscode.workspace.asRelativePath(f, false).split('\\').join('/')).slice(0, 20);
       const durationSec = Math.round(((Date.now() - started) / 1000) * 10) / 10;
-      this.lastRun = { summary: finalText, steps, durationSec, outcome, toolLogs, testResults };
+      const verificationStatus = verification.status;
+      this.lastRun = { summary: finalText, steps, durationSec, outcome, toolLogs, testResults: verification.history, verificationStatus };
+      if (verification.hasChanges || verification.history.length) {
+        const label = { passed: '검증 통과', failed: '검증 실패', not_run: '검증 미실행' }[verificationStatus];
+        this.emit({ type: 'notice', level: verificationStatus === 'passed' ? 'info' : 'warn', text: label });
+      }
       this.log.line(`━━━━━━━━ ${outcome} · ${steps}단계 · 변경 파일 ${checkpoint.originals.size}개 · ${durationSec.toFixed(1)}s ━━━━━━━━\n`, outcome === '오류' ? 'error' : 'head');
       this.abort = undefined;
       this.stepAbort = undefined;
@@ -1226,10 +1249,10 @@ export class AgentSession {
    * 완료 관문: 모델이 끝내려 할 때 남은 오류·임시 로그·미검증을 확인해 한 번 더 일하게 한다.
    * 같은 독촉은 정해진 횟수까지만 (무한 반복 방지). 돌려줄 말이 없으면 '' → 정상 종료.
    */
-  private async finishGate(root: vscode.Uri, checkpoint: Checkpoint, gate: { errors: number; errorText: string; ran: boolean; codeChanged: boolean;
+  private async finishGate(root: vscode.Uri, checkpoint: Checkpoint, gate: { errors: number; errorText: string; verification: TurnVerification; codeChanged: boolean;
     edited: boolean; wants: boolean; request: string;
     impact: Map<string, string[]>; thorough: boolean; baseline: string[]; buildSig: string; buildErrors: number; testSig: string;
-    nudges: { errors: number; markers: number; verify: number; intent: number; change: number; impact: number; project: number; build: number; test: number; recover: number } }, verify: boolean, debug: boolean): Promise<string> {
+    nudges: { errors: number; markers: number; verify: number; intent: number; change: number; impact: number; project: number; build: number; test: number; recover: number; review: number } }, verify: boolean, debug: boolean): Promise<string> {
     if (gate.impact.size && gate.nudges.impact < (gate.thorough ? 2 : 1)) {
       gate.nudges.impact++;
       const list = [...gate.impact.entries()].slice(0, 12).map(([f, n]) => `- ${f} (${n.join(', ')})`).join('\n');
@@ -1248,6 +1271,9 @@ export class AgentSession {
           const t0 = Date.now();
           const rep = await buildCheck(root, changed, this.abort?.signal ?? new AbortController().signal, (m) => this.emit({ type: 'notice', level: 'info', text: m }));
           this.log.line(`${rep.text.split('\n')[0] || '[빌드 확인] 해당 빌드 없음'} (${((Date.now() - t0) / 1000).toFixed(0)}s)`, rep.errors.length ? 'error' : 'result');
+          if (!this.abort?.signal.aborted && rep.ran.length) {
+            gate.verification.record('build', '자동 빌드', !rep.errors.length && !rep.other && !rep.note, rep.text);
+          }
           gate.buildErrors = rep.errors.length;
           const rvB = this.ledger.observe('build', '빌드 확인', rep.errors.length ? `[빌드] 컴파일 오류 ${rep.errors.length}개\n${rep.text}` : '[빌드] 통과', this.directionState.step);
           if (rep.errors.length) {
@@ -1276,8 +1302,10 @@ export class AgentSession {
           this.emit({ type: 'tool', id: tid, title: `Test (관련 테스트 ${tests.length}개) — ${rep.ok ? '통과' : `실패 ${rep.failed}`}`, status: rep.ok ? 'done' : 'error', detail: rep.text.slice(0, 4000) });
           this.log.line(`[관련 테스트] ${rep.text.split('\n')[0]} (${((Date.now() - t0) / 1000).toFixed(0)}s)`, rep.ok ? 'result' : 'error');
           const rvT = this.ledger.observe('test', tests.join(' '), rep.text, this.directionState.step);
-          if (rep.ok) gate.ran = true;
-          else {
+          if (!this.abort?.signal.aborted && rep.ran.length) {
+            gate.verification.record('test', '관련 테스트', rep.ok, rep.text);
+          }
+          if (!rep.ok) {
             gate.nudges.test++;
             if (rvT) return `[관련 테스트 — 끝내기 전 자동 실행]\n${rep.text}\n\n${rvT}`;
             return `[관련 테스트 — 끝내기 전 자동 실행]\n${rep.text}\n→ 이번 수정 때문에 실패했다면 코드를 고치세요. 요구사항이 바뀌어 테스트가 낡은 것이라면 그 근거를 한 줄로 말하고 테스트를 고치세요. ` +
@@ -1335,9 +1363,9 @@ export class AgentSession {
         return `[완료 관문] 임시 디버그 로그(YANG-DEBUG)가 남아 있습니다. 모두 지운 뒤 끝내세요:\n${left.slice(0, 15).join('\n')}`;
       }
     }
-    if ((verify || debug) && gate.codeChanged && !gate.ran && gate.nudges.verify < 1) {
+    if ((verify || debug) && gate.verification.hasChanges && gate.verification.status !== 'passed' && gate.nudges.verify < 1) {
       gate.nudges.verify++;
-      return '[완료 관문] 코드를 바꿨지만 실행으로 확인하지 않았습니다. 테스트가 있으면 RUN, 게임·앱이면 PLAY 로 실제 동작을 확인하세요. ' +
+      return '[완료 관문] 마지막 코드 변경 이후 동작 검증이 빠졌거나 실패했습니다. TEST 또는 대상 테스트 명령을 실행하고, 게임·앱은 PLAY 로 실제 동작을 확인하세요. ' +
         '실행할 수 없는 상황이면(필요한 도구·기기 없음 등) 그 이유를 한 줄로 말하고 끝내세요.';
     }
     // 해결 안 된 실패: 마지막 시도가 실패로 끝난 명령·테스트·빌드가 있으면 한 번 더 (다른 방법) 또는 막힌 이유 보고
@@ -1348,7 +1376,64 @@ export class AgentSession {
         '원인을 파악해 다른 방법으로 해결한 뒤 같은 확인을 다시 실행하세요. 요청과 무관하거나 정말 해결할 수 없으면(도구·권한·네트워크 등) ' +
         '시도한 방법 · 남은 원인 · 사용자가 해야 할 일을 정리해 보고하고 끝내세요.';
     }
+    // 독립 Diff 자체 리뷰: 대화 이력 오염 없이 (원래 요청 + 최종 변경 diff)만 1회 대조해 누락·결함 점검
+    if (gate.thorough && gate.codeChanged && gate.errors === 0 && gate.buildErrors === 0 && gate.nudges.review < 1 && checkpoint.originals.size > 0 && !this.abort?.signal.aborted) {
+      gate.nudges.review++;
+      const reviewNote = await this.selfReviewDiff(root, checkpoint, gate.request).catch(() => '');
+      if (reviewNote) {
+        this.log.line(`[자체 코드 리뷰] 보완 지적:\n${indent(reviewNote, 12)}`, 'info');
+        return `[자체 코드 리뷰 지적] 끝내기 전에 아래 결함을 확인하세요:\n${reviewNote}\n실제 결함이면 해당 파일을 READ/EDIT 로 고치고, 의도된 변경이면 이유를 한 줄로 답하고 끝내세요.`;
+      }
+    }
     return '';
+  }
+
+  /** 변경 diff + 원래 요청만으로 독립 자체 리뷰를 1회 수행 (문제 없으면 '') */
+  private async selfReviewDiff(root: vscode.Uri, checkpoint: Checkpoint, request: string): Promise<string> {
+    const diffs: string[] = [];
+    let totalChars = 0;
+    for (const [fsPath, before] of checkpoint.originals) {
+      if (checkpoint.binaries.has(fsPath) || totalChars >= 5500) continue;
+      const rel = vscode.workspace.asRelativePath(fsPath, false).split('\\').join('/');
+      const after = (await readText(vscode.Uri.file(fsPath)).catch(() => null)) ?? '';
+      const a = (before ?? '').replace(/\r\n/g, '\n').split('\n');
+      const b = after.replace(/\r\n/g, '\n').split('\n');
+      const aSet = new Set(a);
+      const bSet = new Set(b);
+      const removed = a.filter((l) => l.trim() && !bSet.has(l)).slice(0, 30).map((l) => `- ${l}`);
+      const added = b.filter((l) => l.trim() && !aSet.has(l)).slice(0, 40).map((l) => `+ ${l}`);
+      if (!removed.length && !added.length) continue;
+      const chunk = `### ${rel}${before === null ? ' (신규)' : ''}\n${[...removed, ...added].join('\n')}`.slice(0, 1800);
+      diffs.push(chunk);
+      totalChars += chunk.length;
+    }
+    if (!diffs.length || totalChars < 60) return '';
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 35_000);
+    const onAbort = () => ctrl.abort();
+    this.abort?.signal.addEventListener('abort', onAbort, { once: true });
+    try {
+      const { text } = await engine.stream(
+        [
+          {
+            role: 'system',
+            content: '너는 엄격한 시니어 코드 리뷰어다. 사용자 요청과 변경된 diff 만 보고 명백한 결함만 짚는다. 사소한 스타일 의견·취향·리팩터링 제안은 절대 하지 않는다. 문제가 없으면 정확히 OK 한 단어만 출력한다. 명백한 결함(요청 항목 누락, 기존 기능 훼손, 오타/잘못된 식별자·경로, 스타일 오버라이드 충돌, 명백한 버그)이 있을 때만 번호 목록으로 최대 3개 간결하게 한국어로 적는다.',
+          },
+          { role: 'user', content: `## 사용자 요청\n${request}\n\n## 변경 내용 (diff)\n${diffs.join('\n\n')}` },
+        ],
+        { maxTokens: 320, temperature: 0.1, signal: ctrl.signal, think: false },
+        () => undefined,
+      );
+      const clean = text.replace(/<think>[\s\S]*?<\/think>/g, '').trim();
+      if (!clean || /^OK\b/i.test(clean)) {
+        this.log.line('[자체 코드 리뷰] 통과 ✓', 'result');
+        return '';
+      }
+      return clean.slice(0, 1200);
+    } finally {
+      clearTimeout(timer);
+      this.abort?.signal.removeEventListener('abort', onAbort);
+    }
   }
 
   /** 엔진이 꺼져 있을 때: 모델 다운로드/시작 같은 설정 요청은 규칙 기반으로 처리한다. */

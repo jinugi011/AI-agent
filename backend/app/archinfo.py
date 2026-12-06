@@ -49,6 +49,17 @@ FLUTTER_LAYERS: List[Tuple[str, str]] = [
     ("di", r"(injection|locator|di|dependencies)\w*\.dart$|/(di|injection)/"),
     ("theme", r"(theme|colors|styles|constants)\w*\.dart$|/(theme|constants|config)/"),
 ]
+REACT_LAYERS: List[Tuple[str, str]] = [
+    ("fe-test", r"(^|/)(tests?|__tests__|spec)/|\.(test|spec)\.(ts|tsx|js|jsx)$"),
+    ("fe-routes", r"(^|/)routes?(/|\.)|router\w*\.(ts|tsx|js|jsx)$"),
+    ("fe-views", r"/(views|pages|screens)/.*\.(tsx|jsx|vue|svelte)$"),
+    ("fe-components", r"/(components?|widgets?)/.*\.(tsx|jsx|vue|svelte)$"),
+    ("fe-hooks", r"/(hooks?)/|/use[A-Z]\w*\.(ts|tsx|js|jsx)$"),
+    ("fe-styles", r"/(styles?|theme)/.*\.(ts|js|css|scss|less)$"),
+    ("fe-api", r"/(api|services?)/.*\.(ts|js)$"),
+    ("fe-store", r"/(store|stores|state|context|slices?)/.*\.(ts|tsx|js|jsx)$"),
+    ("fe-types", r"/(types?|models?|interfaces?)/.*\.(ts|d\.ts)$"),
+]
 CODE_RE = re.compile(r"\.(kt|java|dart|py|ts|tsx|js|jsx|go|rs|swift|xml)$", re.I)
 SECRET_RE = re.compile(r"(?im)^(\s*[\w.-]*(password|passwd|secret|token|api[-_]?key|credential|private[-_]?key)[\w.-]*\s*[:=]\s*).+$")
 CONFIG_NAMES = ("build.gradle.kts", "build.gradle", "settings.gradle.kts", "settings.gradle", "pom.xml", "pubspec.yaml",
@@ -90,7 +101,16 @@ def mask_secrets(text: str) -> str:
 
 
 def classify(path: str, kind: str) -> Optional[str]:
-    layers = SPRING_LAYERS if kind == "spring" else FLUTTER_LAYERS if kind == "flutter" else []
+    if kind == "fullstack":
+        layers = SPRING_LAYERS + REACT_LAYERS
+    elif kind == "spring":
+        layers = SPRING_LAYERS
+    elif kind == "react":
+        layers = REACT_LAYERS
+    elif kind == "flutter":
+        layers = FLUTTER_LAYERS
+    else:
+        layers = []
     for name, rx in layers:
         if re.search(rx, path, re.I):
             return name
@@ -100,9 +120,20 @@ def classify(path: str, kind: str) -> Optional[str]:
 def project_kind(paths: List[str], docs: Dict[str, str]) -> str:
     if "pubspec.yaml" in docs or any(p.startswith("lib/") and p.endswith(".dart") for p in paths):
         return "flutter"
-    if any(re.search(r"\.(kt|java)$", p) for p in paths) and any(n in docs for n in ("build.gradle.kts", "build.gradle", "pom.xml")) \
-            or any(re.search(r"(^|/)build\.gradle(\.kts)?$|(^|/)pom\.xml$", p) for p in paths):
+    has_spring = (
+        any(re.search(r"\.(kt|java)$", p) for p in paths)
+        and any(n in docs for n in ("build.gradle.kts", "build.gradle", "pom.xml"))
+        or any(re.search(r"(^|/)build\.gradle(\.kts)?$|(^|/)pom\.xml$", p) for p in paths)
+    )
+    has_react = any(re.search(r"\.(tsx|jsx|vue|svelte)$", p) for p in paths) and any(
+        p.endswith("package.json") for p in paths
+    )
+    if has_spring and has_react:
+        return "fullstack"
+    if has_spring:
         return "spring"
+    if has_react:
+        return "react"
     return "generic"
 
 

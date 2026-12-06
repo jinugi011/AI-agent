@@ -112,6 +112,34 @@ def chat_stream(messages: List[Dict[str, Any]], opts: Dict[str, Any], think: boo
                     return
 
 
+def find_repetition(text: str, min_chars: int = 30, times: int = 3) -> int:
+    """끝부분에서 문장 1~6개 묶음이 연달아 times 번 이상 반복되면 첫 묶음이 끝나는 위치, 아니면 -1 (플러그인 findRepetition 과 같은 규칙)"""
+    o = max(text.rfind("<<<FILE"), text.rfind("<<<EDIT"))
+    if o >= 0 and not re.search(r"(?m)^(FILE|EDIT)>>>", text[o:]):
+        return -1
+    units: List[Tuple[str, int]] = []
+    start = 0
+    n = len(text)
+    for i, ch in enumerate(text):
+        if ch == "\n" or (ch in ".!?。" and i + 1 < n and text[i + 1].isspace()):
+            u = " ".join(text[start:i + 1].split())
+            if u:
+                units.append((u, i + 1))
+            start = i + 1
+    for k in range(1, 7):
+        if len(units) < k * times:
+            break
+        block = [u for u, _ in units[-k:]]
+        if len(" ".join(block)) < min_chars:
+            continue
+        r = 1
+        while (r + 1) * k <= len(units) and [u for u, _ in units[len(units) - (r + 1) * k:len(units) - r * k]] == block:
+            r += 1
+        if r >= times:
+            return units[len(units) - r * k + k - 1][1]
+    return -1
+
+
 def generate(req: Dict[str, Any], emit, cancelled, status=lambda d: True) -> Dict[str, Any]:
     """엔진 /generate 와 같은 동작: 생각(think)은 내보내지 않고 답만 emit · 생각 예산을 넘으면 끊고 답하게 한다."""
     messages = [{"role": m.get("role", "user"), "content": m.get("content", "")} for m in req.get("messages", [])]
@@ -124,6 +152,19 @@ def generate(req: Dict[str, Any], emit, cancelled, status=lambda d: True) -> Dic
     if not _lock.acquire(blocking=False):
         status({"phase": "queue"})  # 다른 요청이 엔진을 쓰는 중 → 차례를 기다림
         _lock.acquire()
+    shown: List[str] = []
+
+    def repeated(chunk: str) -> bool:
+        """답이 같은 문장을 되풀이하기 시작하면 True (그 조각부터 버린다)"""
+        nonlocal finish
+        shown.append(chunk)
+        if "\n" not in chunk and not chunk.rstrip().endswith((".", "?", "!")):
+            return False
+        if find_repetition("".join(shown)) > 0:
+            finish = "repeat"
+            return True
+        return False
+
     try:
         over = False
         status({"phase": "prompt"})  # Ollama 는 프롬프트 읽기 진행률을 주지 않는다 (플러그인이 길이로 추정)
@@ -139,10 +180,18 @@ def generate(req: Dict[str, Any], emit, cancelled, status=lambda d: True) -> Dic
                 if think_chunks >= budget:  # Ollama 는 조각 하나가 대략 토큰 하나
                     over = True
                     break
+                if "\n" in chunk or chunk.rstrip().endswith((".", "?", "!")):
+                    cut = find_repetition("".join(thought))
+                    if cut > 0:  # 생각이 같은 문장을 되풀이 → 기다려도 소용없다: 반복 앞까지만 쓰고 바로 실행하게
+                        thought = ["".join(thought)[:cut]]
+                        over = True
+                        break
             elif kind == "text":
                 if not answering:
                     answering = True
                     status({"phase": "answer", "think_tokens": think_chunks})
+                if repeated(chunk):
+                    break
                 text.append(chunk)
                 if not emit(chunk):
                     finish = "cancelled"
@@ -151,12 +200,25 @@ def generate(req: Dict[str, Any], emit, cancelled, status=lambda d: True) -> Dic
                 stats = st
         if over and not cancelled():
             # 생각이 너무 길다: 지금까지의 생각을 이어 붙이고 생각 없이 답만 받는다 (엔진의 강제 </think> 와 같은 효과)
-            plan = "".join(thought)[-6000:] + THINK_CLOSE
+            # 생각을 assistant 말로 넣으면 모델이 그 형식을 흉내 내며 되풀이한다 → 반복을 지운 메모로 user 쪽에 준다
+            seen, lines = set(), []
+            for ln in "".join(thought)[-6000:].splitlines():
+                key = " ".join(ln.split())
+                if key and key not in seen:
+                    seen.add(key)
+                    lines.append(ln.strip())
+            plan = "\n".join(lines)[-3000:]
             status({"phase": "replan", "think_tokens": think_chunks})
-            messages2 = messages + [{"role": "assistant", "content": f"(작업 계획)\n{plan}"},
-                                    {"role": "user", "content": "위 계획대로 지금 바로 진행하세요. 계획을 다시 설명하지 말고 실행(도구 호출)부터."}]
-            for kind, chunk, st in chat_stream(messages2, opts, False, cancelled):
+            messages2 = messages + [{"role": "user", "content":
+                                     "[생각 메모 — 참고용, 다시 쓰지 말 것]\n" + plan +
+                                     "\n\n생각이 길어져 끊었습니다. 위 메모를 되풀이하지 말고, 지금 필요한 도구 호출 하나로 바로 시작하세요 "
+                                     "(예: <<<READ 경로>>>). 설명은 한 줄 이하."}]
+            opts2 = dict(opts)
+            opts2["repeat_penalty"] = max(float(opts.get("repeat_penalty") or 1.0), 1.1)
+            for kind, chunk, st in chat_stream(messages2, opts2, False, cancelled):
                 if kind == "text":
+                    if repeated(chunk):
+                        break
                     text.append(chunk)
                     if not emit(chunk):
                         finish = "cancelled"

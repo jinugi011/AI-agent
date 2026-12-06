@@ -1,5 +1,6 @@
 """코딩 에이전트 전체 흐름 테스트 (LLM/임베딩은 가짜로 대체해 오프라인·결정적으로 실행)."""
 import hashlib
+import json
 import subprocess
 from pathlib import Path
 
@@ -13,6 +14,7 @@ from app.config import settings
 from app.preferences import PreferenceStore
 from app.repo_manager import RepoManager
 from app.vector_store import CodeVectorStore, extract_coding_methods, iter_source_files
+from eval.coding_eval import evaluate, prepare_repo, run_acceptance
 
 
 def fake_embed(self, texts, query=False):
@@ -132,6 +134,10 @@ def test_agent_loop_retries_until_harness_passes(env, monkeypatch):
     assert job.status == "passed", job.logs
     assert job.iterations == 2
     assert job.commit
+    assert job.baseline_test["outcome"] == "execution_error"
+    assert job.regression_test["passed"]
+    steps = [log["step"] for log in job.logs]
+    assert steps.index("baseline-test") < steps.index("implement") < steps.index("regression-test")
     # 구현 단계에서 하네스 테스트를 바꿔치기하려는 시도는 무시되어야 한다
     assert "add(2, 3) == 5" in (repo / "tests/agent_harness/test_calc.py").read_text()
     # 실패 로그가 다음 시도에 피드백되었는지
@@ -187,7 +193,8 @@ def test_agent_allows_explicit_test_fix_and_records_reason(env, monkeypatch):
 
     assert job.status == "passed", job.logs
     assert job.test_fixes == ["test_req_001_add — 2 + 3 은 6 이 아니라 5 이다"]
-    assert any(l["step"] == "test-fix" for l in job.logs)
+    assert next(l for l in job.logs if l["step"] == "test-fix")["before"]["outcome"] == "failed"
+    assert next(l for l in job.logs if l["step"] == "test-fix-result")["after"]["passed"]
     log = subprocess.run(["git", "log", "-1", "--format=%B"], cwd=repo, capture_output=True, text=True).stdout
     assert "harness test fixes" in log and "6 이 아니라 5" in log
 
@@ -224,3 +231,116 @@ def test_parse_fenced_fallback_only_when_no_blocks():
     assert [(c.path, c.content) for c in hz.parse_file_blocks(text)] == [("shop/cart.py", "x = 1")]
     strict = "<<<FILE a.py\ny = 2\nFILE>>>\n" + text
     assert [c.path for c in hz.parse_file_blocks(strict)] == ["a.py"]
+
+
+def test_agent_requires_regression_suite_to_pass(env, monkeypatch):
+    repo, vs, repos, prefs = env
+    (repo / "calc").mkdir()
+    (repo / "calc" / "ops.py").write_text("def add(a, b):\n    return a + b if a < 0 else a - b\n")
+    (repo / "tests").mkdir()
+    (repo / "tests" / "test_contract.py").write_text(
+        "from calc.ops import add\n\ndef test_negative_numbers():\n    assert add(-4, 1) == -3\n"
+    )
+    ca.run_git(repo, "add", "-A")
+    ca.run_git(repo, "commit", "-m", "Existing implementation and test")
+    record = repos.connect(str(repo))
+    positive_only = GOOD_IMPL.replace("return a + b", "return a + b if a >= 0 else 0")
+    outputs = iter([HARNESS_OUT, positive_only, positive_only])
+    prompts = []
+
+    def fake_chat(messages, **kwargs):
+        prompts.append(messages)
+        return llm_client.LLMResult(text=next(outputs), backend="fake")
+
+    monkeypatch.setattr(llm_client, "chat", fake_chat)
+    agent = ca.CodingAgent(vs, repos, prefs)
+    job = ca.Job(repo=record.name, task="Correct addition")
+    agent._run_safe(job, max_iterations=2)
+    assert job.baseline_test["outcome"] == "failed"
+    assert job.last_test["passed"]
+    assert not job.regression_test["passed"]
+    assert job.status == "failed"
+    assert "test_negative_numbers" in prompts[2][-1]["content"]
+
+
+def test_agent_verifies_already_satisfied_requirement_without_rewriting_files(env, monkeypatch):
+    repo, vs, repos, prefs = env
+    (repo / "calc").mkdir()
+    impl = repo / "calc" / "ops.py"
+    impl.write_text("def add(a, b):\n    return a + b\n")
+    ca.run_git(repo, "add", "-A")
+    ca.run_git(repo, "commit", "-m", "Existing implementation")
+    record = repos.connect(str(repo))
+    outputs = iter([HARNESS_OUT, "The requested behavior already works."])
+    monkeypatch.setattr(llm_client, "chat", lambda *args, **kwargs: llm_client.LLMResult(text=next(outputs), backend="fake"))
+    job = ca.Job(repo=record.name, task="Correct addition")
+    ca.CodingAgent(vs, repos, prefs)._run_safe(job, max_iterations=1)
+    assert job.baseline_test["passed"]
+    assert job.regression_test["passed"]
+    assert job.status == "passed"
+    assert job.changed_files == []
+
+
+CODING_CASES = json.loads((Path(__file__).parent.parent / "eval" / "coding_cases.json").read_text())
+
+
+@pytest.mark.parametrize("case", CODING_CASES, ids=[case["id"] for case in CODING_CASES])
+def test_coding_eval_acceptance_detects_missing_behavior(tmp_path, case):
+    repo = tmp_path / "fixture"
+    prepare_repo(repo, case)
+    acceptance = tmp_path / "test_acceptance.py"
+    acceptance.write_text(case["acceptance"], encoding="utf-8")
+    result = run_acceptance(repo, acceptance)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "FAILED " in result.stdout
+
+
+def test_coding_eval_checks_behavior_and_file_scope(env, monkeypatch):
+    repo, vs, repos, prefs = env
+    case = CODING_CASES[0]
+    harness = """<<<REQUIREMENTS
+[{"id": "REQ-001", "title": "빈 목록 처리", "acceptance": ["average([]) == 0.0"]}]
+REQUIREMENTS>>>
+<<<FILE tests/agent_harness/test_average.py
+from metrics import average
+
+def test_req_001():
+    assert average([]) == 0.0
+FILE>>>
+"""
+    implementation = """<<<FILE metrics.py
+def average(values):
+    return sum(values) / len(values) if values else 0.0
+FILE>>>
+<<<FILE extra.py
+unrelated = True
+FILE>>>
+"""
+    outputs = iter([harness, implementation])
+    monkeypatch.setattr(llm_client, "chat", lambda *args, **kwargs: llm_client.LLMResult(text=next(outputs), backend="fake"))
+    result = evaluate(case, repo.parent, ca.CodingAgent(vs, repos, prefs), iterations=1)
+    assert result["acceptance_passed"]
+    assert result["agent_status"] == "passed"
+    assert result["unexpected_files"] == ["extra.py"]
+    assert not result["passed"]
+
+
+def test_godot_harness_runs_standalone_tests_before_project_smoke(tmp_path, monkeypatch):
+    profile = ca.get_profile("godot")
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    (tests / "test_behavior.gd").write_text("extends SceneTree\n")
+    (tests / "test_framework.gd").write_text("extends GutTest\n")
+    calls = []
+
+    def run_command(command):
+        calls.append(command)
+        return {"passed": True, "outcome": "passed", "returncode": 0, "duration": 1, "command": " ".join(command), "output": ""}
+
+    harness = hz.Harness(tmp_path, profile)
+    monkeypatch.setattr(harness, "_run_command", run_command)
+    assert harness.run(full=True)["passed"]
+    assert calls == [
+        ["godot", "--headless", "--path", ".", "--script", "res://tests/test_behavior.gd"],
+        profile.full_test_command,
+    ]

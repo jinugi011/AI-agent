@@ -14,7 +14,7 @@ import httpx
 from .config import settings
 from .profiles import detect_profile_from
 from .repo_manager import slugify
-from . import archinfo
+from . import archinfo, repo_map
 from .vector_store import STYLE_CONFIG_FILES, CodeVectorStore
 
 REGISTRY = Path(settings.state_dir) / "remote_projects.json"
@@ -199,6 +199,10 @@ def _run_jobs(name: str) -> None:
         try:
             configs = {k: v for k, v in docs.items() if k in STYLE_CONFIG_FILES}
             stats = store.index_docs(name, list(docs.items()), configs)
+            try:
+                repo_map.build_and_save(name, docs)
+            except Exception:  # noqa: BLE001
+                pass
             update = {"chunks": stats["chunks"], "methods": stats["methods"], "embedded": stats.get("embedded"),
                       "removed": stats.get("removed"), "indexed_at": time.strftime("%Y-%m-%dT%H:%M:%S"), "error": ""}
             ok = True

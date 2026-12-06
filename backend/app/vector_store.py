@@ -710,7 +710,14 @@ class CodeVectorStore:
         files = list(iter_source_files(root_path))
         configs = {f: (root_path / f).read_text(encoding="utf-8", errors="replace")[:4000]
                    for f in STYLE_CONFIG_FILES if (root_path / f).is_file()}
-        return self.index_docs(project, read_docs(root_path, files), configs)
+        docs = read_docs(root_path, files)
+        stats = self.index_docs(project, docs, configs)
+        try:
+            from . import repo_map
+            repo_map.build_and_save(project, dict(docs))
+        except Exception:  # noqa: BLE001
+            pass
+        return stats
 
     _project_locks: Dict[str, threading.Lock] = {}
     _locks_guard = threading.Lock()

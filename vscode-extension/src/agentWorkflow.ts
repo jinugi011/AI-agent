@@ -45,9 +45,79 @@ export function dangerDetail(command: string, why: string, backupNote: string): 
     '요청하신 작업에 꼭 필요한 경우에만 허용하세요. 이 승인은 "항상 허용"으로 기억되지 않고 매번 묻습니다.';
 }
 
+export type VerificationKind = 'test' | 'build' | 'smoke' | 'static';
+export type VerificationStatus = 'passed' | 'failed' | 'not_run';
+
+export interface VerificationResult {
+  kind: VerificationKind;
+  command: string;
+  passed: boolean;
+  output: string;
+}
+
+export class TurnVerification {
+  readonly history: VerificationResult[] = [];
+  private readonly current = new Map<string, VerificationResult>();
+
+  hasChanges = false;
+
+  changed(...paths: string[]) {
+    if (paths.length && paths.every((file) => /^(?:\.\/)?(?:\.yang|\.agent)\/harness\/.*\.md$/i.test(file.replace(/\\/g, '/')))) return;
+    this.hasChanges = true;
+    this.current.clear();
+  }
+
+  record(kind: VerificationKind, command: string, passed: boolean, output: string) {
+    const result = { kind, command: command.slice(0, 500), passed, output: output.slice(0, 4000) };
+    this.current.set(`${kind}:${command}`, result);
+    this.history.push(result);
+    if (this.history.length > 30) this.history.shift();
+  }
+
+  get status(): VerificationStatus {
+    const results = [...this.current.values()];
+    if (results.some((r) => !r.passed)) return 'failed';
+    return results.some((r) => r.kind === 'test' || r.kind === 'smoke') ? 'passed' : 'not_run';
+  }
+}
+
+const compoundRun = /[;&|<>\r\n`]|\$\(/;
+const verificationOptions = /--(?:version|help|dry-run|collect-only|list(?:Tests|-tests)?)\b|(?:^|\s)(?:-Dmaven\.test\.skip|-DskipTests|--skip-tests|-x\s+test)(?=\s|=|$)/i;
+const pythonTest = /^(?:(?:\S*[/\\])?pytest(?:\.exe)?|(?:\S*[/\\])?python(?:3(?:\.\d+)?)?(?:\.exe)?\s+-m\s+(?:pytest|unittest))(?=\s|$)/i;
+const jsTest = /^(?:node\s+--test(?=\s|$)|(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?test(?=\s|$|:)|(?:npx|pnpm\s+exec|bunx)\s+(?:(?:vitest|jest)(?=\s|$)|playwright\s+test(?=\s|$)))/i;
+const jvmRunner = /^(?:\S*[/\\])?(?:gradlew?(?:\.bat)?|mvnw?(?:\.cmd)?)\s+/i;
+const jvmTests = /^(?::?[\w-]+:)*:?(?:test[\w-]*|verify|[\w-]+Test)$/i;
+const jvmBuild = /^(?::?[\w-]+:)*:?(?:build|classes|compile|package|assemble[\w-]*)$/i;
+
+export function runMayChangeWorkspace(command: string): boolean {
+  return compoundRun.test(command) || !/^(?:echo|pwd|ls|dir|which|where|type|cat)(?=\s|$)/i.test(command.trim())
+    && !/^(?:node|python(?:3)?|npm|pnpm|yarn|bun|cargo|go|java)\s+(?:--version|-v|version)$/i.test(command.trim());
+}
+
+export function runVerificationKind(command: string): VerificationKind | undefined {
+  const cmd = command.trim();
+  if (needsInstallApproval(cmd) || compoundRun.test(cmd) || verificationOptions.test(cmd)) return undefined;
+  const tasks = jvmRunner.test(cmd) ? cmd.replace(jvmRunner, '').split(/\s+/) : [];
+  if (pythonTest.test(cmd) || jsTest.test(cmd) || /^(?:flutter|dart|cargo|go|dotnet|swift)\s+test(?=\s|$)/i.test(cmd)
+      || tasks.some((task) => jvmTests.test(task))) return 'test';
+  if (/^(?:(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?build|(?:cargo|go|dotnet|flutter|swift)\s+build|(?:npx\s+)?tsc)(?=\s|$)/i.test(cmd)
+      || tasks.some((task) => jvmBuild.test(task))) return 'build';
+  return undefined;
+}
+
+export function emptyTestRun(output: string): boolean {
+  const clean = output.replace(/\x1b\[[0-9;]*m/g, '');
+  const noTests = /\b(?:no tests? (?:found|collected|ran|to run|cases? found)|tests? (?:run|executed):\s*0\b|tests?\s+0\b|ran 0 tests?\b|0 tests? (?:passed|completed)|no-source)\b/i;
+  return noTests.test(clean) && !/\b[1-9]\d* (?:tests? )?(?:passed|completed)\b|\btests? (?:run|executed):\s*[1-9]|# tests?\s+[1-9]/i.test(clean);
+}
+
 export function verificationOutcome(command: string, result: string): boolean | undefined {
-  if (needsInstallApproval(command) || /^(?:git|echo|pwd|ls|dir|which|where|type|cat)\b/i.test(command.trim()) || /--version|--help/.test(command)) return undefined;
-  return /exit code 0$/.test(result.split('\n')[0]);
+  const kind = runVerificationKind(command);
+  if (!kind) return undefined;
+  const header = result.split('\n')[0] ?? '';
+  const prefix = `[RUN ${command}] exit code `;
+  if (!header.startsWith(prefix)) return undefined;
+  return header === prefix + '0' && !(kind === 'test' && emptyTestRun(result.slice(header.length)));
 }
 
 export function needsInstallApproval(command: string): boolean {
@@ -254,8 +324,10 @@ const CONSTRAINT_RULE_RE = /(제약\s*사항|제약\s*:|규칙\s*:|주의\s*사�
 const STACK_RE = /traceback \(most recent call last\)|at\s+[\w.$]+\([\w.]+:\d+\)|^\s*File "/im;
 
 /** 일반 프롬프트 코딩 중 사용자가 제약사항이나 잘못된 점을 지적했는지 감지한다. */
-const VAGUE_META_RE = /오류\s*(가\s*)?없이|제대로|잘\s*좀|세션|처음부터|지금까지|똑바로/;
+const VAGUE_META_RE = /오류\s*(가\s*)?없이|제대로|잘\s*좀|세션|처음부터|지금까지|똑바로|복구했|기억만\s*해|알겠어|괜찮아|됐어|고마워/;
+const ACTIONABLE_RULE_RE = /하지\s*마|하지마|금지|절대|말고|바꾸지\s*마|건드리지\s*마|지우지\s*마|쓰지\s*마|사용하지\s*마|대신\s+\S|제약\s*사항|제약\s*:|규칙\s*:|유지해|꼭\s*지켜|반드시\s+\S|항상\s+\S{2,}|never\s+|must\s+not|do\s+not\s+|always\s+use/i;
 const CONCRETE_RE = /[A-Za-z_][\w.-]{2,}|\d|[`"'「」]|#[0-9a-f]{3,6}/i;
+const FILLER_LEAD_RE = /^(?:아니|응|네|어|아|그럼|그냥|우선|일단)[,.\s]+/;
 
 export function detectFeedbackRule(text: string, project = ''): { kind: 'constraint' | 'mistake'; scope: 'global' | 'project'; scopeValue: string; text: string } | null {
   const raw = (text || '').trim();
@@ -265,11 +337,12 @@ export function detectFeedbackRule(text: string, project = ''): { kind: 'constra
   const isConstraint = CONSTRAINT_RULE_RE.test(raw);
   if (!isMistake && !isConstraint) return null;
   if (raw.endsWith('?') && !isConstraint && !/하지\s*마|말고|써|사용|지켜|유지/.test(raw)) return null;
-  // 구체적인 대상 없이 '오류 없이 잘 해줘' 같은 하소연은 규칙이 아님 (매 작업 프롬프트만 흐림)
+  // 구체적인 대상 없이 '오류 없이 잘 해줘'·'내가 복구했어 앞으로 기억만 해줘' 같은 비규칙 대화는 제외
   if (VAGUE_META_RE.test(raw) && !CONCRETE_RE.test(raw)) return null;
+  if (!isMistake && !ACTIONABLE_RULE_RE.test(raw) && !CONCRETE_RE.test(raw)) return null;
   const lines = raw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
   const relevant = lines.filter((l) => MISTAKE_RULE_RE.test(l) || CONSTRAINT_RULE_RE.test(l));
-  const summary = (relevant.length ? relevant : lines).slice(0, 2).join(' / ').replace(/\s+/g, ' ').trim().slice(0, 240);
+  const summary = (relevant.length ? relevant : lines).slice(0, 2).join(' / ').replace(/\s+/g, ' ').replace(FILLER_LEAD_RE, '').trim().slice(0, 240);
   if (summary.length < 5) return null;
   const scope: 'global' | 'project' = GLOBAL_RULE_RE.test(raw) || !project.trim() ? 'global' : 'project';
   return { kind: isMistake ? 'mistake' : 'constraint', scope, scopeValue: scope === 'global' ? '' : project.trim(), text: summary };

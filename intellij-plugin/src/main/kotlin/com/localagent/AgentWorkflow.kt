@@ -57,10 +57,76 @@ object AgentWorkflow {
         "⚠️ 되돌릴 수 없는 명령입니다: $why\n명령: $command\n\n$backupNote\n\n" +
             "요청하신 작업에 꼭 필요한 경우에만 허용하세요. 이 승인은 \"항상 허용\"으로 기억되지 않고 매번 묻습니다."
 
-    fun verificationOutcome(command: String, result: String): Boolean? {
-        if (needsInstallApproval(command) || Regex("""^(?:git|echo|pwd|ls|dir|which|where|type|cat)\b|--version|--help""", RegexOption.IGNORE_CASE).containsMatchIn(command.trim())) return null
-        return Regex("exit code 0$").containsMatchIn(result.lineSequence().first())
+    class TurnVerification {
+        private val current = mutableMapOf<Pair<String, String>, Boolean>()
+        private val results = mutableListOf<Map<String, Any>>()
+        val history: List<Map<String, Any>> get() = results.toList()
+        var hasChanges = false
+            private set
+
+        fun changed(vararg paths: String) {
+            if (paths.isNotEmpty() && paths.all { Regex("""^(?:\./)?(?:\.yang|\.agent)/harness/.*\.md$""", RegexOption.IGNORE_CASE).matches(it.replace('\\', '/')) }) return
+            hasChanges = true
+            current.clear()
+        }
+
+        fun record(kind: String, command: String, passed: Boolean, output: String) {
+            current[kind to command] = passed
+            results += mapOf("kind" to kind, "command" to command.take(500), "passed" to passed, "output" to output.take(4000))
+            if (results.size > 30) results.removeAt(0)
+        }
+
+        val status: String get() = when {
+            current.containsValue(false) -> "failed"
+            current.keys.any { it.first == "test" || it.first == "smoke" } -> "passed"
+            else -> "not_run"
+        }
     }
+
+    private val compoundRun = Regex("""[;&|<>\r\n`]|\$\(""")
+    private val verificationOptions = Regex("""--(?:version|help|dry-run|collect-only|list(?:Tests|-tests)?)\b|(?:^|\s)(?:-Dmaven\.test\.skip|-DskipTests|--skip-tests|-x\s+test)(?=\s|=|$)""", RegexOption.IGNORE_CASE)
+    private val pythonTest = Regex("""^(?:(?:\S*[/\\])?pytest(?:\.exe)?|(?:\S*[/\\])?python(?:3(?:\.\d+)?)?(?:\.exe)?\s+-m\s+(?:pytest|unittest))(?=\s|$)""", RegexOption.IGNORE_CASE)
+    private val jsTest = Regex("""^(?:node\s+--test(?=\s|$)|(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?test(?=\s|$|:)|(?:npx|pnpm\s+exec|bunx)\s+(?:(?:vitest|jest)(?=\s|$)|playwright\s+test(?=\s|$)))""", RegexOption.IGNORE_CASE)
+    private val jvmRunner = Regex("""^(?:\S*[/\\])?(?:gradlew?(?:\.bat)?|mvnw?(?:\.cmd)?)\s+""", RegexOption.IGNORE_CASE)
+    private val jvmTests = Regex("""^(?::?[\w-]+:)*:?(?:test[\w-]*|verify|[\w-]+Test)$""", RegexOption.IGNORE_CASE)
+    private val jvmBuild = Regex("""^(?::?[\w-]+:)*:?(?:build|classes|compile|package|assemble[\w-]*)$""", RegexOption.IGNORE_CASE)
+    private val noTests = Regex("""\b(?:no tests? (?:found|collected|ran|to run|cases? found)|tests? (?:run|executed):\s*0\b|tests?\s+0\b|ran 0 tests?\b|0 tests? (?:passed|completed)|no-source)\b""", RegexOption.IGNORE_CASE)
+    private val someTests = Regex("""\b[1-9]\d* (?:tests? )?(?:passed|completed)\b|\btests? (?:run|executed):\s*[1-9]|# tests?\s+[1-9]""", RegexOption.IGNORE_CASE)
+
+    fun runMayChangeWorkspace(command: String): Boolean {
+        val cmd = command.trim()
+        if (compoundRun.containsMatchIn(cmd)) return true
+        return !Regex("""^(?:echo|pwd|ls|dir|which|where|type|cat)(?=\s|$)""", RegexOption.IGNORE_CASE).containsMatchIn(cmd) &&
+            !Regex("""^(?:node|python(?:3)?|npm|pnpm|yarn|bun|cargo|go|java)\s+(?:--version|-v|version)$""", RegexOption.IGNORE_CASE).matches(cmd)
+    }
+
+    fun runVerificationKind(command: String): String? {
+        val cmd = command.trim()
+        if (needsInstallApproval(cmd) || compoundRun.containsMatchIn(cmd) || verificationOptions.containsMatchIn(cmd)) return null
+        val tasks = jvmRunner.find(cmd)?.let { cmd.substring(it.range.last + 1).split(Regex("""\s+""")) }.orEmpty()
+        return when {
+            pythonTest.containsMatchIn(cmd) || jsTest.containsMatchIn(cmd) ||
+                Regex("""^(?:flutter|dart|cargo|go|dotnet|swift)\s+test(?=\s|$)""", RegexOption.IGNORE_CASE).containsMatchIn(cmd) ||
+                tasks.any(jvmTests::matches) -> "test"
+            Regex("""^(?:(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?build|(?:cargo|go|dotnet|flutter|swift)\s+build|(?:npx\s+)?tsc)(?=\s|$)""", RegexOption.IGNORE_CASE).containsMatchIn(cmd) ||
+                tasks.any(jvmBuild::matches) -> "build"
+            else -> null
+        }
+    }
+
+    fun emptyTestRun(output: String): Boolean {
+        val clean = output.replace(Regex("""\x1b\[[0-9;]*m"""), "")
+        return noTests.containsMatchIn(clean) && !someTests.containsMatchIn(clean)
+    }
+
+    fun verificationOutcome(command: String, result: String): Boolean? {
+        val kind = runVerificationKind(command) ?: return null
+        val header = result.lineSequence().first()
+        val prefix = "[RUN $command] exit code "
+        if (!header.startsWith(prefix)) return null
+        return header == prefix + "0" && !(kind == "test" && emptyTestRun(result.substring(header.length)))
+    }
+
     fun needsInstallApproval(command: String): Boolean {
         val c = command.lowercase().replace('\\', '/')
         return listOf(

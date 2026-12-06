@@ -60,10 +60,11 @@ def safe_path(repo: Path, rel: str) -> Path:
 
 def apply_changes(repo: Path, changes: List[FileChange], allowed_prefix: Optional[str] = None) -> List[str]:
     applied = []
+    allowed_dir = safe_path(repo, allowed_prefix) if allowed_prefix else None
     for ch in changes:
-        if allowed_prefix and not ch.path.strip().removeprefix("./").startswith(allowed_prefix):
-            continue
         target = safe_path(repo, ch.path)
+        if allowed_dir is not None and allowed_dir not in target.parents:
+            continue
         if ch.content is None:
             if target.exists():
                 target.unlink()
@@ -104,9 +105,15 @@ class Harness:
             "(e.g. `# 2*100 + 3*200 = 800`) and use that result — never guess numbers. "
             "Only test behavior the user actually asked for."
         )
+        test_style = (
+            "Use standalone GDScript test scripts that extend SceneTree and run their checks in _initialize(). "
+            "Report a failed expectation with push_error(\"TEST FAILED: …\") and quit(1), and call quit(0) on success."
+            if p.key == "godot" else ""
+        )
         user = f"""Project profile: {p.label} ({p.language}; frameworks: {', '.join(p.frameworks)})
 Harness test directory: {p.harness_dir}
 Test file naming: {p.test_file_pattern}
+{test_style}
 Existing requirements (keep their ids; still must pass): {json.dumps(existing, ensure_ascii=False)[:3000]}
 
 {context}
@@ -148,17 +155,48 @@ REQUIREMENTS>>>
             fh.write(f"\n## {time.strftime('%Y-%m-%d %H:%M')}\n{task.strip()}\n")
         return {"requirements": reqs, "test_files": written, "backend": res.backend, "raw": res.text}
 
-    def _command(self, full: bool) -> List[str]:
+    def _command(self, full: bool, test_files: List[str]) -> List[str]:
         cmd = list(self.profile.full_test_command if full else self.profile.harness_command)
+        if not full and test_files and self.profile.harness_dir in cmd:
+            slot = cmd.index(self.profile.harness_dir)
+            cmd[slot:slot + 1] = test_files
         if cmd and cmd[0] == "python":
             venv_py = self.repo / ".venv" / "bin" / "python"
             cmd[0] = str(venv_py) if venv_py.exists() else sys.executable
         return cmd
 
-    def run(self, full: bool = False) -> Dict:
-        cmd = self._command(full)
+    def run(self, full: bool = False, test_files: Optional[List[str]] = None) -> Dict:
+        cmd = self._command(full, test_files or [])
+        if self.profile.key == "godot":
+            if test_files is None:
+                test_files = [
+                    p.relative_to(self.repo).as_posix()
+                    for p in sorted((self.repo / self.profile.harness_dir).glob("test_*.gd"))
+                    if re.search(r"^extends\s+SceneTree\b", p.read_text(encoding="utf-8"), re.M)
+                ]
+            if not full and not test_files:
+                return {"passed": False, "outcome": "no_tests", "returncode": None,
+                        "command": "", "duration": 0, "output": "실행할 SceneTree 하네스 테스트가 없습니다."}
+            commands = [
+                [cmd[0], "--headless", "--path", ".", "--script", f"res://{test}"]
+                for test in test_files
+            ]
+            if full:
+                commands.append(cmd)
+            results = [self._run_command(command) for command in commands]
+            failed = next((result for result in results if not result["passed"]), None)
+            return {
+                **(failed or results[-1]),
+                "command": " / ".join(result["command"] for result in results),
+                "duration": round(sum(result["duration"] for result in results), 1),
+                "output": "\n".join(f"[{result['command']}]\n{result['output']}" for result in results)[-6000:],
+            }
+        return self._run_command(cmd)
+
+    def _run_command(self, cmd: List[str]) -> Dict:
         if not cmd or (not Path(cmd[0]).is_absolute() and not cmd[0].startswith("./") and shutil.which(cmd[0]) is None):
             return {"passed": False, "returncode": None, "command": " ".join(cmd), "duration": 0,
+                    "outcome": "execution_error",
                     "output": f"테스트 도구를 찾을 수 없습니다: {cmd[0] if cmd else '(없음)'} — {self.profile.setup_hint}"}
         env = {**os.environ, "CI": "1", "PYTHONDONTWRITEBYTECODE": "1"}
         started = time.time()
@@ -167,10 +205,26 @@ REQUIREMENTS>>>
             output = (proc.stdout + "\n" + proc.stderr).strip()
             code = proc.returncode
         except subprocess.TimeoutExpired as exc:
-            output = f"테스트 시간 초과 ({settings.test_timeout}s)\n{exc.stdout or ''}"
-            code = -1
+            partial = exc.stdout.decode(errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+            output = f"테스트 시간 초과 ({settings.test_timeout}s)\n{partial}"
+            code = None
+        except OSError as exc:
+            output = f"테스트 실행 오류: {exc}"
+            code = None
+        no_tests = re.search(r"\b(?:no tests? (?:found|collected|ran|to run)|ran 0 tests?|NO-SOURCE|tests? run:\s*0)\b|\[no test files\]", output, re.I)
+        ran_tests = re.search(r"(?<!\d)[1-9]\d* (?:tests? )?(?:passed|completed)\b|\btests? run:\s*[1-9]|^ok[ \t]+\S+[ \t]+", output, re.I | re.M)
+        godot_failure = self.profile.key == "godot" and re.search(r"^(?:SCRIPT ERROR|ERROR):", output, re.M)
+        if no_tests and not ran_tests:
+            outcome = "no_tests"
+        elif code == 0 and not godot_failure:
+            outcome = "passed"
+        elif re.search(r"^FAILED\s+\S+::|^--- FAIL:|\bAssertionError\b|\bAssertionsFailedError\b|\bTEST FAILED:|\btests? (?:failed|completed, [1-9]\d* failed)\b|^failures:", output, re.I | re.M):
+            outcome = "failed"
+        else:
+            outcome = "execution_error"
         return {
-            "passed": code == 0,
+            "passed": outcome == "passed",
+            "outcome": outcome,
             "returncode": code,
             "command": " ".join(cmd),
             "duration": round(time.time() - started, 1),

@@ -123,4 +123,14 @@ class DevKitTest {
         assertTrue(nh[0].content.startsWith("[이전 작업 요약") && nh[0].content.contains("DB 고쳐줘"))
         assertEquals(listOf("assistant", "user"), nh.drop(1).map { it.role })
     }
+
+    @Test
+    fun repetitionCut() {
+        val unit = "(작업 계획)\nI need to check the actual provider types. Let me read the providers file.\n"
+        val t = "파일을 확인합니다.\n" + unit.repeat(4)
+        val cut = RecoveryLedger.findRepetition(t)
+        assertEquals("파일을 확인합니다.\n" + unit.trimEnd(), t.substring(0, cut))
+        assertEquals(-1, RecoveryLedger.findRepetition("짧음.\n".repeat(4)))
+        assertEquals(-1, RecoveryLedger.findRepetition("<<<FILE a.txt\n" + "same long line of code goes here ok\n".repeat(5)))
+    }
 }

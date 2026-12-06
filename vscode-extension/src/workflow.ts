@@ -1,3 +1,5 @@
+import type { VerificationKind, VerificationStatus } from './agentWorkflow';
+
 export type WorkflowMode = 'implementation' | 'harness' | 'change';
 
 export interface FileChangeReport {
@@ -10,6 +12,7 @@ export interface FileChangeReport {
 }
 
 export interface TestResultReport {
+  kind?: VerificationKind;
   command: string;
   passed: boolean;
   output: string;
@@ -20,6 +23,7 @@ export interface ExecutionReport {
   steps: number;
   duration_sec: number;
   outcome: string;
+  verification_status?: VerificationStatus;
   changed_files: FileChangeReport[];
   test_results: TestResultReport[];
   tool_logs: string[];

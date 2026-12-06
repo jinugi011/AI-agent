@@ -165,3 +165,15 @@ test('대화 압축: 예전 READ 지우기 · 요약으로 재구성', () => {
   const manual = cp.rebuildWithSummary(h, '요약 내용이 충분히 깁니다', undefined, 0);
   assert.deepEqual(manual.map((m) => m.role), ['user', 'assistant']);
 });
+
+test('findRepetition: 같은 문장 반복을 끊고 코드 블록은 건드리지 않음', async () => {
+  const { findRepetition } = await import('../recovery');
+  const unit = '(작업 계획)\nI need to check the actual provider types. Let me read the providers file.\n';
+  const t = '파일을 확인합니다.\n' + unit.repeat(4);
+  const cut = findRepetition(t);
+  assert.equal(t.slice(0, cut), '파일을 확인합니다.\n' + unit.trimEnd());
+  assert.equal(t.slice(0, cut).split('I need to check').length - 1, 1);
+  assert.equal(findRepetition('짧음.\n짧음.\n짧음.\n'), -1);
+  assert.equal(findRepetition('<<<FILE a.txt\n' + 'same long line of code goes here ok\n'.repeat(5)), -1);
+  assert.equal(findRepetition('한 번만 말하는 충분히 긴 문장입니다 정말로요.\n다른 문장입니다 이것도 충분히 길어요.\n'), -1);
+});

@@ -236,7 +236,7 @@ IMAGE>>>                           프로젝트용 그림을 맥의 이미지 �
 object DebugRunner {
     data class Problem(val file: String, val line: Int, val col: Int?, val severity: String, val message: String, val source: String)
     data class CheckReport(val errors: Int, val warnings: Int, val text: String)
-    data class PlayResult(val text: String, val errors: Int)
+    data class PlayResult(val text: String, val errors: Int, val observed: Boolean)
 
     private val EXCLUDED = setOf("node_modules", ".git", "dist", "build", "target", ".venv", "venv", "__pycache__", ".next", "Pods",
         ".dart_tool", ".gradle", "models", "out", ".idea", "coverage", "Library", "Temp", "obj", ".godot", ".yang")
@@ -546,6 +546,7 @@ for f in sys.argv[2:]:
 
     // ---- PLAY -----------------------------------------------------------------------------
     private class Collected {
+        var observed = false
         val started = mutableListOf<String>()
         val errors = mutableListOf<String>()
         val failed = mutableListOf<String>()
@@ -869,6 +870,7 @@ except Exception as _e:
         Regex("""\[yang] .*?frames=(\d+)""").findAll(r.out).lastOrNull()?.let { c.frames = it.groupValues[1].toInt() }
         if (Files.exists(shot)) c.screenshot = Files.readAllBytes(shot)
         else if (c.errors.isEmpty() && Regex("import pygame|from pygame").containsMatchIn(readRel(root, entry) ?: "")) c.notes += "pygame 화면을 캡처하지 못했습니다 (pygame.display.flip/update 가 호출되지 않았을 수 있음)"
+        c.observed = (r.code == 0 || !r.exitedEarly) && c.frames != 0
         hookDir.toFile().deleteRecursively()
     }
 
@@ -950,6 +952,7 @@ except Exception as _e:
                 runCatching { Files.deleteIfExists(shot) }
             }
         }
+        c.observed = r.ready
         if (!r.ready) c.errors += "앱이 시작되지 않았습니다 (빌드 실패 가능):\n${DebugKit.errorLines(r.out, 25).joinToString("\n").ifBlank { r.out.takeLast(2500) }}"
         for (m in Regex("""══╡ EXCEPTION CAUGHT[\s\S]*?(?=\n═{20,}|$)""").findAll(r.out)) {
             c.errors += m.value.lines().filter { !Regex("""^#\d+\s+.*\((package:flutter/|dart:)|^\.\.\.\s+\w+ element""").containsMatchIn(it.trim()) }.take(30).joinToString("\n")
@@ -966,6 +969,8 @@ except Exception as _e:
         if (req.target.isNotBlank()) args += if (req.target.startsWith("res://")) req.target else "res://${req.target}"
         c.started += "godot ${args.drop(1).joinToString(" ")} (화면 없이)"
         val r = longRun(args, root, emptyMap(), seconds + 20, cancelled)
+        c.observed = r.code == 0
+        if (!c.observed) c.errors += "Godot 실행이 정상 종료되지 않았습니다 (exit ${r.code})"
         c.errors += Regex("""(SCRIPT ERROR|Parse Error|ERROR|USER ERROR):[^\n]*(\n\s+at:[^\n]*)*""").findAll(r.out).map { it.value }.distinct().take(12)
         c.console += r.out.lines().filter { it.isNotBlank() && !it.startsWith("Godot Engine v") }.takeLast(30)
         c.notes += "Godot 헤드리스 실행은 화면을 캡처하지 않습니다"
@@ -1050,7 +1055,8 @@ except Exception as _e:
             lines += "\n화면 분석 (${if (req.expect.isNotBlank()) "기대: " + req.expect else "실행 마지막 화면"}):\n" + inspectScreen(it, req.expect, kind)
         }
         if (c.notes.isNotEmpty()) lines += "\n참고:\n" + c.notes.joinToString("\n") { "- $it" }
-        return PlayResult(lines.joinToString("\n"), c.errors.size + c.failed.size)
+        val observed = !cancelled() && (c.observed || c.screenshot != null)
+        return PlayResult(lines.joinToString("\n"), c.errors.size + c.failed.size, observed)
     }
 }
 
@@ -1079,6 +1085,7 @@ object DevRunner {
         val out = mutableListOf<String>()
         var failed = 0
         var ok = true
+        val ran = mutableListOf<String>()
         for (p in plans) {
             if (cancelled()) break
             val cwd = root.resolve(p.dir)
@@ -1094,10 +1101,12 @@ object DevRunner {
             val r = DebugRunner.proc(listOf(bin) + p.args, cwd, timeoutMs = 900_000, cancelled = cancelled, maxOut = 6_000_000) { line ->
                 if ("\"type\":\"testDone\"" in line) { done++; progress("🧪 테스트 실행 중: ${p.label} · ${done}개 끝 · ${(System.currentTimeMillis() - t0) / 1000}초") }
             }
+            ran += p.label
             if (r.timedOut) { out += "[TEST ${p.label}] 15분 안에 끝나지 않아 멈췄습니다 (무한 대기 테스트가 있는지 확인)."; ok = false; continue }
             val dart = p.kind == "flutter" || p.kind == "dart"
             val sum = if (dart) DevKit.parseDartJson(r.out, root.toString()) else DevKit.parseTestText(p.kind, r.out, r.code)
             if (dart) { if (!sum.parsed) sum.ok = r.code == 0 else if (r.code != 0 && sum.failed.isEmpty()) sum.ok = false }
+            if (sum.passed == 0 && AgentWorkflow.emptyTestRun(r.out)) sum.ok = false
             val tail = BuildCheck.failureTail(r.out.lines().filter { !it.trim().startsWith("{") }.joinToString("\n"), 12)
             var text = DevKit.formatTestSummary(p.label, sum, tail) + " (${(System.currentTimeMillis() - t0) / 1000}초)"
             if (!sum.ok) text += DevKit.installFailureHint(tail)
@@ -1105,7 +1114,7 @@ object DevRunner {
             failed += sum.failed.size
             ok = ok && sum.ok
         }
-        return TestReport(ok, out.joinToString("\n\n"), failed, plans.map { it.label })
+        return TestReport(ok && !cancelled() && ran.size == plans.size, out.joinToString("\n\n"), failed, ran)
     }
 
     fun runDepsAction(root: Path, a: DevKit.DepsAction, cancelled: () -> Boolean): Pair<Boolean, String> {

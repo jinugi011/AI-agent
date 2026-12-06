@@ -12,7 +12,7 @@ if (isAndroid) layout.buildDirectory.set(layout.projectDirectory.dir("build-andr
 providers.gradleProperty("buildOutput").orNull?.let { layout.buildDirectory.set(layout.projectDirectory.dir(it)) }
 
 group = "com.localagent"
-version = "0.9.26"
+version = "0.9.28"
 
 repositories {
     mavenCentral()
@@ -23,7 +23,12 @@ kotlin { jvmToolchain(21) }
 
 dependencies {
     intellijPlatform {
-        local(providers.gradleProperty(if (isAndroid) "androidStudioPath" else "localIdePath"))
+        val ideVersion = providers.gradleProperty("ciIdeVersion").orNull
+        if (ideVersion != null && !isAndroid) {
+            intellijIdeaCommunity(ideVersion)
+        } else {
+            local(providers.gradleProperty(if (isAndroid) "androidStudioPath" else "localIdePath"))
+        }
     }
     testImplementation(kotlin("test"))
     testImplementation("junit:junit:4.13.2")

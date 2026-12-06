@@ -672,6 +672,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       steps: run?.steps ?? 0,
       duration_sec: run?.durationSec ?? 0,
       outcome: run?.outcome ?? '완료',
+      verification_status: run?.verificationStatus ?? 'not_run',
       changed_files: changedFiles,
       test_results: (run?.testResults ?? []).slice(0, 30),
       tool_logs: (run?.toolLogs ?? []).slice(0, 120),

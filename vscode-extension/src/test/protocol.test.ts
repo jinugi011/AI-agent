@@ -1,6 +1,6 @@
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
-import { applySearchReplace, applyVerifiedEdit, describeCall, lineDiffStats, parseGrepArg, parseToolCalls, readSpan, stripToolBlocks } from '../protocol';
+import { applySearchReplace, applyVerifiedEdit, describeCall, lineDiffStats, parseGrepArg, parseToolCalls, readSpan, stripToolBlocks, toolDocs } from '../protocol';
 import { extractOutline, formatGrep, scoreFileMatch } from '../grepFormat';
 
 test('여러 도구를 등장 순서대로 파싱', () => {
@@ -212,6 +212,15 @@ test('formatGrep 소스 우선 정렬 · scoreFileMatch · extractOutline', () =
   assert.ok(scoreFileMatch('frontend/src/views/safety/PTW2010/PTW2011.tsx', 'PTW2011') > scoreFileMatch('docs/PTW2011.md', 'PTW2011'));
   const outline = extractOutline('export const wizStep = {\n  barCard: "bg-white",\n};\nexport function render() {}\n', 'common-wizard.ts');
   assert.ok(outline.some((l) => l.includes('barCard')) && outline.some((l) => l.includes('render')));
+});
+
+test('toolDocs 조건부 주입: 업무 코딩 시 IMAGE/PLAY/MCP/CONNECT 생략해 프롬프트 다이어트', () => {
+  const full = toolDocs();
+  const slim = toolDocs({ includeImage: false, includePlay: false, includeMcp: false, isRemote: true });
+  assert.ok(full.includes('<<<IMAGE') && full.includes('<<<CONNECT') && full.includes('<<<MCP'));
+  assert.ok(!slim.includes('<<<IMAGE') && !slim.includes('<<<CONNECT') && !slim.includes('<<<MCP'));
+  assert.ok(slim.includes('<<<FIND') && slim.includes('<<<OUTLINE') && slim.includes('<<<EDIT'));
+  assert.ok(slim.length < full.length - 1000);
 });
 
 test('범위 밖의 원문은 교체하지 않으며 블록 하나라도 실패하면 적용하지 않는다', () => {
