@@ -284,10 +284,11 @@ object DebugRunner {
         return pb
     }
 
-    fun proc(cmd: List<String>, cwd: Path? = null, env: Map<String, String> = emptyMap(), timeoutMs: Long = 60_000, cancelled: () -> Boolean = { false }): ProcResult {
+    fun proc(cmd: List<String>, cwd: Path? = null, env: Map<String, String> = emptyMap(), timeoutMs: Long = 60_000, cancelled: () -> Boolean = { false },
+             maxOut: Int = 400_000, onLine: ((String) -> Unit)? = null): ProcResult {
         val p = try { builder(cmd, cwd, env).start() } catch (e: Exception) { return ProcResult(-1, e.toString(), false) }
         val out = StringBuilder()
-        val reader = Thread { p.inputStream.bufferedReader().forEachLine { synchronized(out) { out.appendLine(it); if (out.length > 400_000) out.delete(0, 200_000) } } }
+        val reader = Thread { p.inputStream.bufferedReader().forEachLine { synchronized(out) { out.appendLine(it); if (out.length > maxOut) out.delete(0, maxOut / 2) }; onLine?.invoke(it) } }
             .apply { isDaemon = true; start() }
         val deadline = System.currentTimeMillis() + timeoutMs
         var timedOut = false
@@ -908,15 +909,25 @@ except Exception as _e:
     private fun playFlutter(root: Path, req: PlayRequest, c: Collected, cancelled: () -> Boolean) {
         val flutter = which("flutter") ?: run { c.notes += "flutter 명령을 찾지 못했습니다"; return }
         var device = req.target
-        if (device.isBlank()) {
+        fun listDevices(): List<com.google.gson.JsonObject> {
             val d = proc(listOf(flutter, "devices", "--machine"), root, timeoutMs = 60_000)
-            device = try {
-                val ok = JsonParser.parseString(d.out.substring(d.out.indexOf('['))).asJsonArray.map { it.asJsonObject }.filter { it.get("isSupported")?.asBoolean != false }
-                (ok.firstOrNull { it.get("targetPlatform").asString.startsWith("android") } ?: ok.firstOrNull { it.get("id").asString == "macos" }
-                    ?: ok.firstOrNull { it.get("id").asString == "chrome" } ?: ok.firstOrNull())?.get("id")?.asString ?: ""
-            } catch (e: Exception) { "" }
+            return try { JsonParser.parseString(d.out.substring(d.out.indexOf('['))).asJsonArray.map { it.asJsonObject } } catch (e: Exception) { emptyList() }
         }
-        if (device.isBlank()) { c.notes += "실행할 기기가 없습니다 (안드로이드 에뮬레이터를 켜거나 PLAY flutter <기기ID>)"; return }
+        if (device.isBlank()) device = DevKit.pickFlutterDevice(listDevices())
+        if (device.isBlank() && !cancelled()) {
+            // 켜진 기기가 없으면 에뮬레이터/시뮬레이터를 직접 켠다 (macOS 는 iOS 시뮬레이터 먼저) → 최대 2분 기다림
+            val em = proc(listOf(flutter, "emulators"), root, timeoutMs = 60_000)
+            val id = DevKit.pickEmulator(em.out, if (Shell.isWindows) "win32" else if (System.getProperty("os.name").lowercase().contains("mac")) "darwin" else "linux")
+            if (id.isNotEmpty()) {
+                c.started += "에뮬레이터 켜는 중: $id"
+                DevRunner.invalidateEnv(root)
+                proc(listOf(flutter, "emulators", "--launch", id), root, timeoutMs = 120_000, cancelled = cancelled)
+                var i = 0
+                while (i++ < 24 && device.isBlank() && !cancelled()) { Thread.sleep(5000); device = DevKit.pickFlutterDevice(listDevices()) }
+                if (device.isBlank()) c.notes += "에뮬레이터($id)를 켰지만 2분 안에 기기로 잡히지 않았습니다. 잠시 뒤 다시 PLAY 하세요."
+            }
+        }
+        if (device.isBlank()) { c.notes += "실행할 기기가 없습니다 (켤 수 있는 에뮬레이터도 없음 — Android Studio 에서 에뮬레이터를 만들거나 Xcode 시뮬레이터를 설치하세요. PLAY flutter <기기ID> 로 지정 가능)"; return }
         val seconds = if (req.seconds > 0) req.seconds else DebugKit.DEFAULT_SECONDS.getValue("flutter")
         c.started += "flutter run -d $device (빌드 후 ${seconds}초 관찰)"
         val adb = if (device.startsWith("emulator") || (device !in setOf("macos", "chrome", "linux", "windows") && Regex("""^[\w-]{6,}$""").matches(device))) which("adb") else null
@@ -930,6 +941,13 @@ except Exception as _e:
                     val bytes = pr.inputStream.readAllBytes()
                     if (pr.waitFor(10, TimeUnit.SECONDS) && bytes.size > 1000) c.screenshot = bytes
                 } catch (e: Exception) { }
+            } else if (System.getProperty("os.name").lowercase().contains("mac") && device !in setOf("macos", "chrome", "web-server")) {
+                // iOS 시뮬레이터 화면 캡처
+                Thread.sleep(1500)
+                val shot = Files.createTempFile("yang-sim", ".png")
+                val r2 = proc(listOf("xcrun", "simctl", "io", device, "screenshot", shot.toString()), timeoutMs = 20_000)
+                if (r2.code == 0) runCatching { c.screenshot = Files.readAllBytes(shot) }
+                runCatching { Files.deleteIfExists(shot) }
             }
         }
         if (!r.ready) c.errors += "앱이 시작되지 않았습니다 (빌드 실패 가능):\n${DebugKit.errorLines(r.out, 25).joinToString("\n").ifBlank { r.out.takeLast(2500) }}"
@@ -1033,5 +1051,89 @@ except Exception as _e:
         }
         if (c.notes.isNotEmpty()) lines += "\n참고:\n" + c.notes.joinToString("\n") { "- $it" }
         return PlayResult(lines.joinToString("\n"), c.errors.size + c.failed.size)
+    }
+}
+
+
+/** TEST · 의존성 후속 작업 · 개발 환경 요약 실행부 (VS Code debugRunner.ts runTests/runDepsAction/envSummary 와 같게) */
+object DevRunner {
+    data class TestReport(val ok: Boolean, val text: String, val failed: Int, val ran: List<String>)
+
+    private fun readRel(root: Path, rel: String): String? = try { Files.readString(root.resolve(rel)) } catch (e: Exception) { null }
+    private fun osName() = if (Shell.isWindows) "win32" else if (System.getProperty("os.name").lowercase().contains("mac")) "darwin" else "linux"
+
+    fun runTests(root: Path, targets: List<String>, cancelled: () -> Boolean, progress: (String) -> Unit): TestReport {
+        val ex = { r: String -> Files.exists(root.resolve(r)) }
+        val bad = targets.filter { !DevKit.safeRelPath(it) }
+        if (bad.isNotEmpty()) return TestReport(false, "[TEST] 작업 폴더 안의 상대 경로만 쓸 수 있습니다: ${bad.joinToString(", ")}", 0, emptyList())
+        val missing = targets.filter { !ex(it) }
+        if (missing.isNotEmpty()) return TestReport(false, "[TEST] 없는 경로: ${missing.joinToString(", ")} (FIND 로 경로를 확인하세요)", 0, emptyList())
+        val resolved = mutableListOf<String>()
+        for (t in targets) {
+            if (DevKit.isTestFile(t) || Files.isDirectory(root.resolve(t))) { resolved += t; continue }
+            val rel = DevKit.relatedTests(listOf(t), ex)
+            resolved += rel.ifEmpty { listOf(t.substringBeforeLast('/', "").ifEmpty { "." }) }
+        }
+        val plans = DevKit.testPlans(resolved.distinct().filter { it != "." }, ex, { readRel(root, it) }, Shell.isWindows)
+        if (plans.isEmpty()) return TestReport(false, "[TEST] 이 프로젝트의 테스트 도구를 찾지 못했습니다 (pubspec.yaml · package.json 의 test 스크립트 · pytest · gradle · maven). RUN 으로 직접 실행하세요.", 0, emptyList())
+        val out = mutableListOf<String>()
+        var failed = 0
+        var ok = true
+        for (p in plans) {
+            if (cancelled()) break
+            val cwd = root.resolve(p.dir)
+            val bin = when {
+                p.cmd.startsWith("./") -> cwd.resolve(p.cmd.removePrefix("./")).toString()
+                "node_modules/" in p.cmd -> root.resolve(p.cmd).toString()
+                else -> DebugRunner.which(p.cmd) ?: ""
+            }
+            if (bin.isEmpty()) { out += "[TEST ${p.label}] ${p.cmd} 명령을 찾지 못했습니다 (설치 안 됨 또는 PATH 에 없음)."; ok = false; continue }
+            val t0 = System.currentTimeMillis()
+            var done = 0
+            progress("🧪 테스트 실행 중: ${p.label}")
+            val r = DebugRunner.proc(listOf(bin) + p.args, cwd, timeoutMs = 900_000, cancelled = cancelled, maxOut = 6_000_000) { line ->
+                if ("\"type\":\"testDone\"" in line) { done++; progress("🧪 테스트 실행 중: ${p.label} · ${done}개 끝 · ${(System.currentTimeMillis() - t0) / 1000}초") }
+            }
+            if (r.timedOut) { out += "[TEST ${p.label}] 15분 안에 끝나지 않아 멈췄습니다 (무한 대기 테스트가 있는지 확인)."; ok = false; continue }
+            val dart = p.kind == "flutter" || p.kind == "dart"
+            val sum = if (dart) DevKit.parseDartJson(r.out, root.toString()) else DevKit.parseTestText(p.kind, r.out, r.code)
+            if (dart) { if (!sum.parsed) sum.ok = r.code == 0 else if (r.code != 0 && sum.failed.isEmpty()) sum.ok = false }
+            val tail = BuildCheck.failureTail(r.out.lines().filter { !it.trim().startsWith("{") }.joinToString("\n"), 12)
+            var text = DevKit.formatTestSummary(p.label, sum, tail) + " (${(System.currentTimeMillis() - t0) / 1000}초)"
+            if (!sum.ok) text += DevKit.installFailureHint(tail)
+            out += text
+            failed += sum.failed.size
+            ok = ok && sum.ok
+        }
+        return TestReport(ok, out.joinToString("\n\n"), failed, plans.map { it.label })
+    }
+
+    fun runDepsAction(root: Path, a: DevKit.DepsAction, cancelled: () -> Boolean): Pair<Boolean, String> {
+        val label = "${a.cmd} ${a.args.joinToString(" ")}${if (a.dir != ".") " (${a.dir})" else ""}"
+        val bin = DebugRunner.which(a.cmd) ?: return false to "[$label] ${a.cmd} 명령을 찾지 못했습니다."
+        val r = DebugRunner.proc(listOf(bin) + a.args, root.resolve(a.dir), timeoutMs = 900_000, cancelled = cancelled)
+        if (r.timedOut) return false to "[$label] 15분 안에 끝나지 않았습니다."
+        val body = r.out.trim().lines().filter { it.isNotBlank() && !Regex("""^\[INFO\]|Resolving dependencies|Downloading packages""").containsMatchIn(it) }.takeLast(15).joinToString("\n")
+        return (r.code == 0) to "[$label] exit code ${r.code}\n$body${if (r.code == 0) "" else DevKit.installFailureHint(r.out)}"
+    }
+
+    private val envCache = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, String>>()
+    fun invalidateEnv(root: Path) { envCache.remove(root.toString()) }
+
+    fun envSummary(root: Path): String {
+        envCache[root.toString()]?.let { (at, text) -> if (System.currentTimeMillis() - at < 600_000) return text }
+        val probes = DevKit.envProbes({ Files.exists(root.resolve(it)) }, { readRel(root, it) }, osName())
+        if (probes.isEmpty()) return ""
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(minOf(6, probes.size))
+        val results = try {
+            probes.map { p -> pool.submit<DevKit.EnvResult> {
+                val bin = DebugRunner.which(p.cmd)
+                if (bin == null) DevKit.EnvResult(p.label, false, "")
+                else { val r = DebugRunner.proc(listOf(bin) + p.args, root, timeoutMs = 30_000); DevKit.EnvResult(p.label, r.code == 0 && !r.timedOut, r.out) }
+            } }.map { it.get() }
+        } finally { pool.shutdown() }
+        val text = DevKit.formatEnv(osName(), System.getProperty("os.arch"), results)
+        envCache[root.toString()] = System.currentTimeMillis() to text
+        return text
     }
 }

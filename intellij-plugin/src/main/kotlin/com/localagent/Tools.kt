@@ -15,13 +15,16 @@ import java.io.File
 import java.nio.file.FileSystems
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.NoSuchFileException
+import java.nio.file.attribute.BasicFileAttributes
+import java.nio.file.attribute.FileTime
 import java.util.concurrent.TimeUnit
 import kotlin.io.path.isDirectory
 import kotlin.io.path.name
 import kotlin.io.path.relativeTo
 
 private val EXCLUDED_DIRS = setOf(
-    "node_modules", ".git", "dist", "build", "target", ".venv", "venv", "__pycache__", ".next",
+    "node_modules", ".git", ".yang", "dist", "build", "target", ".venv", "venv", "__pycache__", ".next",
     "Pods", ".dart_tool", ".gradle", "models", "out", ".idea",
 )
 private const val MAX_READ = 24_000 // 큰 파일 하나가 대화 예산을 다 쓰지 않게
@@ -40,17 +43,21 @@ interface ToolHost {
     fun registerProcess(p: Process?)
 }
 
+data class DiskVersion(val modified: FileTime, val created: FileTime, val size: Long, val key: Any?)
+data class ReadSnapshot(val text: String, val disk: DiskVersion?, val spans: List<Protocol.ReadSpan>)
+
 /** 대화 턴 단위 변경 기록: 원본 스냅샷으로 되돌리기. */
 class Checkpoint {
     val originals = LinkedHashMap<String, String?>() // 절대경로 → 원본(null = 새 파일)
     val binaries = HashMap<String, ByteArray>()       // 이미지 등 바이너리 원본
     val moves = mutableListOf<Pair<String, String>>() // 이동 기록 (원래 → 새), 되돌릴 때 역순
     val readPaths = HashSet<String>()     // 이번 턴에 READ 한 파일 (스타일 기준 확인용)
+    val reads = HashMap<Path, ReadSnapshot>()
     val styleChecked = HashSet<String>()  // 스타일 확인을 이미 한 새 파일
     val overwriteOk = HashSet<String>()   // 전체 재작성 경고를 이미 한 파일 (두 번째는 허용)
 
     fun record(path: Path, before: String?) {
-        originals.putIfAbsent(path.toString(), before)
+        if (!originals.containsKey(path.toString())) originals[path.toString()] = before
     }
 
     /** 바이너리 파일(이미지) 원본 기록: null = 새 파일 */
@@ -93,6 +100,13 @@ object FileOps {
         require(abs.startsWith(root.normalize())) { "프로젝트 밖 경로는 사용할 수 없습니다: $rel" }
         require(".git" !in abs.relativeTo(root).map { it.name }) { ".git 내부는 수정할 수 없습니다" }
         return abs
+    }
+
+    fun diskVersion(path: Path): DiskVersion? = try {
+        val attrs = Files.readAttributes(path, BasicFileAttributes::class.java)
+        DiskVersion(attrs.lastModifiedTime(), attrs.creationTime(), attrs.size(), attrs.fileKey())
+    } catch (_: NoSuchFileException) {
+        null
     }
 
     /** 에디터에 열린(저장 안 된) 내용까지 반영해 읽는다. */
@@ -187,10 +201,17 @@ object FileOps {
         return if (code.isEmpty()) "" else "작업 폴더($root)에 파일을 쓸 수 없습니다 · $osName · $code\n${permissionHelp(code)}"
     }
 
-    fun write(project: Project, path: Path, content: String, approve: ((String, String) -> Boolean)? = null) {
+    fun write(
+        project: Project,
+        path: Path,
+        content: String,
+        beforeWrite: (() -> Unit)? = null,
+        approve: ((String, String) -> Boolean)? = null,
+    ) {
         val text = content.replace("\r\n", "\n")
-        runCatching { ApplicationManager.getApplication().invokeAndWait {
+        val writeResult = runCatching { ApplicationManager.getApplication().invokeAndWait {
             WriteCommandAction.runWriteCommandAction(project, "Yang Coding 편집", "local-agent", {
+                beforeWrite?.invoke()
                 val parent = VfsUtil.createDirectoryIfMissing(path.parent.toString())
                     ?: throw IllegalStateException("폴더를 만들 수 없습니다: ${path.parent}")
                 val vf = parent.findChild(path.fileName.toString()) ?: parent.createChildData(this, path.fileName.toString())
@@ -202,9 +223,11 @@ object FileOps {
                     VfsUtil.saveText(vf, text)
                 }
             })
-        } } // 실패하면 아래에서 디스크에 직접 쓴다
+        } }
+        if (beforeWrite != null) writeResult.getOrThrow()
         // 디스크에 실제로 써졌는지 확인: IDE 파일 시스템이 어긋나 있으면(밖에서 만든 파일 등) 직접 쓰고 IDE 에 알린다
         if (runCatching { Files.readString(path).replace("\r\n", "\n") }.getOrNull() != text) {
+            check(beforeWrite == null) { "파일 저장 실패: 에디터의 현재 내용을 다시 확인하세요: $path" }
             var attempt = 0
             while (true) {
                 try {
@@ -318,16 +341,89 @@ fun executeTool(call: ToolCall, host: ToolHost): String {
         when (call) {
             is ToolCall.Read -> {
                 val path = FileOps.resolveInRoot(host.root, call.path)
+                val disk = FileOps.diskVersion(path)
+                val text = FileOps.read(path)
+                if (text == null && Files.isDirectory(path)) {
+                    // 폴더를 READ 하면 '파일 없음' 대신 폴더 목록 (모델이 test/ 같은 폴더를 READ 하는 일이 잦다)
+                    val items = WorkspaceInfo.listDir(host.root, path)
+                    val dirRel = call.path.trimEnd('/')
+                    emit("List $dirRel/", "done", "폴더 · ${items.size}개")
+                    "[READ ${call.path}] 폴더입니다 — 대신 목록을 보여 줍니다 (파일은 READ 경로/파일명).\n[LIST $dirRel] ${items.size}개 (폴더는 / 로 끝남)\n${items.joinToString("\n")}"
+                } else if (text == null) {
+                    emit("Read ${call.path}", "error", "파일 없음"); "[READ ${call.path}] 파일이 없습니다. 경로를 모르면 FIND 이름 또는 LIST 폴더 로 찾으세요."
+                } else {
+                    if (FileOps.diskVersion(path) != disk) return "[READ ${call.path}] 실패: 읽는 중 변경되었습니다. 다시 READ 하세요."
+                    val excerpt = Protocol.readExcerpt(text, call.start ?: 1, call.end, MAX_READ)
+                    val previous = host.checkpoint.reads[path]
+                    val spans = if (previous?.text == text && previous.disk == disk) previous.spans + excerpt.span else listOf(excerpt.span)
+                    host.checkpoint.reads[path] = ReadSnapshot(text, disk, spans)
+                    host.checkpoint.readPaths += call.path.removePrefix("./")
+                    val bodyLines = excerpt.body.split("\n")
+                    val pad = maxOf(4, excerpt.endLine.toString().length)
+                    val numbered = bodyLines.mapIndexed { i, l -> "${(excerpt.startLine + i).toString().padStart(pad)}| $l" }.joinToString("\n")
+                    emit("Read ${call.path}", "done", "${bodyLines.size}줄 / 전체 ${excerpt.totalLines}줄")
+                    "[READ ${call.path} lines ${excerpt.startLine}-${excerpt.endLine} / total ${excerpt.totalLines}]\n$numbered" +
+                        if (excerpt.truncated) "\n…(잘림: 나머지 줄은 <<<READ ${call.path}:${excerpt.endLine + 1}-${minOf(excerpt.totalLines, excerpt.endLine + 200)}>>> 또는 OUTLINE 으로 확인하세요)" else ""
+                }
+            }
+
+            is ToolCall.Find -> {
+                emit("Find \"${call.query}\"", "running")
+                val scored = mutableListOf<Pair<Int, String>>()
+                for (p in WorkspaceInfo.walkFiles(host.root, 60_000) { f -> f.relativeTo(host.root).none { it.name in EXCLUDED_DIRS } }) {
+                    if (host.isCancelled()) break
+                    val rel = host.root.relativize(p).toString().replace('\\', '/')
+                    val sc = ScreenFind.scoreFileMatch(rel, call.query)
+                    if (sc > 0) scored += sc to rel
+                }
+                scored.sortWith(compareByDescending<Pair<Int, String>> { it.first }.thenBy { it.second })
+                val top = scored.take(30).map { it.second }
+                emit("Find \"${call.query}\"", "done", "${top.size}개")
+                if (top.isEmpty()) "[FIND ${call.query}] 일치하는 파일이 없습니다. 키워드를 줄이거나 LIST . 으로 폴더 구조를 확인하세요."
+                else "[FIND ${call.query}] ${scored.size}개 중 상위 ${top.size}개\n${top.joinToString("\n")}"
+            }
+
+            is ToolCall.Outline -> {
+                val path = FileOps.resolveInRoot(host.root, call.path)
                 val text = FileOps.read(path)
                 if (text == null) {
-                    emit("Read ${call.path}", "error", "파일 없음"); "[READ ${call.path}] 파일이 없습니다."
+                    emit("Outline ${call.path}", "error", "파일 없음")
+                    "[OUTLINE ${call.path}] 파일이 없습니다. FIND 로 정확한 경로를 찾으세요."
                 } else {
-                    host.checkpoint.readPaths += call.path.removePrefix("./")
-                    val body = if (call.start != null) text.split("\n").let { it.subList((call.start - 1).coerceIn(0, it.size), (call.end ?: it.size).coerceIn(0, it.size)) }.joinToString("\n") else text
-                    val range = if (call.start != null) ":${call.start}-${call.end}" else ""
-                    emit("Read ${call.path}$range", "done", "${body.count { it == '\n' } + 1}줄")
-                    "[READ ${call.path}$range]\n" + if (body.length > MAX_READ) body.take(MAX_READ) + "\n…(잘림: 범위를 지정해 다시 READ 하세요)" else body
+                    val totalLines = text.replace("\r\n", "\n").count { it == '\n' } + 1
+                    val items = ScreenFind.extractOutline(text, call.path)
+                    emit("Outline ${call.path}", "done", "${items.size}개 심볼 · ${totalLines}줄")
+                    if (items.isEmpty()) "[OUTLINE ${call.path}] (전체 ${totalLines}줄 · 추출된 심볼 없음 — READ ${call.path}:1-120 으로 직접 확인하세요)"
+                    else "[OUTLINE ${call.path}] 총 ${totalLines}줄 · 심볼 ${items.size}개\n${items.joinToString("\n")}"
                 }
+            }
+
+            is ToolCall.Symbol -> {
+                emit("Symbol ${call.name}", "running")
+                val esc = Regex.escape(call.name)
+                val defPat = """(?:(?:export|public|private|protected|const|let|var|function|class|interface|type|enum|def|fun|val)\s+$esc\b|^\s*['"]?$esc['"]?\s*[:=(])"""
+                val hits = grepFiles(host.root, defPat, null, ignoreCase = true, word = false, filesOnly = false, context = 0) { host.isCancelled() }
+                emit("Symbol ${call.name}", "done", "${hits.size}건")
+                if (hits.isEmpty()) "[SYMBOL ${call.name}] 정의를 찾지 못했습니다. GREP -i ${call.name} 또는 FIND 로 찾아 보세요."
+                else "[SYMBOL ${call.name}] ${hits.size}건\n${ScreenFind.formatGrep(hits.take(40))}"
+            }
+
+            is ToolCall.Refs -> {
+                emit("Refs ${call.target}", "running")
+                val locM = Regex("""^(.+?):(\d+)(?::(\d+))?$""").find(call.target)
+                val symbolName = if (locM != null) {
+                    val p = FileOps.resolveInRoot(host.root, locM.groupValues[1])
+                    val lineIdx = (locM.groupValues[2].toInt() - 1).coerceAtLeast(0)
+                    val lineText = FileOps.read(p)?.replace("\r\n", "\n")?.split("\n")?.getOrNull(lineIdx).orEmpty()
+                    val mId = Regex("""(?:export|public|private|protected|const|let|var|function|class|interface|type|enum|def|fun|val)\s+([A-Za-z_${'$'}][\w${'$'}]*)|([A-Za-z_${'$'}][\w${'$'}]*)\s*[:=(]""").find(lineText)
+                    mId?.groupValues?.get(1)?.ifEmpty { mId.groupValues[2] } ?: Regex("""[A-Za-z_${'$'}][\w${'$'}]{2,}""").find(lineText)?.value.orEmpty()
+                } else call.target
+                val out = if (symbolName.isNotEmpty()) {
+                    grepFiles(host.root, symbolName, null, ignoreCase = false, word = true, filesOnly = false, context = 0) { host.isCancelled() }
+                } else emptyList()
+                emit("Refs ${call.target}", "done", "${out.size}건")
+                if (out.isEmpty()) "[REFS ${call.target}] 참조를 찾지 못했습니다."
+                else "[REFS ${call.target}] ${out.size}건\n${truncate(ScreenFind.formatGrep(out))}"
             }
 
             is ToolCall.ListFiles -> {
@@ -350,9 +446,16 @@ fun executeTool(call: ToolCall, host: ToolHost): String {
 
             is ToolCall.Grep -> {
                 emit("Grep ${call.pattern}", "running")
-                val lines = grepFiles(host.root, call.pattern) { host.isCancelled() }
-                emit("Grep ${call.pattern}", "done", "${lines.size}건")
-                "[GREP ${call.pattern}] ${lines.size}건${if (lines.size >= 200) " (200건까지만)" else ""}\n${truncate(lines.joinToString("\n"))}"
+                if (call.pattern.isBlank()) return "[GREP] 실패: 검색 패턴이 필요합니다."
+                var lines = grepFiles(host.root, call.pattern, call.scope, call.ignoreCase, call.word, call.filesOnly, call.context ?: 0) { host.isCancelled() }
+                var retried = false
+                if (lines.isEmpty() && !call.ignoreCase && Regex("[A-Za-z]").containsMatchIn(call.pattern)) {
+                    lines = grepFiles(host.root, call.pattern, call.scope, true, call.word, call.filesOnly, call.context ?: 0) { host.isCancelled() }
+                    retried = lines.isNotEmpty()
+                }
+                emit("Grep ${call.pattern}", "done", "${lines.size}건${if (retried) " (대소문자 무시)" else ""}")
+                val body = if (call.filesOnly) lines.joinToString("\n") else truncate(ScreenFind.formatGrep(lines))
+                "[GREP ${call.scope?.let { "$it :: " } ?: ""}${call.pattern}] ${lines.size}건${if (retried) " (대소문자 무시 재검색)" else ""}${if (lines.size >= 300) " (300건까지만 — 더 구체적인 패턴이나 경로로 좁히세요)" else ""}\n$body"
             }
 
             is ToolCall.Delete, is ToolCall.Move, is ToolCall.Mkdir -> fileOp(call, host) { t, st, d -> emit(t, st, d) }
@@ -360,7 +463,8 @@ fun executeTool(call: ToolCall, host: ToolHost): String {
             is ToolCall.Web, is ToolCall.Fetch, is ToolCall.Download, is ToolCall.Mcp -> internetTool(call, host) { t, st, d -> emit(t, st, d) }
 
             is ToolCall.Search -> {
-                val res = Clients.post("/api/style/search", mapOf("query" to call.query, "top_k" to 6, "project" to host.repoName.ifBlank { null }))
+                if (host.repoName.isBlank()) return "[SEARCH] 현재 프로젝트의 색인을 찾지 못했습니다. 이 작업 폴더에서 FIND, SYMBOL 또는 경로를 지정한 GREP을 사용하세요."
+                val res = Clients.post("/api/style/search", mapOf("query" to call.query, "top_k" to 6, "project" to host.repoName))
                 val hits = res.getAsJsonArray("hits")?.map { it.asJsonObject } ?: emptyList()
                 emit("Search \"${call.query}\"", "done", hits.joinToString(", ") { it.str("source") })
                 "[SEARCH ${call.query}]\n" + hits.joinToString("\n") {
@@ -371,8 +475,16 @@ fun executeTool(call: ToolCall, host: ToolHost): String {
             is ToolCall.Write, is ToolCall.Edit -> {
                 val rel = if (call is ToolCall.Write) call.path else (call as ToolCall.Edit).path
                 val path = FileOps.resolveInRoot(host.root, rel)
+                val disk = FileOps.diskVersion(path)
                 val before = FileOps.read(path)
-                var warn = ""
+                val snapshot = host.checkpoint.reads[path]
+                if (before != null && (snapshot?.text != before || snapshot.disk != disk)) {
+                    return "[${call.kind.uppercase()} $rel] 실패: 현재 파일의 수정 구간을 먼저 READ 하세요."
+                }
+                if (before != null && call is ToolCall.Write &&
+                    snapshot?.spans?.any { it.start == 0 && it.end == before.replace("\r\n", "\n").length } != true) {
+                    return "[FILE $rel] 실패: 부분 READ로 확인한 기존 파일은 EDIT로 수정하세요."
+                }
                 var styleNote = ""
                 if (call is ToolCall.Write && before == null && host.checkpoint.styleChecked.add(rel.removePrefix("./"))) {
                     // 같은 스타일 강제: 새 파일인데 같은 역할의 기존 파일을 아직 안 읽었으면 한 번 멈추고 그 파일을 보여 준다
@@ -393,12 +505,12 @@ fun executeTool(call: ToolCall, host: ToolHost): String {
                         return "[EDIT $rel] 파일이 없습니다. 새 파일은 FILE 블록으로 만드세요."
                     }
                     if (call.blocks.isEmpty()) return "[EDIT $rel] SEARCH/REPLACE 블록을 찾지 못했습니다. 형식을 확인하세요."
-                    val r = Protocol.applySearchReplace(before, call.blocks)
+                    val rangeHint = if (call.start != null && call.end != null) call.start..call.end else null
+                    val r = Protocol.applyVerifiedEdit(before, call.blocks, checkNotNull(snapshot).spans, rangeHint)
                     if (r.applied == 0) {
                         emit("Edit $rel", "error", r.failed.joinToString("\n"))
                         return "[EDIT $rel] 실패 (파일은 그대로):\n${r.failed.joinToString("\n")}\n위에 보인 실제 원문으로 SEARCH 를 고쳐 EDIT 를 다시 하세요. FILE 로 파일 전체를 다시 쓰지 마세요."
                     }
-                    if (r.failed.isNotEmpty()) warn = "\n일부 블록 실패:\n" + r.failed.joinToString("\n")
                     r.content
                 }
                 if (before == after) return "[${call.kind.uppercase()} $rel] 변경 사항 없음"
@@ -420,17 +532,48 @@ fun executeTool(call: ToolCall, host: ToolHost): String {
                 if (!host.approve("edit", title, "+$added −$removed")) {
                     emit(title, "denied"); return "[$title] 사용자가 거부했습니다."
                 }
-                host.checkpoint.record(path, before)
+                FileOps.write(host.project, path, after, beforeWrite = {
+                    check(FileOps.diskVersion(path) == disk && FileOps.read(path) == before) {
+                        "파일이 변경되었습니다. READ로 다시 확인하세요: $rel"
+                    }
+                    host.checkpoint.record(path, before)
+                })
+                host.checkpoint.reads.remove(path)
+                if (call is ToolCall.Edit) {
+                    // 결과에 줄 번호로 보여 준 구간은 READ 한 것으로 친다 (같은 곳을 이어서 고칠 때 다시 READ 하지 않게)
+                    val saved = FileOps.read(path)
+                    val spans = if (saved == null) emptyList() else Related.editedSpans(saved, call.blocks.map { it.replace })
+                    if (saved != null && spans.isNotEmpty()) host.checkpoint.reads[path] = ReadSnapshot(saved, FileOps.diskVersion(path), spans)
+                }
                 host.originals[id] = before ?: ""
-                FileOps.write(host.project, path, after) { t, d -> host.approve("run", t, d) }
                 emit(title, "done", id, mapOf("path" to rel, "added" to added, "removed" to removed))
-                "[$title] 완료 (+$added −$removed) · 저장 위치 $path$warn$styleNote"
+                val shown = if (call is ToolCall.Edit) Related.editedRegions(after, call.blocks.map { it.replace }) else ""
+                "[$title] 완료 (+$added −$removed) · 저장 위치 $path$styleNote$shown"
             }
 
             is ToolCall.Run -> {
                 val title = "Run: ${call.command}"
                 val install = AgentWorkflow.needsInstallApproval(call.command)
-                if ((install || !WorkspaceInfo.isReadOnlyGit(call.command)) && !host.approve(if (install) "install" else "run", title, if (install) "설치 명령을 실행할까요? 프로젝트/전역 환경이 변경될 수 있습니다.\n명령: ${call.command}\n작업 폴더: ${host.root}" else call.command)) {
+                // 되돌릴 수 없는 명령 (git clean · reset --hard · rm -rf …): 매번 경고 승인 + 실행 직전 작업물 자동 백업
+                val danger = AgentWorkflow.destructiveCommand(call.command)
+                var backupNote = ""
+                if (danger.isNotEmpty()) {
+                    if (!host.approve("danger", "⚠️ ${call.command}", AgentWorkflow.dangerDetail(call.command, danger,
+                            "허용하면 실행 직전에 커밋하지 않은 수정·새 파일을 ${Related.backupRoot()} 에 자동 백업합니다."))) {
+                        emit(title, "denied")
+                        return "[RUN ${call.command}] 사용자가 거부했습니다 (되돌릴 수 없는 명령: $danger). 이 명령 없이 요청을 진행하세요. 같은 효과를 내는 다른 삭제·초기화 명령으로 우회하지 마세요."
+                    }
+                    val note = Related.backupWorktree(host.root, host.repoName, call.command)
+                    backupNote = "\n[자동 백업] $note"
+                    emit("작업물 자동 백업", "done", note)
+                } else if (DevKit.updatesTestBaseline(call.command).isNotEmpty()) {
+                    // 골든·스냅샷 기준 덮어쓰기: 실패한 테스트를 '통과'로 바꿔 버릴 수 있어 매번 묻는다
+                    if (!host.approve("danger", "⚠️ ${call.command}", "테스트 기준 갱신: ${DevKit.updatesTestBaseline(call.command)}.\n화면·결과를 일부러 바꾼 경우에만 허용하세요. 실패를 감추려는 것이면 거부하세요.\n명령: ${call.command}")) {
+                        emit(title, "denied")
+                        return "[RUN ${call.command}] 사용자가 테스트 기준 갱신을 거부했습니다. 기준을 덮어쓰지 말고 코드를 고쳐 테스트를 통과시키세요."
+                    }
+                } else if ((install || !WorkspaceInfo.isReadOnlyGit(call.command)) && !host.approve(if (install) (if (DevKit.projectLocalInstall(call.command)) "deps" else "install") else "run", title,
+                        if (install) "${if (DevKit.projectLocalInstall(call.command)) "프로젝트 의존성을 받습니다 (이 프로젝트 폴더 안에만 설치)." else "설치 명령을 실행할까요? 전역 환경(이 PC 전체)이 변경될 수 있습니다."}\n명령: ${call.command}\n작업 폴더: ${host.root}" else call.command)) {
                     emit(title, "denied")
                     return "[RUN ${call.command}] 사용자가 실행을 거부했습니다. 다른 방법을 제안하거나 이유를 물어보세요."
                 }
@@ -441,13 +584,27 @@ fun executeTool(call: ToolCall, host: ToolHost): String {
                     emit(title, if (ok) "done" else "error", text.takeLast(3000))
                     return truncate(text)
                 }
-                val (code, out) = runProcess(Shell.command(call.command), host.root, host)
+                val (code, out) = runProcess(Shell.command(call.command), host.root, host, DevKit.commandTimeoutMs(call.command) / 1000)
                 val t = truncate(out.trim())
-                emit(title, if (code == 0) "done" else "error", "exit $code\n${t.takeLast(3000)}")
-                "[RUN ${call.command}] exit code $code\n$t"
+                val hint = if (code == 0) "" else DevKit.installFailureHint(out)
+                if (install || (code != 0 && Regex("command not found|is not recognized").containsMatchIn(out))) DevRunner.invalidateEnv(host.root)
+                emit(title, if (code == 0) "done" else "error", "exit $code\n${t.takeLast(3000)}$hint")
+                "[RUN ${call.command}] exit code $code\n$t$hint$backupNote"
             }
 
             is ToolCall.Image -> runImage(call, host) { t, st, d, imgs -> host.emit(mapOf("type" to "tool", "id" to id, "title" to t, "status" to st, "detail" to d, "images" to imgs)) }
+
+            is ToolCall.Test -> {
+                val title = "Test" + if (call.targets.isNotEmpty()) " " + call.targets.joinToString(" ") else " (전체)"
+                if (!host.approve("run", title, "테스트를 실행합니다 (프로젝트 코드가 실행됩니다).\n대상: ${call.targets.joinToString(", ").ifEmpty { "프로젝트 전체" }}")) {
+                    emit(title, "denied"); return "[TEST] 사용자가 실행을 거부했습니다."
+                }
+                emit(title, "running")
+                val rep = DevRunner.runTests(host.root, call.targets, { host.isCancelled() }) { d -> emit(title, "running", d) }
+                if ("찾지 못했습니다" in rep.text) DevRunner.invalidateEnv(host.root)
+                emit("$title — ${if (rep.ok) "통과" else "실패 ${rep.failed}"}", if (rep.ok) "done" else "error", rep.text.take(4000))
+                rep.text
+            }
 
             is ToolCall.Check -> {
                 emit("Check (정적 검사)", "running")
@@ -537,7 +694,7 @@ fun executeTool(call: ToolCall, host: ToolHost): String {
                     "[MODEL ${call.action}]\n$engLine\n$lines"
                 }
                 "download" -> {
-                    val res = Clients.post("/api/models/download", mapOf("model" to call.arg.ifBlank { "qwen3-coder-30b" }))
+                    val res = Clients.post("/api/models/download", mapOf("model" to call.arg.ifBlank { "qwen3.6-35b-a3b" }))
                     emit("Model download ${res.str("model")}", "done", res.str("status"))
                     "[MODEL download] ${res.str("model")}: ${res.str("status")}"
                 }
@@ -680,19 +837,101 @@ private fun runImage(call: ToolCall.Image, host: ToolHost, emit: (String, String
 }
 
 
-// ---- GREP (셸 없이: Windows 에서도 동작) ------------------------------------------------------------
-private fun grepFiles(root: Path, pattern: String, cancelled: () -> Boolean): List<String> {
-    val re = try { Regex(pattern) } catch (e: Exception) { Regex(Regex.escape(pattern)) }
+// ---- GREP (ripgrep 우선 → 없으면 JVM 순회 · scope/플래그/문맥줄 지원) --------------------------------
+private val rgBin: String? by lazy {
+    val exe = if (Shell.isWindows) "rg.exe" else "rg"
+    val candidates = listOf("/opt/homebrew/bin/$exe", "/usr/local/bin/$exe", "/usr/bin/$exe", exe)
+    candidates.firstOrNull { c ->
+        if (c == exe) runCatching { ProcessBuilder(exe, "--version").start().waitFor(2, TimeUnit.SECONDS) }.getOrDefault(false)
+        else File(c).canExecute()
+    }
+}
+
+private fun grepFiles(
+    root: Path,
+    pattern: String,
+    scope: String? = null,
+    ignoreCase: Boolean = false,
+    word: Boolean = false,
+    filesOnly: Boolean = false,
+    context: Int = 0,
+    cancelled: () -> Boolean,
+): List<String> {
+    val scoped = if (!scope.isNullOrBlank()) {
+        runCatching { FileOps.resolveInRoot(root, scope) }.getOrNull() ?: return emptyList()
+    } else root
+    val glob = scope?.takeIf { it.any { c -> c in "*?{}[]" } }?.let { root.relativize(scoped).toString().replace('\\', '/') }
+    val target = if (glob != null) root else scoped
+    if (!Files.exists(target)) return emptyList()
+    val targetRel = root.relativize(target).toString().replace('\\', '/')
+    val rg = rgBin
+    if (rg != null) {
+        val args = mutableListOf(rg, "--color", "never", "--max-columns", "300", "--max-columns-preview", "--max-filesize", "1M")
+        for (d in EXCLUDED_DIRS) { args += "-g"; args += "!**/$d/**" }
+        args += listOf("-g", "!*.min.*", "-g", "!*.map", "-g", "!*lock*")
+        if (filesOnly) args += "--files-with-matches"
+        else {
+            args += listOf("--line-number", "--with-filename", "--no-heading", "--max-count", "30")
+            if (context > 0) { args += "-C"; args += context.toString() }
+        }
+        if (glob != null) args += listOf("-g", glob)
+        if (ignoreCase) args += "-i"
+        if (word) args += "-w"
+        args += listOf("-e", pattern, "--", if (targetRel.isNotEmpty()) "./$targetRel" else ".")
+        val rgOut = runCatching {
+            val p = ProcessBuilder(args).directory(root.toFile()).start()
+            val lines = mutableListOf<String>()
+            val reader = p.inputStream.bufferedReader()
+            while (lines.size < 300 && !cancelled()) {
+                val raw = reader.readLine() ?: break
+                if (raw == "--") continue
+                val clean = raw.removePrefix("./").removePrefix(".\\")
+                    .replace(Regex("""^(.+?)([:-])(\d+)([:-])""")) { m ->
+                        m.groupValues[1].replace('\\', '/') + m.groupValues[2] + m.groupValues[3] + m.groupValues[4]
+                    }
+                lines += clean
+            }
+            if (lines.size >= 300 || cancelled()) p.destroyForcibly() else p.waitFor(10, TimeUnit.SECONDS)
+            val code = runCatching { p.exitValue() }.getOrDefault(0)
+            if (code == 2 && lines.isEmpty()) null else lines
+        }.getOrNull()
+        if (rgOut != null) return rgOut
+    }
+
+    val opts = if (ignoreCase) setOf(RegexOption.IGNORE_CASE) else emptySet()
+    val pat = if (word) """\b(?:$pattern)\b""" else pattern
+    val re = try { Regex(pat, opts) } catch (e: Exception) { Regex(Regex.escape(pattern), opts) }
     val out = mutableListOf<String>()
-    run {
-        val it = WorkspaceInfo.walkFiles(root, 50_000) { p -> p.relativeTo(root).none { seg -> seg.name in EXCLUDED_DIRS } }.iterator()
-        while (it.hasNext() && out.size < 200 && !cancelled()) {
-            val p = it.next()
-            val bytes = try { if (Files.size(p) > 1_000_000) continue else Files.readAllBytes(p) } catch (e: Exception) { continue }
-            if (bytes.take(4000).any { b -> b == 0.toByte() }) continue // 바이너리 제외
-            val rel = root.relativize(p).toString().replace('\\', '/')
-            bytes.toString(Charsets.UTF_8).split(Regex("\r?\n")).forEachIndexed { i, line ->
-                if (out.size < 200 && re.containsMatchIn(line)) out += "$rel:${i + 1}:${if (line.length > 300) line.take(300) + "…" else line}"
+    val matchers = if (glob == null) emptyList() else runCatching {
+        listOf(glob, glob.removePrefix("**/")).distinct().map { FileSystems.getDefault().getPathMatcher("glob:$it") }
+    }.getOrElse { return emptyList() }
+    val files = if (Files.isRegularFile(target)) listOf(target) else WorkspaceInfo.walkFiles(target, 150_000) { p ->
+        val rel = p.relativeTo(root)
+        rel.none { seg -> seg.name in EXCLUDED_DIRS } &&
+            (matchers.isEmpty() || matchers.any { it.matches(rel) }) &&
+            !Regex("""\.min\.|\.map$|lock""").containsMatchIn(p.fileName.toString())
+    }
+    for (p in files) {
+        if (out.size >= 300 || cancelled()) break
+        val bytes = try { if (Files.size(p) > 1_000_000) continue else Files.readAllBytes(p) } catch (e: Exception) { continue }
+        if (bytes.take(4000).any { b -> b == 0.toByte() }) continue
+        val rel = root.relativize(p).toString().replace('\\', '/')
+        val fileLines = bytes.toString(Charsets.UTF_8).split(Regex("\r?\n"))
+        var matched = 0
+        val emitted = HashSet<Int>()
+        for (i in fileLines.indices) {
+            if (out.size >= 300 || matched >= 30) break
+            if (re.containsMatchIn(fileLines[i])) {
+                matched++
+                if (filesOnly) { out += rel; break }
+                val lo = (i - context).coerceAtLeast(0)
+                val hi = (i + context).coerceAtMost(fileLines.lastIndex)
+                for (k in lo..hi) {
+                    if (out.size >= 300 || !emitted.add(k)) continue
+                    val sep = if (k == i) ":" else "-"
+                    val txt = if (fileLines[k].length > 300) fileLines[k].take(300) + "…" else fileLines[k]
+                    out += "$rel$sep${k + 1}$sep$txt"
+                }
             }
         }
     }

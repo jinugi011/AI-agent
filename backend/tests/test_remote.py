@@ -99,6 +99,20 @@ def test_remote_index_then_context(client):
     assert all(h["source"] != "../escape.py" for h in ctx["hits"])
 
 
+def test_context_does_not_search_other_projects_when_index_missing(client, monkeypatch):
+    from app import main as api
+
+    monkeypatch.setattr(api.remote, "get_project", lambda name: None)
+
+    def unexpected_search(*args, **kwargs):
+        pytest.fail("A missing project must not trigger global code search")
+
+    monkeypatch.setattr(api.vector_store, "search", unexpected_search)
+    response = client.post("/api/context", headers=auth(), json={"query": "cart", "project": "unknown-project"})
+    assert response.status_code == 200
+    assert response.json()["hits"] == []
+
+
 def test_llm_stream_reports_engine_error_as_done(client, monkeypatch):
     monkeypatch.setattr(settings, "engine_url", "http://127.0.0.1:9")  # 닫힌 포트
     r = client.post("/api/llm/generate", headers=auth(), json={"messages": [{"role": "user", "content": "hi"}]})

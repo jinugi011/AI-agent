@@ -12,13 +12,22 @@ fi
 
 case "$1" in
   engine)
+    # Ollama 브리지 (agent.env: ENGINE_BACKEND=ollama · ENGINE_OLLAMA_MODEL=qwen3.8:27b-mlx):
+    # 엔진과 같은 주소·API 로 Ollama 모델(MLX)을 제공 → 플러그인·백엔드는 그대로
+    if [ "${ENGINE_BACKEND:-llama}" = "ollama" ]; then
+      exec "$ROOT/backend/.venv/bin/python" "$ROOT/engine/ollama_bridge.py"
+    fi
+    # llama.cpp 엔진으로 돌아올 때: Ollama 에 올려 둔 모델을 내린다 (둘 다 올리면 메모리 부족)
+    if [ -n "${ENGINE_OLLAMA_MODEL:-}" ]; then
+      curl -s -m 20 http://127.0.0.1:11434/api/generate -d "{\"model\":\"$ENGINE_OLLAMA_MODEL\",\"keep_alive\":0}" >/dev/null 2>&1 || true
+    fi
     # 받는 중인 파일인지 (curl 이 쓰는 중이면 아직 덜 받은 것)
     downloading() { pgrep -fl curl 2>/dev/null | grep -q "$(basename "$1")"; }
     MODEL="${ENGINE_MODEL_PATH:-}"
     if [ -z "$MODEL" ] || [ ! -f "$MODEL" ] || downloading "$MODEL"; then
       [ -n "$MODEL" ] && echo "[service] 선택한 모델을 쓸 수 없음 (없거나 다운로드 중): $MODEL → 다른 모델로 시작" >&2
       MODEL=""
-      for f in Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf Qwen3.6-35B-A3B-UD-Q4_K_M.gguf Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf \
+      for f in Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf Qwen3.6-35B-A3B-UD-Q4_K_M.gguf \
                Qwen2.5-Coder-14B-Instruct-Q5_K_M.gguf Qwen2.5-Coder-7B-Instruct-Q5_K_M.gguf; do
         if [ -f "$ROOT/models/$f" ] && ! downloading "$ROOT/models/$f"; then MODEL="$ROOT/models/$f"; break; fi
       done

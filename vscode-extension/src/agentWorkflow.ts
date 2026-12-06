@@ -1,8 +1,48 @@
 /** Agent intent and approval rules. Pure functions shared by execution and tests. */
-export type ApprovalKind = 'edit' | 'run' | 'files' | 'index' | 'install' | 'target';
+export type ApprovalKind = 'edit' | 'run' | 'files' | 'index' | 'install' | 'deps' | 'target' | 'danger';
 
+/** install · danger(되돌릴 수 없는 명령)는 자동 허용·'항상 허용'과 무관하게 매번 묻는다 */
 export function shouldAskApproval(kind: ApprovalKind, automatic: boolean, remembered: boolean): boolean {
-  return kind === 'install' || (!automatic && !remembered);
+  return kind === 'install' || kind === 'danger' || (!automatic && !remembered);
+}
+
+/** '항상 허용'으로 기억하면 안 되는 승인 (매번 묻거나, 이번 요청 안에서만 기억) */
+export function rememberable(kind: ApprovalKind): boolean {
+  return kind !== 'install' && kind !== 'danger';
+}
+
+// 되돌릴 수 없게 작업물을 지우는 명령 (git clean 으로 작업한 코드를 모두 날린 사고 이후 추가)
+const DANGER_RULES: [RegExp, string][] = [
+  [/\bgit\b[^;&|\n]*?\sclean\b/, 'git clean — 커밋하지 않은 새 파일을 영구 삭제합니다'],
+  [/\bgit\b[^;&|\n]*?\sreset\b[^;&|\n]*--(?:hard|merge|keep)\b/, 'git reset --hard — 커밋하지 않은 수정 사항을 모두 버립니다'],
+  [/\bgit\b[^;&|\n]*?\scheckout\b[^;&|\n]*(?:\s--(?:\s|$)|\s\.(?:\s|$)|\s-f\b|--force|--theirs|--ours)/, 'git checkout -- / . — 파일의 수정 사항을 버립니다'],
+  [/\bgit\b[^;&|\n]*?\sswitch\b[^;&|\n]*(?:\s-f\b|--force|--discard-changes)/, 'git switch --discard-changes — 수정 사항을 버립니다'],
+  [/\bgit\b[^;&|\n]*?\sstash\s+(?:drop|clear)\b/, 'git stash drop/clear — 보관한 작업을 삭제합니다'],
+  [/\bgit\b[^;&|\n]*?\spush\b[^;&|\n]*(?:\s-f\b|--force|--mirror|--delete|\s-d\b|\s:\S)/, 'git push --force/--delete — 원격 이력을 덮어쓰거나 지웁니다'],
+  [/\bgit\b[^;&|\n]*?\sbranch\b[^;&|\n]*\s(?:-d|-D|--delete)\b/, 'git branch -D — 브랜치를 삭제합니다'],
+  [/\bgit\b[^;&|\n]*?\s(?:rebase|filter-branch|filter-repo|reflog\s+expire|update-ref\s+-d|gc\s+--prune)\b/, 'git 이력 재작성 — 커밋이 사라질 수 있습니다'],
+  [/(?:^|[;&|]\s*|\s)(?:sudo\s+)?rm\s+(?:-[a-z]*[rf][a-z]*\s+|--recursive\s+|--force\s+)+/i, 'rm -r/-f — 파일·폴더를 영구 삭제합니다 (휴지통 없음)'],
+  [/\b(?:rmdir|rd)\s+\/s\b|\bdel\s+(?:\/\w\s+)*\/[sq]\b/i, 'Windows 삭제 명령 — 파일·폴더를 영구 삭제합니다'],
+  [/\bremove-item\b[^;&|\n]*-(?:recurse|force)\b/i, 'Remove-Item -Recurse — 파일·폴더를 영구 삭제합니다'],
+  [/\bfind\b[^;&|\n]*\s-delete\b/, 'find -delete — 파일을 영구 삭제합니다'],
+  [/\b(?:drop\s+(?:table|database|schema)|truncate\s+table)\b/i, 'DB 데이터 삭제'],
+];
+
+/** 되돌릴 수 없는 명령이면 그 이유, 아니면 '' */
+export function destructiveCommand(command: string): string {
+  const c = command.replace(/\\/g, '/').replace(/[ \t]+/g, ' ');
+  for (const [re, why] of DANGER_RULES) if (re.test(c)) return why;
+  return '';
+}
+
+/** git clean 이 -x/-X 로 무시 파일(.env 등)까지 지우는지 */
+export function cleansIgnored(command: string): boolean {
+  return /\bgit\b[^;&|\n]*?\sclean\b[^;&|\n]*\s-[a-z]*[xX]/.test(command);
+}
+
+export function dangerDetail(command: string, why: string, backupNote: string): string {
+  return `⚠️ 되돌릴 수 없는 명령입니다: ${why}\n명령: ${command}\n\n${backupNote}\n\n` +
+    '요청하신 작업에 꼭 필요한 경우에만 허용하세요. 이 승인은 "항상 허용"으로 기억되지 않고 매번 묻습니다.';
 }
 
 export function verificationOutcome(command: string, result: string): boolean | undefined {
@@ -31,7 +71,12 @@ export function autoFixRequest(text: string): boolean {
 
 export const AGENT_WORKFLOW_RULES = `## 환경 준비·프로젝트 생성·오류 수정
 - 필요한 패키지/SDK/프로그램이 없으면 먼저 현재 OS, 버전, 프로젝트 설정과 설치 여부를 확인한다.
-- 설치할 이름·이유·프로젝트/전역 설치 범위·정확한 명령을 설명하고 RUN으로 요청한다. 설치는 자동 허용 설정과 무관하게 매번 승인받는다.
+- [개발 환경] 블록(설치된 SDK·도구·켜진 기기)을 먼저 보고, 없는 도구만 설치를 요청한다.
+- 설치할 이름·이유·프로젝트/전역 설치 범위·정확한 명령을 설명하고 RUN으로 요청한다. 전역 설치는 매번, 프로젝트 의존성(pub get·npm install 등)은 요청마다 한 번 승인받는다.
+- 패키지 추가는 버전을 짐작해 적지 말고 도구에 맡긴다: Flutter/Dart 는 \`flutter pub add 이름\` (dev 는 \`flutter pub add dev:이름\`), Node 는 \`npm install 이름\`.
+- pubspec.yaml 을 바꾸면 pub get, Drift·Riverpod·json_serializable·freezed 처럼 \`part '*.g.dart'\` 를 쓰는 파일을 바꾸면 build_runner 를 에이전트가 자동으로 이어서 실행한다 (.g.dart 를 손으로 쓰지 않는다).
+- 테스트는 RUN 대신 TEST 로 실행한다. 실패하면 테스트 기대값을 바꾸지 말고 코드를 고친다. 골든·스냅샷 기준 갱신(--update-goldens, -u)은 화면을 일부러 바꾼 경우에만, 사용자 승인으로.
+- 설치·빌드가 실패하면 [실패 원인 추정]을 읽고 같은 명령을 그대로 반복하지 않는다.
 - 거부된 설치는 다른 명령이나 스크립트로 우회하거나 반복하지 않는다. 가능한 대안을 설명한다. sudo/관리자 암호를 채팅으로 요구하지 않는다.
 - [새 프로젝트 생성] 요청은 지정한 이름·유형·언어·기획을 그대로 사용한다. LIST로 대상이 비었는지 먼저 확인한다.
 - 기존 코드가 있으면 덮어쓰지 말고 새 하위 폴더 또는 기존 프로젝트 확장 중 무엇을 원하는지 확인한다. 선택한 언어·프레임워크를 임의로 바꾸지 않는다.
@@ -47,7 +92,17 @@ export const AGENT_WORKFLOW_RULES = `## 환경 준비·프로젝트 생성·오�
 - 사용처가 있으면 계획에 "바꿀 정의 → 함께 고칠 파일 목록"을 적고, 같은 작업 안에서 호출부까지 모두 맞춘다. 정의만 고치고 끝내지 않는다.
 - 꼭 필요하지 않으면 기존 시그니처를 유지한다: 인자는 끝에 선택값으로 추가하고, 이름을 바꿔야 하면 사용처를 모두 바꾼다.
 - 백엔드(Controller·Service·DTO·Mapper XML)와 프론트(API 호출·타입·화면)가 같은 필드명·경로를 쓰므로 한쪽을 바꾸면 반대쪽도 확인한다.
-- 수정 후 [영향 범위] 안내가 오면 나열된 파일을 READ 해 확인하고 필요한 곳을 고친다. 자동 검사 오류가 다른 파일에서 나도 내 수정 때문이면 고친다.`;
+- 수정 후 [영향 범위] 안내가 오면 나열된 파일을 READ 해 확인하고 필요한 곳을 고친다. 자동 검사 오류가 다른 파일에서 나도 내 수정 때문이면 고친다.
+- READ 결과에 붙는 [관련 코드] (이 파일이 쓰는 정의 · 이 파일을 쓰는 곳 · 테스트)를 보고 수정 계획을 세운다. 시그니처를 추측하지 말고 거기 나온 실제 정의를 따른다.
+
+## 작업 범위 · 사용자 작업물 보호 (반드시 지킨다)
+- 요청을 끝낼 때까지 스스로 반복(조회 → 수정 → 검사 → 수정)하되, 요청과 직접 관련된 파일·기능만 고친다.
+- 요청과 관련 없는 작업 — 다른 기능 리팩터링, 무관한 경고·스타일 정리, 파일 정리·삭제, 의존성 변경, 설정 변경, git 정리 — 은 하지 않는다.
+  필요해 보이면 하지 말고, 마지막 답변에 "추가로 하면 좋은 일"로 제안만 하거나 먼저 물어본다.
+- 요청에 나오지 않은 파일을 고칠 때는 사용자 확인 창이 뜬다. 거부되면 그 파일은 고치지 않는다.
+- git clean · git reset --hard · git checkout -- · git restore · git stash drop · push --force · rm -rf 같은 되돌릴 수 없는 명령은
+  사용자가 그 명령을 직접 요청한 경우가 아니면 절대 쓰지 않는다. 사용자의 커밋하지 않은 코드가 영구히 사라진다.
+  내가 고친 것을 되돌리려면 EDIT 로 원래대로 고치거나 사용자에게 /undo 를 안내한다. 빌드 산출물 정리는 빌드 도구(mvn clean 등)를 쓴다.`;
 
 /** 색상·배경·글꼴·여백 같은 화면 스타일 변경 요청 */
 export const STYLE_REQ_RE = /(배경|글자|폰트|테두리|여백|간격)?\s*(색|색상|컬러|color|배경|background|폰트|font|테두리|border|여백|padding|margin|간격|크기|둥글)/i;

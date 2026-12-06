@@ -65,7 +65,7 @@ def test_failure_keeps_previous_data():
 def test_remote_jobs_coalesce(monkeypatch, tmp_path):
     from app import remote
     monkeypatch.setattr(remote, "REGISTRY", tmp_path / "rp.json")
-    monkeypatch.setattr(remote.archinfo, "is_fresh", lambda n: True)
+    monkeypatch.setattr(remote.archinfo, "is_fresh", lambda project, n_files=None: True)
     calls = []
     gate = threading.Event()
 

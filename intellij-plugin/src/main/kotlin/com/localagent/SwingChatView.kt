@@ -85,6 +85,7 @@ class SwingChatView(private val send: (String) -> Unit) {
     private val workMode = javax.swing.JComboBox(arrayOf("일반 코딩", "코드·프로젝트 질문", "자연어 하네스", "LangChain 구현", "LangChain 하네스", "오류 메시지 수정")).apply { toolTipText = "작업 방식" }
     private val stopBtn = JButton("중단").apply { isEnabled = false }
     private val assistants = HashMap<String, Pair<JEditorPane, StringBuilder>>()
+    private val progressLine = HashMap<String, String>()
     private val tools = HashMap<String, JEditorPane>()
     private val gson = Clients.gson
     private val pendingAtts = mutableListOf<String>()
@@ -196,10 +197,15 @@ class SwingChatView(private val send: (String) -> Unit) {
             }
             "assistant-delta" -> assistants[s("id")]?.let { (pane, sb) ->
                 sb.setLength(0); sb.append(s("text")) // 지금까지의 전체 답변이 온다
-                pane.text = wrap(md(Protocol.stripToolBlocks(sb.toString())))
+                pane.text = wrap(md(Protocol.stripToolBlocks(sb.toString())) + (progressLine[s("id")]?.let { "<div style='color:gray;font-size:90%'>${esc(it).replace("\n", "<br>")}</div>" } ?: ""))
                 scrollDown()
             }
-            "assistant-end" -> assistants[s("id")]?.let { (pane, sb) ->
+            "assistant-progress" -> assistants[s("id")]?.let { (pane, sb) ->
+                // 진행 상황 한 줄: 프롬프트 읽기 · 생각 중(토큰·마지막 생각) · 답 쓰는 중(쓰는 파일) · 경과 시간
+                progressLine[s("id")] = s("text")
+                pane.text = wrap(md(Protocol.stripToolBlocks(sb.toString())) + "<div style='color:gray;font-size:90%'>${esc(s("text")).replace("\n", "<br>")}</div>")
+            }
+            "assistant-end" -> assistants[s("id")]?.also { progressLine.remove(s("id")) }?.let { (pane, sb) ->
                 val body = md(Protocol.stripToolBlocks(sb.toString()))
                 pane.text = wrap(body + if (s("stats").isNotEmpty()) "<div style='color:gray;font-size:90%'>${esc(s("stats"))}</div>" else "")
             }
@@ -271,11 +277,11 @@ class SwingChatView(private val send: (String) -> Unit) {
     }
 
     private fun approvalCard(reqId: String, kind: String, title: String, detail: String): JComponent {
-        val head = when (kind) { "target" -> "🎯 수정 대상 확인 — 이 파일이 맞나요?"; "install" -> "패키지·프로그램 설치 승인"; "run" -> "명령 실행 승인"; "files" -> "파일·폴더 삭제/이동 승인"; "index" -> "프로젝트 분석·임베딩 승인"; else -> "파일 수정 승인" }
+        val head = when (kind) { "danger" -> "⚠️ 되돌릴 수 없는 명령 — 정말 실행할까요?"; "target" -> "🎯 수정 대상 확인 — 요청과 관련된 파일이 맞나요?"; "install" -> "패키지·프로그램 설치 승인 (이 PC 전체)"; "deps" -> "📦 프로젝트 의존성 받기 승인 (이 프로젝트 안에만)"; "run" -> "명령 실행 승인"; "files" -> "파일·폴더 삭제/이동 승인"; "index" -> "프로젝트 분석·임베딩 승인"; else -> "파일 수정 승인" }
         val card = object : JPanel(BorderLayout()) {
             override fun getMaximumSize(): Dimension = Dimension(Int.MAX_VALUE, preferredSize.height)
         }.apply {
-            border = JBUI.Borders.compound(JBUI.Borders.customLine(JBColor.ORANGE, 1), JBUI.Borders.empty(6))
+            border = JBUI.Borders.compound(JBUI.Borders.customLine(if (kind == "danger") JBColor.RED else JBColor.ORANGE, if (kind == "danger") 2 else 1), JBUI.Borders.empty(6))
             alignmentX = 0f
         }
         card.add(html("<b>$head</b><br><span style='font-family:monospace'>${esc(title)}</span>" +
@@ -289,7 +295,7 @@ class SwingChatView(private val send: (String) -> Unit) {
                 buttons.revalidate()
             }
         }
-        buttons.add(answer("allow", "허용")); if (kind != "install") buttons.add(answer("always", "항상 허용")); buttons.add(answer("deny", "거부"))
+        buttons.add(answer("allow", "허용")); if (kind != "install" && kind != "danger") buttons.add(answer("always", if (kind == "target" || kind == "deps") "이번 요청에선 묻지 않기" else "항상 허용")); buttons.add(answer("deny", "거부"))
         card.add(buttons, BorderLayout.SOUTH)
         return card
     }

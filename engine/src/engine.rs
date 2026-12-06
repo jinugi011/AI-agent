@@ -355,6 +355,10 @@ impl<'m> Engine<'m> {
         if let Some(c) = cp_at.filter(|&c| c < tokens.len()) { bounds.push(c); }
         bounds.push(tokens.len());
         let step = self.n_batch.max(1);
+        // 진행 상황(플러그인 상태 표시): '\u{0}' 로 시작하는 조각은 토큰이 아니라 상태 JSON (main.rs 가 {"status":…} 로 보냄)
+        let total_new = tokens.len() - common;
+        let mut last_report = Instant::now();
+        on_text(&format!("\u{0}{}", serde_json::json!({"phase": "prompt", "done": 0, "total": total_new, "cached": common})));
         for w in bounds.windows(2) {
             let (a, b) = (w[0], w[1]);
             let mut start = a;
@@ -366,6 +370,13 @@ impl<'m> Engine<'m> {
                 }
                 self.ctx.decode(&mut batch).map_err(|e| anyhow!("프롬프트 디코딩 실패: {e}"))?;
                 start = end;
+                if last_report.elapsed().as_millis() >= 1000 {
+                    last_report = Instant::now();
+                    let msg = format!("\u{0}{}", serde_json::json!({"phase": "prompt", "done": end - common, "total": total_new, "cached": common}));
+                    if !on_text(&msg) {
+                        bail!("요청이 취소되었습니다 (프롬프트 읽는 중)");
+                    }
+                }
             }
             if cp_at == Some(b) || sys_at == Some(b) {
                 // 순환 상태만 저장 (수십 MB) → 다음 요청이 여기서부터 이어 계산
@@ -409,6 +420,15 @@ impl<'m> Engine<'m> {
                 } else if think_tokens >= think_max {
                     force_end = true; // 추론이 너무 길면 끊고 답하게 한다
                 }
+                if in_think && !force_end && (think_tokens == 1 || last_report.elapsed().as_millis() >= 1000) {
+                    last_report = Instant::now();
+                    let tail: String = text.chars().rev().take(120).collect::<Vec<_>>().into_iter().rev().collect();
+                    let msg = format!("\u{0}{}", serde_json::json!({"phase": "think", "tokens": think_tokens, "budget": think_max, "tail": tail}));
+                    if !on_text(&msg) {
+                        finish_reason = "cancelled".into();
+                        break;
+                    }
+                }
                 batch.clear();
                 batch.add(token, n_past as i32, &[0], !force_end)?;
                 n_past += 1;
@@ -426,6 +446,7 @@ impl<'m> Engine<'m> {
                 }
                 self.ctx.decode(&mut batch).map_err(|e| anyhow!("토큰 디코딩 실패: {e}"))?;
                 if !in_think {
+                    on_text(&format!("\u{0}{}", serde_json::json!({"phase": "answer", "think_tokens": think_tokens})));
                     // 답은 이제부터 max_tokens 만큼 (남은 컨텍스트 안에서)
                     produced = 0;
                     max_new = req.max_tokens.min(n_ctx.saturating_sub(n_past + 1));

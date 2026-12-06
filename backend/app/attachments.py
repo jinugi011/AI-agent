@@ -32,6 +32,7 @@ MAX_VISION_PAGES = 10         # 비전 모델로 분석할 스캔 페이지 최�
 MIN_PAGE_CHARS = 40           # 이보다 글자가 적으면 스캔/그림 페이지로 보고 비전 분석
 MAX_IMAGE_SIDE = 1600         # 비전 모델에 넣기 전 긴 변 최대 픽셀 (토큰 수·메모리 제한)
 VISION_TIMEOUT = 600
+COMMON_PROJECT = "_common"     # NAS docs/공통 — 모든 프로젝트 검색에 함께 나온다
 
 IMAGE_EXT = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
 TEXT_EXT = {
@@ -110,7 +111,8 @@ CLASSIFY_PROMPT = "이 이미지의 종류를 다음 중 하나의 단어로만 
 _COMMON = "한국어로 답하세요. 이미지에 없는 내용은 절대 만들어 내지 마세요. 추측한 값은 '(추정)'이라고 표시하세요."
 KIND_PROMPTS = {
     "ui": "이 UI 화면(또는 디자인 시안)을 개발자가 그대로 코드로 구현할 수 있도록 분석해 주세요.\n"
-          "## 글자\n화면의 모든 글자를 위에서 아래, 왼쪽에서 오른쪽 순서로 빠짐없이 그대로.\n"
+          "## 화면 식별\n화면 ID(영문+숫자, 예: PTW1010)·메뉴 경로(브레드크럼)·탭·팝업 제목이 화면에 보이면 글자 그대로. 보이지 않으면 '없음' (지어내지 말 것).\n"
+          "## 글자\n화면의 모든 글자(제목·라벨·버튼·표 머리글·탭·안내 문구)를 위에서 아래, 왼쪽에서 오른쪽 순서로 빠짐없이 그대로. 한 줄에 하나씩.\n"
           "## 구조\n위에서 아래로 영역(헤더·사이드바·본문·카드·푸터)을 나누고, 영역마다 구성요소(버튼·입력창·링크·표·아이콘·이미지)를 "
           "글자, 위치(왼쪽/가운데/오른쪽), 대략 크기, 정렬, 간격과 함께 나열.\n"
           "## 모양\n모서리 둥글기, 그림자, 테두리, 글자 크기·굵기, 각 영역과 버튼의 색. " + _COMMON,
@@ -431,7 +433,10 @@ def delete(store: CodeVectorStore, att_id: str) -> bool:
 def search(store: CodeVectorStore, query: str, project: str = "", top_k: int = 4) -> List[Dict]:
     try:
         hits = store.query(COLLECTION, query, top_k=top_k, filters={"project": project})
+        if project and project != COMMON_PROJECT:  # 공통 문서도 함께 (점수순으로 섞음)
+            hits += store.query(COLLECTION, query, top_k=top_k, filters={"project": COMMON_PROJECT})
     except Exception:  # noqa: BLE001
         return []
+    hits = sorted(hits, key=lambda h: h.get("score", 0), reverse=True)[:top_k]
     return [{"score": h["score"], "source": h.get("source", ""), "attachment_id": h.get("attachment_id", ""),
              "kind": "attachment", "content": h.get("content", "")[:1200]} for h in hits]

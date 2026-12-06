@@ -19,6 +19,8 @@ import * as path from 'path';
 import * as vscode from 'vscode';
 import { backend } from './clients';
 import * as dk from './debugkit';
+import * as bc from './buildCheck';
+import * as dev from './devkit';
 
 const EXCLUDE = '**/{node_modules,.git,dist,build,target,.venv,venv,__pycache__,.next,Pods,.dart_tool,.gradle,models,out,.idea,coverage,Library,Temp,obj,.godot,.yang}/**';
 const CODE_EXT = /\.(py|m?jsx?|cjs|tsx?|dart|gd|cs|html?|json|kt|java|rs|go|lua|vue|svelte)$/i;
@@ -41,14 +43,15 @@ function readRel(root: string, rel: string): string | null {
 interface ProcResult { code: number | null; out: string; timedOut: boolean }
 
 /** 프로세스 실행 (셸 없이). timeoutMs 가 지나면 종료. */
-function proc(cmd: string, args: string[], opts: SpawnOptions & { timeoutMs?: number; signal?: AbortSignal } = {}): Promise<ProcResult> {
+function proc(cmd: string, args: string[], opts: SpawnOptions & { timeoutMs?: number; signal?: AbortSignal; maxOut?: number; onOut?: (chunk: string) => void } = {}): Promise<ProcResult> {
   return new Promise((resolve) => {
     let out = '';
     let timedOut = false;
     // Windows 의 .cmd/.bat(npm, flutter, tsc)은 셸로 실행해야 한다
     const shell = opts.shell ?? (process.platform === 'win32' && /\.(cmd|bat)$/i.test(cmd));
     const child = spawn(cmd, args, { ...opts, shell, windowsHide: true, env: { ...process.env, ...(opts.env ?? {}), FORCE_COLOR: '0', NO_COLOR: '1' } });
-    const onData = (d: Buffer) => { out += d.toString(); if (out.length > 400_000) out = out.slice(-200_000); };
+    const max = opts.maxOut ?? 400_000;
+    const onData = (d: Buffer) => { const t = d.toString(); out += t; opts.onOut?.(t); if (out.length > max) out = out.slice(-Math.floor(max / 2)); };
     child.stdout?.on('data', onData);
     child.stderr?.on('data', onData);
     const kill = () => { try { child.kill('SIGKILL'); } catch { /* 이미 종료 */ } };
@@ -796,15 +799,27 @@ async function playFlutter(root: string, req: dk.PlayRequest, c: Collected, sign
   if (!flutter) { c.notes.push('flutter 명령을 찾지 못했습니다'); return; }
   const env = await loginPathEnv();
   let device = req.target;
-  if (!device) {
+  const listDevices = async (): Promise<any[]> => {
     const d = await proc(flutter, ['devices', '--machine'], { cwd: root, timeoutMs: 60_000, env });
-    try {
-      const list: any[] = JSON.parse(d.out.slice(d.out.indexOf('[')));
-      const ok = list.filter((x) => x.isSupported !== false);
-      device = (ok.find((x) => String(x.targetPlatform).startsWith('android')) ?? ok.find((x) => x.id === 'macos') ?? ok.find((x) => x.id === 'chrome') ?? ok[0])?.id ?? '';
-    } catch { /* 기기 목록 해석 실패 */ }
+    try { return JSON.parse(d.out.slice(d.out.indexOf('['))); } catch { return []; }
+  };
+  if (!device) device = dev.pickFlutterDevice(await listDevices());
+  if (!device && !signal.aborted) {
+    // 켜진 기기가 없으면 에뮬레이터/시뮬레이터를 직접 켠다 (macOS 는 iOS 시뮬레이터 먼저) → 최대 2분 기다림
+    const em = await proc(flutter, ['emulators'], { cwd: root, timeoutMs: 60_000, env });
+    const id = dev.pickEmulator(em.out, process.platform);
+    if (id) {
+      c.started.push(`에뮬레이터 켜는 중: ${id}`);
+      envCache.delete(root);
+      await proc(flutter, ['emulators', '--launch', id], { cwd: root, timeoutMs: 120_000, env, signal });
+      for (let i = 0; i < 24 && !device && !signal.aborted; i++) {
+        await sleep(5000);
+        device = dev.pickFlutterDevice(await listDevices());
+      }
+      if (!device) c.notes.push(`에뮬레이터(${id})를 켰지만 2분 안에 기기로 잡히지 않았습니다. 잠시 뒤 다시 PLAY 하세요.`);
+    }
   }
-  if (!device) { c.notes.push('실행할 기기가 없습니다 (안드로이드 에뮬레이터를 켜거나 PLAY flutter <기기ID>)'); return; }
+  if (!device) { c.notes.push('실행할 기기가 없습니다 (켤 수 있는 에뮬레이터도 없음 — Android Studio 에서 에뮬레이터를 만들거나 Xcode 시뮬레이터를 설치하세요. PLAY flutter <기기ID> 로 지정 가능)'); return; }
   const seconds = req.seconds || dk.DEFAULT_SECONDS.flutter;
   c.started.push(`flutter run -d ${device} (빌드 후 ${seconds}초 관찰)`);
   const adb = String(device).startsWith('emulator') || /^[\w-]{6,}$/.test(device) ? await which('adb') : null;
@@ -823,6 +838,12 @@ async function playFlutter(root: string, req: dk.PlayRequest, c: Collected, sign
           ch.on('error', () => resolve(null));
         });
         if (s && s.length > 1000) c.screenshot = s;
+      } else if (process.platform === 'darwin' && !/^(macos|chrome|web-server)$/.test(device)) {
+        // iOS 시뮬레이터 화면 캡처
+        await sleep(1500);
+        const shot = path.join(os.tmpdir(), `yang-sim-${Date.now()}.png`);
+        const r2 = await proc('xcrun', ['simctl', 'io', device, 'screenshot', shot], { timeoutMs: 20_000 });
+        if (r2.code === 0 && exists(shot)) { c.screenshot = fs.readFileSync(shot); try { fs.unlinkSync(shot); } catch { /* 무시 */ } }
       }
     },
   });
@@ -950,4 +971,170 @@ export async function runPlay(root: vscode.Uri, req: dk.PlayRequest, signal: Abo
   }
   if (c.notes.length) lines.push(`\n참고:\n${c.notes.map((n) => '- ' + n).join('\n')}`);
   return { text: lines.join('\n'), screenshot: c.screenshot, errors: c.errors.length + c.failed.length };
+}
+
+// ---- 완료 전 빌드 확인 (Gradle · Maven · tsc) ---------------------------------------------------------
+export interface BuildReport { ran: string[]; errors: bc.BuildError[]; other: number; note: string; text: string }
+
+async function tscBin(root: string, dir: string): Promise<string | null> {
+  const exe = process.platform === 'win32' ? 'tsc.cmd' : 'tsc';
+  for (let d = path.join(root, dir); ; d = path.dirname(d)) {
+    const p = path.join(d, 'node_modules', '.bin', exe);
+    if (exists(p)) return p;
+    if (d === root || path.dirname(d) === d || !d.startsWith(root)) break;
+  }
+  return null;
+}
+
+/** 바꾼 파일이 속한 빌드를 돌려 컴파일 오류를 찾는다. 이번 수정과 관련된 오류만 errors 에, 나머지는 개수만 */
+export async function buildCheck(rootUri: vscode.Uri, changed: string[], signal: AbortSignal, progress: (s: string) => void): Promise<BuildReport> {
+  const root = rootUri.fsPath;
+  const targets = bc.buildTargets(changed, (rel) => exists(path.join(root, rel)));
+  const report: BuildReport = { ran: [], errors: [], other: 0, note: '', text: '' };
+  const env = await loginPathEnv();
+  const notes: string[] = [];
+  for (const t of targets) {
+    if (signal.aborted) break;
+    const cwd = path.join(root, t.dir);
+    let cmd = '';
+    let args: string[] = [];
+    if (t.kind === 'gradle') {
+      const w = path.join(cwd, process.platform === 'win32' ? 'gradlew.bat' : 'gradlew');
+      cmd = exists(w) ? w : (await which('gradle')) ?? '';
+      args = ['classes', '-q', '--console=plain'];
+    } else if (t.kind === 'maven') {
+      const w = path.join(cwd, process.platform === 'win32' ? 'mvnw.cmd' : 'mvnw');
+      cmd = exists(w) ? w : (await which('mvn')) ?? '';
+      args = ['-q', '-DskipTests', '-B', 'compile'];
+    } else if (t.kind === 'flutter') {
+      const isFlutter = /\bflutter\s*:/.test(readRel(root, path.join(t.dir, 'pubspec.yaml')) ?? '');
+      cmd = (await which(isFlutter ? 'flutter' : 'dart')) ?? '';
+      args = isFlutter ? ['analyze', '--no-pub', '--no-fatal-infos', '--no-fatal-warnings'] : ['analyze', '--fatal-infos=false', '--fatal-warnings=false'];
+    } else {
+      cmd = (await tscBin(root, t.dir)) ?? '';
+      args = ['--noEmit', '-p', cwd, '--pretty', 'false'];
+    }
+    const label = `${t.kind === 'tsc' ? 'tsc --noEmit' : t.kind === 'gradle' ? 'gradle classes' : t.kind === 'flutter' ? 'flutter analyze' : 'mvn compile'} (${t.dir})`;
+    if (!cmd) { notes.push(`${label}: 실행 도구가 없어 건너뜀`); continue; }
+    progress(`🔨 빌드 확인 중: ${label} …`);
+    const r = await proc(cmd, args, { cwd, env, timeoutMs: t.kind === 'tsc' || t.kind === 'flutter' ? 240_000 : 600_000, signal });
+    report.ran.push(label);
+    if (r.timedOut) { notes.push(`${label}: 시간 초과 (확인 못 함)`); continue; }
+    const errs = bc.parseBuildErrors(t.kind, r.out, t.dir, root);
+    if (r.code !== 0 && !errs.length) { notes.push(`${label}: 실패했지만 코드 오류 위치를 찾지 못함 (의존성·환경 문제일 수 있음)\n${bc.failureTail(r.out)}`); continue; }
+    for (const e of errs) {
+      if (bc.relevantError(e, changed, (rel) => readRel(root, rel))) report.errors.push(e);
+      else report.other++;
+    }
+  }
+  report.note = notes.join('\n');
+  const lines: string[] = [];
+  if (report.errors.length) {
+    lines.push(`[빌드 확인] ${report.ran.join(', ')} → 이번 수정과 관련된 컴파일 오류 ${report.errors.length}개:`);
+    report.errors.slice(0, 12).forEach((e, i) => {
+      lines.push(`- ${e.file}:${e.line} ${e.message}`);
+      if (i < 5) { const src = readRel(root, e.file); if (src) lines.push(dk.excerpt(src, e.line, 2).split('\n').map((l) => `    ${l}`).join('\n')); }
+    });
+    if (report.errors.length > 12) lines.push(`- …${report.errors.length - 12}개 더`);
+  } else if (report.ran.length) lines.push(`[빌드 확인] ${report.ran.join(', ')} → 이번 수정 관련 컴파일 오류 없음 ✓`);
+  if (report.other) lines.push(`(이번 수정과 무관해 보이는 기존 오류 ${report.other}개는 제외)`);
+  if (report.note) lines.push(report.note);
+  report.text = lines.join('\n');
+  return report;
+}
+
+
+// ---- TEST: 테스트 실행 → 실패만 정리 ------------------------------------------------------------
+
+export interface TestRunReport { ok: boolean; text: string; failed: number; ran: string[] }
+
+/** 대상(테스트 파일·소스 파일·없음=전체) → 테스트 실행 · 결과 요약. 소스 파일은 짝 테스트로 바꾼다. */
+export async function runTests(rootUri: vscode.Uri, targets: string[], signal: AbortSignal, progress: (s: string) => void): Promise<TestRunReport> {
+  const root = rootUri.fsPath;
+  const ex = (rel: string) => exists(path.join(root, rel));
+  const bad = targets.filter((t) => !dev.safeRelPath(t));
+  if (bad.length) return { ok: false, failed: 0, ran: [], text: `[TEST] 작업 폴더 안의 상대 경로만 쓸 수 있습니다: ${bad.join(', ')}` };
+  const missing = targets.filter((t) => !ex(t));
+  if (missing.length) return { ok: false, failed: 0, ran: [], text: `[TEST] 없는 경로: ${missing.join(', ')} (FIND 로 경로를 확인하세요)` };
+  // 소스 파일을 주면 짝 테스트로 (없으면 그 파일이 속한 프로젝트 전체)
+  const resolved: string[] = [];
+  for (const t of targets) {
+    const isTest = /(_test\.dart|\.(test|spec)\.[cm]?[jt]sx?|(^|\/)test_[^/]+\.py|_test\.py|_test\.go|Tests?\.(java|kt))$/.test(t);
+    const isDir = fs.statSync(path.join(root, t)).isDirectory();
+    if (isTest || isDir) { resolved.push(t); continue; }
+    const rel = dev.relatedTests([t], ex);
+    resolved.push(...(rel.length ? rel : [t.replace(/[^/]+$/, '').replace(/\/$/, '') || '.']));
+  }
+  const plans = dev.testPlans([...new Set(resolved)].filter((x) => x !== '.'), ex, (r) => readRel(root, r), process.platform === 'win32');
+  if (!plans.length) return { ok: false, failed: 0, ran: [], text: '[TEST] 이 프로젝트의 테스트 도구를 찾지 못했습니다 (pubspec.yaml · package.json 의 test 스크립트 · pytest · gradle · maven). RUN 으로 직접 실행하세요.' };
+  const env = await loginPathEnv();
+  const out: string[] = [];
+  let failed = 0;
+  let ok = true;
+  for (const p of plans) {
+    if (signal.aborted) break;
+    const cwd = path.join(root, p.dir);
+    const bin = p.cmd.startsWith('./') ? path.join(cwd, p.cmd.slice(2)) : p.cmd.includes('node_modules/') ? path.join(root, p.cmd) : (await which(p.cmd)) ?? '';
+    if (!bin) { out.push(`[TEST ${p.label}] ${p.cmd} 명령을 찾지 못했습니다 (설치 안 됨 또는 PATH 에 없음).`); ok = false; continue; }
+    const t0 = Date.now();
+    let lines = 0;
+    progress(`🧪 테스트 실행 중: ${p.label}`);
+    const r = await proc(bin, p.args, {
+      cwd, env, signal, timeoutMs: 900_000, maxOut: 6_000_000,
+      onOut: (chunk) => {
+        lines += (chunk.match(/"type":"testDone"/g) ?? []).length;
+        if (lines) progress(`🧪 테스트 실행 중: ${p.label} · ${lines}개 끝 · ${Math.round((Date.now() - t0) / 1000)}초`);
+      },
+    });
+    if (r.timedOut) { out.push(`[TEST ${p.label}] 15분 안에 끝나지 않아 멈췄습니다 (무한 대기 테스트가 있는지 확인).`); ok = false; continue; }
+    const sum = p.kind === 'flutter' || p.kind === 'dart' ? dev.parseDartJson(r.out, root) : dev.parseTestText(p.kind, r.out, r.code);
+    if (p.kind === 'flutter' || p.kind === 'dart') {
+      if (!sum.parsed) { sum.ok = r.code === 0; }
+      else if (r.code !== 0 && sum.failed.length === 0) sum.ok = false;
+    }
+    const tail = bc.failureTail(r.out.split('\n').filter((l) => !l.trim().startsWith('{')).join('\n'), 12);
+    let text = dev.formatTestSummary(p.label, sum, tail) + ` (${Math.round((Date.now() - t0) / 1000)}초)`;
+    if (!sum.ok) text += dev.installFailureHint(tail);
+    out.push(text);
+    failed += sum.failed.length;
+    ok &&= sum.ok;
+  }
+  return { ok, failed, ran: plans.map((p) => p.label), text: out.join('\n\n') };
+}
+
+// ---- 의존성 후속 작업 (pub get · build_runner) ---------------------------------------------------
+
+export async function runDepsAction(rootUri: vscode.Uri, a: dev.DepsAction, signal: AbortSignal): Promise<{ ok: boolean; text: string }> {
+  const cwd = path.join(rootUri.fsPath, a.dir);
+  const bin = await which(a.cmd);
+  const label = `${a.cmd} ${a.args.join(' ')}${a.dir !== '.' ? ` (${a.dir})` : ''}`;
+  if (!bin) return { ok: false, text: `[${label}] ${a.cmd} 명령을 찾지 못했습니다.` };
+  const r = await proc(bin, a.args, { cwd, env: await loginPathEnv(), signal, timeoutMs: 900_000 });
+  if (r.timedOut) return { ok: false, text: `[${label}] 15분 안에 끝나지 않았습니다.` };
+  const body = r.out.trim().split('\n').filter((l) => l.trim() && !/^\[INFO\]|^\s*$|Resolving dependencies|Downloading packages/.test(l)).slice(-15).join('\n');
+  return { ok: r.code === 0, text: `[${label}] exit code ${r.code}\n${body}${r.code === 0 ? '' : dev.installFailureHint(r.out)}` };
+}
+
+// ---- 개발 환경 요약 (세션당 한 번 · 10분 캐시) ---------------------------------------------------
+
+const envCache = new Map<string, { at: number; text: string }>();
+
+export function invalidateEnv(rootUri: vscode.Uri) { envCache.delete(rootUri.fsPath); }
+
+export async function envSummary(rootUri: vscode.Uri): Promise<string> {
+  const root = rootUri.fsPath;
+  const hit = envCache.get(root);
+  if (hit && Date.now() - hit.at < 600_000) return hit.text;
+  const probes = dev.envProbes((r) => exists(path.join(root, r)), (r) => readRel(root, r), process.platform);
+  if (!probes.length) return '';
+  const env = await loginPathEnv();
+  const results = await Promise.all(probes.map(async (p) => {
+    const bin = await which(p.cmd);
+    if (!bin) return { label: p.label, ok: false, out: '' };
+    const r = await proc(bin, p.args, { cwd: root, env, timeoutMs: 30_000 });
+    return { label: p.label, ok: r.code === 0 && !r.timedOut, out: r.out };
+  }));
+  const text = dev.formatEnv(process.platform, process.arch, results);
+  envCache.set(root, { at: Date.now(), text });
+  return text;
 }

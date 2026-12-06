@@ -13,12 +13,12 @@ class Settings:
     engine_url: str = os.getenv("ENGINE_URL", "http://127.0.0.1:18091")
     engine_timeout: float = float(os.getenv("ENGINE_TIMEOUT", "900"))
     model_path: str = os.getenv(
-        "ENGINE_MODEL_PATH", str(_ROOT / "models" / "Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf")
+        "ENGINE_MODEL_PATH", str(_ROOT / "models" / "Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf")
     )
 
     # 엔진이 없을 때만 쓰는 대체 경로
     ollama_host: str = os.getenv("OLLAMA_HOST", "http://localhost:11434")
-    default_model: str = os.getenv("OLLAMA_MODEL", "qwen2.5-coder:7b")
+    default_model: str = os.getenv("OLLAMA_MODEL", "qwen3.8:27b-mlx")
     llm_fallback_ollama: bool = os.getenv("LLM_FALLBACK_OLLAMA", "1") == "1"
 
     # 벡터 DB

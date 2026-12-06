@@ -93,6 +93,8 @@ body {
 .msg.assistant { padding: 0 2px; }
 .msg .stats { font-size: 10px; color: var(--muted); margin-top: 4px; }
 .typing { color: var(--muted); font-style: italic; }
+.progress { color: var(--muted); font-size: 0.92em; white-space: pre-wrap; margin-top: 4px; padding: 4px 8px; border-left: 2px solid var(--muted); opacity: 0.9; }
+.streaming:has(> .progress)::after { content: none; }
 .streaming::after { content: '▍'; color: var(--muted); animation: blink 1s steps(2) infinite; }
 @keyframes blink { 50% { opacity: 0; } }
 

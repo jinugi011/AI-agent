@@ -52,7 +52,13 @@ def fields() -> List[Dict]:
         {"key": "ENGINE_CTX", "label": "컨텍스트 길이 (토큰)", "type": "select", "service": "engine",
          "options": ["16384", "32768", "49152", "65536", "98304", "131072"], "default": "65536",
          "help": "길수록 큰 파일·긴 대화를 보지만 메모리를 더 쓰고 느려집니다. 36GB 맥 + Qwen3.6 은 65536 권장 "
-                 "(실측: 대화 6만 토큰에서 27 tok/s · 10만 토큰은 16 tok/s 로 느려지고 메모리 여유 10%). 플러그인은 이 값에 맞춰 대화 길이를 정합니다."},
+                 "(실측: 대화 6만 토큰에서 27 tok/s · 10만 토큰은 16 tok/s 로 느려지고 메모리 여유 10%). "
+                 "Qwen3.8 MLX(Ollama)는 32768 (Ollama 가 32K 로 올림 · 메모리 26GB). 플러그인은 이 값에 맞춰 대화 길이를 정합니다."},
+        {"key": "ENGINE_BACKEND", "label": "엔진 방식", "type": "select", "service": "engine",
+         "options": ["llama", "ollama"], "labels": ["llama.cpp (GGUF · Rust 엔진)", "Ollama (MLX)"], "default": "llama",
+         "help": "Ollama 는 Qwen3.8-27B MLX 처럼 Ollama 로 받은 모델을 씁니다 (같은 포트로 중계)."},
+        {"key": "ENGINE_OLLAMA_MODEL", "label": "Ollama 모델", "type": "select", "service": "engine",
+         "options": ["qwen3.8:27b-mlx"], "default": "qwen3.8:27b-mlx", "help": "엔진 방식이 Ollama 일 때만 씁니다."},
         {"key": "ENGINE_KV_TYPE", "label": "KV 캐시 형식", "type": "select", "service": "engine",
          "options": ["f16", "q8_0", "q4_0"], "default": "f16",
          "help": "f16 이 가장 빠름 (측정 결과). q8_0 은 메모리 절반, 조금 느림."},
@@ -114,32 +120,53 @@ def client_config() -> Dict:
 # ---- 모델 프리셋 (플러그인 /model · 관리 페이지 '모델 선택') -----------------------------------------
 PRESETS = [
     {"id": "coder", "label": "코딩 (Qwen3.6-35B-A3B)", "files": ["Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf", "Qwen3.6-35B-A3B-UD-Q4_K_M.gguf"],
-     "env": {"ENGINE_CTX": "65536", "ENGINE_KV_TYPE": "f16", "ENGINE_THINKING": "off"},
-     "help": "평소 코딩용. 빠름 (MoE · 활성 3B)."},
-    {"id": "coder-old", "label": "이전 코딩 (Qwen3-Coder-30B)", "files": ["Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf"],
-     "env": {"ENGINE_CTX": "32768", "ENGINE_KV_TYPE": "f16", "ENGINE_THINKING": "off"},
-     "help": "이전 기본 모델. 비교하거나 Qwen3.6 이 이상할 때."},
+     "env": {"ENGINE_BACKEND": "llama", "ENGINE_CTX": "65536", "ENGINE_KV_TYPE": "f16", "ENGINE_THINKING": "off"},
+     "help": "평소 코딩용. 빠름 (MoE · 활성 3B · 약 26~35 tok/s)."},
+    {"id": "coder-quality", "label": "고품질 코딩 (Qwen3.8-27B MLX)", "ollama": "qwen3.8:27b-mlx",
+     "env": {"ENGINE_BACKEND": "ollama", "ENGINE_OLLAMA_MODEL": "qwen3.8:27b-mlx", "ENGINE_CTX": "65536", "ENGINE_THINKING": "off"},
+     "help": "복잡한 추론·설계에 강함. Ollama MLX (약 23~34 tok/s · 컨텍스트 64K)."},
 ]
 
 
+def _ollama_models() -> List[str]:
+    tags = _get("http://127.0.0.1:11434/api/tags") or {}
+    return [m.get("name", "") for m in tags.get("models", [])]
+
+
+def _preset_ready(p: Dict) -> tuple:
+    """(사용 가능, 파일/모델 이름)"""
+    if p.get("ollama"):
+        return p["ollama"] in _ollama_models(), p["ollama"]
+    path = next((MODELS / f for f in p["files"] if (MODELS / f).exists()), None)
+    return (path is not None and not _downloading(path.name)), (path.name if path else p["files"][0])
+
+
 def presets() -> List[Dict]:
-    current = os.path.basename(read_env().get("ENGINE_MODEL_PATH", "") or (_get(f"{settings.engine_url}/health") or {}).get("model", {}).get("model_path", ""))
+    env = read_env()
+    backend = env.get("ENGINE_BACKEND", "llama")
+    current = os.path.basename(env.get("ENGINE_MODEL_PATH", "") or (_get(f"{settings.engine_url}/health") or {}).get("model", {}).get("model_path", ""))
     out = []
     for p in PRESETS:
-        path = next((MODELS / f for f in p["files"] if (MODELS / f).exists()), None)
-        out.append({"id": p["id"], "label": p["label"], "help": p["help"], "available": path is not None and not _downloading(path.name),
-                    "file": path.name if path else p["files"][0], "active": bool(path and path.name == current)})
+        ok, name = _preset_ready(p)
+        if p.get("ollama"):
+            active = backend == "ollama" and env.get("ENGINE_OLLAMA_MODEL", p["ollama"]) == p["ollama"]
+        else:
+            active = backend != "ollama" and name == current
+        out.append({"id": p["id"], "label": p["label"], "help": p["help"], "available": ok, "file": name, "active": active})
     return out
 
 
 def switch_model(preset_id: str) -> Dict:
     p = next((x for x in PRESETS if x["id"] == preset_id), None)
     if p is None:
-        raise ValueError(f"알 수 없는 모델: {preset_id} (coder | coder-old)")
-    path = next((MODELS / f for f in p["files"] if (MODELS / f).exists()), None)
-    if path is None or _downloading(path.name if path else p["files"][0]):
-        raise ValueError(f"{p['label']} 모델 파일이 아직 없습니다 (다운로드 중이거나 설치 전)")
-    r = save_config({"ENGINE_MODEL_PATH": str(path), **p["env"]})
+        raise ValueError(f"알 수 없는 모델: {preset_id} (coder | coder-quality)")
+    ok, name = _preset_ready(p)
+    if not ok:
+        raise ValueError(f"{p['label']} 모델이 아직 없습니다 (다운로드 중이거나 설치 전)")
+    values = dict(p["env"])
+    if not p.get("ollama"):
+        values["ENGINE_MODEL_PATH"] = str(MODELS / name)
+    r = save_config(values)
     action("restart-engine")
     return {"message": f"{p['label']} 로 바꿉니다. 모델 로딩까지 20~60초 걸립니다.", "changed": r["changed"]}
 

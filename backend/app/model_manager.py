@@ -29,8 +29,8 @@ class CatalogModel:
 
 
 CATALOG: List[CatalogModel] = [
-    CatalogModel("qwen3-coder-30b", "Qwen3-Coder 30B-A3B (Q4_K_M)", "unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF",
-                 "Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf", 18.6, 32768, "권장 · M3 Max 36GB · MoE 라 빠름"),
+    CatalogModel("qwen3.6-35b-a3b", "Qwen3.6 35B-A3B (UD-Q4_K_XL)", "unsloth/Qwen3.6-35B-A3B-GGUF",
+                 "Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf", 22.4, 65536, "기본 · MoE(활성 3B)라 빠름 · 25~35 tok/s"),
     CatalogModel("qwen2.5-coder-14b", "Qwen2.5-Coder 14B (Q5_K_M)", "bartowski/Qwen2.5-Coder-14B-Instruct-GGUF",
                  "Qwen2.5-Coder-14B-Instruct-Q5_K_M.gguf", 10.5, 32768, "메모리 여유가 적을 때"),
     CatalogModel("qwen2.5-coder-7b", "Qwen2.5-Coder 7B (Q5_K_M)", "bartowski/Qwen2.5-Coder-7B-Instruct-GGUF",

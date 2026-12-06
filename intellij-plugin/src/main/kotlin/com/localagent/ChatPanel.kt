@@ -38,7 +38,7 @@ private val HELP = """**사용법** — 자연어로 요청하면 됩니다. 예
 
 **슬래시 명령**
 - `/new` 새 대화 · `/stop` 중단 · `/undo` 마지막 턴의 파일 변경 되돌리기 · `/log` 작업 로그 콘솔 열기
-- `/model` 모델 목록 · `/model 코딩` 평소 코딩 (Qwen3.6) · `/model 이전` 이전 모델 (Qwen3-Coder-30B)
+- `/model` 모델 목록 · `/model 코딩` 평소 코딩 (Qwen3.6) · `/model 고품질` 고품질 코딩 (Qwen3.8-27B · 느림)
 - `/remember <style|preference|constraint> <global|language:x|profile:x|project> 내용`
 - `/task 요구사항` → 하네스(테스트 우선) 자동 구현 · `/connect 경로|URL` · `/reindex`
 - `/langchain 원하는 기능` 서버 LangChain으로 명세 생성 → 이 PC에서 구현 · `/langchain 하네스 목표와 완료 조건` 테스트 우선 구현
@@ -50,6 +50,7 @@ private val HELP = """**사용법** — 자연어로 요청하면 됩니다. 예
 **디버깅**
 - `/ask 질문` → 파일을 고치지 않고 코드·프로젝트에 대해 답변 (근거 파일:줄 포함) · 입력창 작업 방식에서 **코드·프로젝트 질문** 선택도 가능
 - `/refine 하고 싶은 일` → 요청을 목표·대상·지킬 것·영향 확인·완료 조건으로 정리해 입력창에 넣어 줌 (입력창의 ✨ 다듬기 버튼과 같음)
+- `/compact` → 대화를 요약해 압축 (길어진 대화로 느려졌을 때 · 앞 작업 내용은 요약으로 유지)
 - `/timeout` → 시간 제한 보기·바꾸기 (예: `/timeout idle 300` · `/timeout retry 3` · `/timeout reset`)
 - `/debug 증상` → 재현(실행) → 원인 위치 → 가설 → 임시 로그 → 수정 → 재검증 → 정리 순서로 버그 잡기
   예) `/debug 점프하면 캐릭터가 사라짐` · `/debug` (증상 없이: 실행해서 문제 찾기)
@@ -587,7 +588,7 @@ class ChatPanel(private val project: Project) : Disposable {
                 "/log" -> log.show()
                 "/model" -> pooled {
                     val action = parts.getOrElse(1) { "" }
-                    val preset = mapOf("코딩" to "coder", "coder" to "coder", "이전" to "coder-old", "30b" to "coder-old", "coder-old" to "coder-old")[action.lowercase()]
+                    val preset = mapOf("코딩" to "coder", "coder" to "coder", "고품질" to "coder-quality", "27b" to "coder-quality", "3.8" to "coder-quality", "coder-quality" to "coder-quality")[action.lowercase()]
                     if (action.isNotEmpty() && preset == null) return@pooled notice(direct(ToolCall.Model(action, parts.drop(2).joinToString(" "))))
                     try {
                         if (preset == null) {
@@ -596,7 +597,7 @@ class ChatPanel(private val project: Project) : Disposable {
                                 val mark = if (m.get("active").asBoolean) "✅" else if (m.get("available").asBoolean) "⬜" else "⏳"
                                 "- $mark **${m.get("label").asString}** — ${m.get("help").asString}" + if (m.get("available").asBoolean) "" else " (아직 없음)"
                             }
-                            return@pooled notice("$list\n\n`/model 코딩` · `/model 이전` 으로 바꿉니다 (엔진 재시작 20~60초).")
+                            return@pooled notice("$list\n\n`/model 코딩` · `/model 고품질` 으로 바꿉니다 (엔진 재시작 20~60초).")
                         }
                         val r = Clients.post("/api/admin/models", mapOf("preset" to preset))
                         notice(r.get("message").asString)
@@ -620,6 +621,10 @@ class ChatPanel(private val project: Project) : Disposable {
                 }
                 "/refine", "/다듬기" -> if (arg.isBlank()) notice("/refine 하고 싶은 일 — 예) /refine BIZALERT 등록하면 담당자한테 알림 보내줘 → 정리한 요청을 입력창에 넣어 드립니다")
                     else { post(mapOf("type" to "refining")); pooled { refine(arg) } }
+                "/compact", "/compress", "/압축" -> pooled {
+                    notice("🗜️ 대화를 요약해 압축하는 중…")
+                    notice(runCatching { session.compactNow() }.getOrElse { "압축 실패: ${it.message}" })
+                }
                 "/timeout", "/시간" -> pooled {
                     // /timeout · /timeout idle 300 · /timeout reset (IDE 설정에 저장 · -1 = 서버 값)
                     val st = AgentSettings.current

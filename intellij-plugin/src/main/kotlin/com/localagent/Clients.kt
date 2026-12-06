@@ -159,6 +159,7 @@ object Clients {
         think: Boolean? = null,
         thinkBudget: Int? = null,
         presencePenalty: Double? = null,
+        onStatus: ((com.google.gson.JsonObject) -> Unit)? = null,
         onToken: (String) -> Unit,
     ): Pair<String, GenerateStats?> {
         // Qwen3.x 권장 샘플링: top_p 0.95 · top_k 20 · min_p 0
@@ -211,6 +212,7 @@ object Clients {
                     val ev = JsonParser.parseString(line).asJsonObject
                     when {
                         ev.has("token") -> { val t = ev.get("token").asString; text.append(t); onToken(t) }
+                        ev.has("status") && ev.get("status").isJsonObject -> onStatus?.invoke(ev.getAsJsonObject("status"))
                         ev.has("done") -> {
                             ev.get("error")?.let { throw RuntimeException(it.asString) }
                             stats = GenerateStats(ev.get("completion_tokens")?.asInt ?: 0, ev.get("tokens_per_second")?.asDouble ?: 0.0)

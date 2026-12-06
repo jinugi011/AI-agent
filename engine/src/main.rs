@@ -37,10 +37,10 @@ struct Args {
     #[arg(long, env = "ENGINE_CTX", default_value_t = 32768)]
     ctx: u32,
     /// 프롬프트를 한 번에 넣는 토큰 수 (클수록 긴 프롬프트 처리가 빠름)
-    #[arg(long, default_value_t = 2048)]
+    #[arg(long, env = "ENGINE_BATCH", default_value_t = 2048)]
     batch: u32,
     /// GPU 한 번 연산 단위 (Metal 은 512 가 적당)
-    #[arg(long, default_value_t = 512)]
+    #[arg(long, env = "ENGINE_UBATCH", default_value_t = 512)]
     ubatch: u32,
     /// Metal 로 올릴 레이어 수 (999 = 전부)
     #[arg(long, default_value_t = 999)]
@@ -81,6 +81,8 @@ struct Args {
 
 enum Event {
     Token(String),
+    /// 진행 상황 (프롬프트 읽기 · 생각 중) → {"status": …}
+    Status(String),
     Done(Result<GenerateResponse, String>),
     /// /vision, /health 처럼 JSON 하나로 끝나는 응답
     Json(Result<serde_json::Value, String>),
@@ -109,6 +111,7 @@ fn stream_events(request: tiny_http::Request, rx: mpsc::Receiver<Event>) {
     for ev in rx {
         let (line, last) = match ev {
             Event::Token(t) => (serde_json::json!({ "token": t }).to_string(), false),
+            Event::Status(j) => (format!("{{\"status\":{j}}}"), false),
             Event::Done(Ok(res)) => {
                 let mut v = serde_json::to_value(&res).unwrap();
                 v["done"] = serde_json::Value::Bool(true);
@@ -410,7 +413,7 @@ fn main() -> Result<()> {
                 }
                 let streaming = req.stream;
                 let mut res = coder.as_mut().unwrap().engine()
-                    .generate_with(&req, &mut |t| !streaming || reply.send(Event::Token(t.to_string())).is_ok())
+                    .generate_with(&req, &mut |t| !streaming || reply.send(match t.strip_prefix('\u{0}') { Some(j) => Event::Status(j.to_string()), None => Event::Token(t.to_string()) }).is_ok())
                     .map_err(|e| format!("{e:#}"));
                 // GPU 디코딩 실패(메모리 부족 등) 뒤에는 컨텍스트가 망가진 채 남아 모든 요청이 실패했다 →
                 // 모델·컨텍스트를 새로 올리고, 프롬프트 단계(아직 토큰을 안 보냄) 실패면 한 번 다시 시도한다.
@@ -425,7 +428,7 @@ fn main() -> Result<()> {
                                 coder = Some(c);
                                 if retry {
                                     res = coder.as_mut().unwrap().engine()
-                                        .generate_with(&req, &mut |t| !streaming || reply.send(Event::Token(t.to_string())).is_ok())
+                                        .generate_with(&req, &mut |t| !streaming || reply.send(match t.strip_prefix('\u{0}') { Some(j) => Event::Status(j.to_string()), None => Event::Token(t.to_string()) }).is_ok())
                                         .map_err(|e| format!("{e:#}"));
                                 }
                             }

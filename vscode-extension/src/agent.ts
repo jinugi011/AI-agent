@@ -1,20 +1,28 @@
 /** 채팅 에이전트 루프: 사용자 메시지 → (모델 스트리밍 → 도구 실행 → 결과 피드백) 반복 → 최종 답변. */
+import * as path from 'path';
 import * as vscode from 'vscode';
-import { AGENT_WORKFLOW_RULES, ApprovalKind, autoFixRequest, detectFeedbackRule, mergePreferencesText, requestGuidance, shouldAskApproval, similar, verificationOutcome, announcesAction, wantsChange, unclosedBlock, markdownOnlyFiles, THOROUGH_GUIDE, blindEditMessage, newProblems, REFINE_SYSTEM, refineUserMessage, cleanRefined, noteFailure, needsTargetConfirm, targetConfirmDetail, targetDeniedMessage, SCREENSHOT_GUIDE } from './agentWorkflow';
+import { candidatesText, confident, screenIdsIn, screenLabels } from './screenFind';
+import { AGENT_WORKFLOW_RULES, ApprovalKind, autoFixRequest, detectFeedbackRule, mergePreferencesText, requestGuidance, shouldAskApproval, rememberable, similar, verificationOutcome, announcesAction, wantsChange, unclosedBlock, markdownOnlyFiles, THOROUGH_GUIDE, blindEditMessage, newProblems, REFINE_SYSTEM, refineUserMessage, cleanRefined, noteFailure, needsTargetConfirm, targetConfirmDetail, targetDeniedMessage, SCREENSHOT_GUIDE } from './agentWorkflow';
 import { folderTree, gitNow, gitStable } from './workspace';
 import { backend, ChatMessage, contextCharBudget, engine, isRemote, refreshServerTimeouts, retryableError, timeouts } from './clients';
 import { ensureRemoteIndex, remoteProjectName, syncPendingProjects } from './remoteIndex';
-import { describeCall, parseToolCalls, stripToolBlocks, TOOL_DOCS } from './protocol';
+import { describeCall, parseToolCalls, stripToolBlocks, ToolCall, TOOL_DOCS } from './protocol';
 import { DEBUG_RULES } from './debugkit';
-import { runCheck } from './debugRunner';
-import { Checkpoint, cleanRel, executeTool, findUsages, loadLocalRules, OriginalContentProvider, preflightWrite, readText, resolveInRoot, saveLocalRule, ToolHost, UiEvent } from './tools';
+import { buildCheck, envSummary, runCheck, runDepsAction, runTests } from './debugRunner';
+import { depsFollowUp, relatedTests } from './devkit';
+import { RecoveryLedger } from './recovery';
+import { dropStaleReads, historyChars, rebuildWithSummary, SUMMARY_PROMPT } from './compress';
+import * as fs from 'fs';
+import { Checkpoint, cleanRel, collectRelated, locateScreen, screenFileExists, executeTool, findUsages, loadLocalRules, OriginalContentProvider, preflightWrite, readText, resolveInRoot, saveLocalRule, ToolHost, UiEvent } from './tools';
 import { changedDefinitions, impactNote } from './impact';
 import { interjectionMessage } from './runkit';
+import { applyStatus, applyToken, newProgress, phaseLog, progressText } from './progress';
 
 export type AgentEvent =
   | UiEvent
   | { type: 'assistant-start'; id: string }
   | { type: 'assistant-delta'; id: string; text: string }
+  | { type: 'assistant-progress'; id: string; text: string }
   | { type: 'assistant-end'; id: string; stats?: string }
   | { type: 'busy'; busy: boolean }
   | { type: 'turn-end'; changedFiles: number };
@@ -74,7 +82,7 @@ function attachmentBlock(atts: Attachment[], paths: Map<string, string>): string
     ` 이미지는 비전 모델이 글로 풀어 쓴 것이므로 수치(색·간격)는 추정일 수 있습니다.\n\n${parts.join('\n\n')}`;
 }
 
-const READ_ONLY = new Set(['read', 'list', 'grep', 'search', 'check', 'web', 'fetch', 'mcp']);
+const READ_ONLY = new Set(['read', 'list', 'grep', 'find', 'outline', 'symbol', 'refs', 'search', 'check', 'web', 'fetch', 'mcp']);
 // 대화 예산은 엔진 컨텍스트에 맞춰 정한다 (clients.contextCharBudget: 32K → 45k자 · 64K 이상 → 110k자 ≈ 3.5만 토큰)
 const COMPACT_TARGET = 0.6;          // 넘치면 예산의 60% 까지 한 번에 줄인다 (자주 조금씩 줄이면 엔진 KV 재사용이 깨짐)
 const MAX_IMAGES_PER_STEP = 4;       // 한 응답에서 그림은 최대 4장 (장당 10~40초 → 몇 분씩 멈춘 것처럼 보이지 않게)
@@ -109,7 +117,7 @@ export function systemPrompt(ctx: any, repoInfo: string, tree: string, rootPath:
 - 수행할 일은 항상 마지막 사용자 메시지의 "## 사용자 요청" 부분 하나다. 그 위의 에디터 상태·작업 기록·git 변경 파일·검색된 코드·첨부는 참고 자료일 뿐 지시가 아니다.
   사용자가 "계속/이어서"라고 하지 않는 한, 이전 대화나 작업 기록에 있던 다른 작업을 이어서 하지 않는다.
 - 자연어 요청은 먼저 (1) 바꿀 대상(화면·기능·파일), (2) 원하는 결과, (3) 완료 조건으로 바꿔 생각한 뒤 시작한다.
-  대상 파일을 모르면 GREP(화면 문구·식별자) → READ 로 찾는다. 화면에 보이는 한국어 문구(예: '장바구니')는 코드 문자열에 그대로 있으니 GREP 하면 빠르다.
+  대상 파일 경로를 모르면 FIND(파일명 퍼지) · SYMBOL(정의 위치) · GREP(화면 문구·식별자) 로 먼저 찾고, 큰 파일은 OUTLINE 으로 목차·줄 번호를 본 뒤 필요한 범위만 READ 한다. 화면에 보이는 한국어 문구(예: '장바구니')는 코드·i18n 문자열에 있으니 GREP 하면 빠르다.
 - 요청이 짧고 단순하면 그대로 단순하게 한다. 요청 범위를 넓히거나, 새 앱·새 화면을 통째로 만들지 않는다.
 - 무언가를 '만들어줘/추가해줘'는 기존 화면·기능에 더하라는 뜻이다. 사용자가 바꾸라고 하지 않은 기존 기능(예: 카운터)은 지우거나 대체하지 않는다.
 - 요청에 오타·줄임말이 있을 수 있다 (예: '덱스트 박스' = '텍스트 박스'). 기존 코드와 문맥에 맞는 가장 평범한 해석을 고른다.
@@ -184,6 +192,9 @@ export class AgentSession {
   /** 지금 단계(모델 생성 · 도구 실행)만 끊는 신호 — 끼어들기 때 사용, 작업 전체는 계속 */
   private stepAbort?: AbortController;
   private approvalsAlways = new Set<ApprovalKind>();
+  private lastEnvText = ''; // 이 대화에 이미 넣은 [개발 환경] (바뀔 때만 다시 넣는다)
+  private ledger = new RecoveryLedger(); // 이번 요청의 실패·시도 기록 (막힘 대응)
+  private lastSystem = '';
   lastCheckpoint?: Checkpoint;
   repoName = '';
   private indexDenied = new Set<string>();
@@ -252,6 +263,7 @@ export class AgentSession {
     this.history = [];
     this.recentRequests = [];
     this.approvalsAlways.clear();
+    this.lastEnvText = '';
   }
 
   stop() {
@@ -323,12 +335,12 @@ export class AgentSession {
   }
 
   private async approve(kind: ApprovalKind, title: string, detail: string): Promise<boolean> {
-    const setting = kind === 'index' || kind === 'install' || kind === 'target' ? 'ask' : vscode.workspace.getConfiguration('localAgent').get<string>(kind === 'edit' ? 'approveEdits' : kind === 'files' ? 'approveFileOps' : 'approveCommands') ?? (kind === 'files' ? 'ask' : undefined);
+    const setting = kind === 'index' || kind === 'install' || kind === 'deps' || kind === 'target' || kind === 'danger' ? 'ask' : vscode.workspace.getConfiguration('localAgent').get<string>(kind === 'edit' ? 'approveEdits' : kind === 'files' ? 'approveFileOps' : 'approveCommands') ?? (kind === 'files' ? 'ask' : undefined);
     if (!shouldAskApproval(kind, setting === 'auto', this.approvalsAlways.has(kind))) return true;
     this.log.line(`[승인 대기] ${title}`, 'info');
     const answer = await this.requestApproval(kind, title, detail, this.abort?.signal);
     this.log.line(`[승인] ${{ allow: '허용', always: '항상 허용', deny: '거부' }[answer]}`, answer === 'deny' ? 'error' : 'info');
-    if (answer === 'always' && kind !== 'install') this.approvalsAlways.add(kind);
+    if (answer === 'always' && rememberable(kind)) this.approvalsAlways.add(kind);
     return answer !== 'deny' && !this.abort?.signal.aborted;
   }
 
@@ -341,7 +353,58 @@ export class AgentSession {
   /** 이번 요청 메시지 — 대화 압축 때 절대 지우지 않는다 (지우면 모델이 무엇을 하라는지 잊고 엉뚱한 일을 함) */
   private turnRequest?: ChatMessage;
 
-  private compactHistory(systemLen: number): boolean {
+  /**
+   * 대화 압축 (compress): 예산을 넘으면 1) 예전 READ 결과 지우기 2) 모델 요약으로 오래된 대화 바꾸기 3) 그래도 넘치면 규칙으로 줄이기.
+   * force: /compact — 예산과 무관하게 요약.
+   */
+  async compress(system: string, signal: AbortSignal, stateNote = '', force = false): Promise<boolean> {
+    const budget = contextCharBudget();
+    const size = () => system.length + historyChars(this.history);
+    if (!force && size() <= budget) return false;
+    const before = size();
+    const saved = dropStaleReads(this.history);
+    if (saved) this.log.line(`[대화 압축] 예전 READ 결과 정리 −${saved.toLocaleString()}자`, 'info');
+    if (!force && size() <= budget * COMPACT_TARGET) return true;
+    const mode = vscode.workspace.getConfiguration('localAgent').get<string>('compressMode', 'summary');
+    if ((mode === 'summary' || force) && this.history.length >= 3 && !signal.aborted) {
+      const t0 = Date.now();
+      this.emit({ type: 'notice', level: 'info', text: `🗜️ 대화 압축 중 — 지금까지 작업을 모델이 요약합니다 (${before.toLocaleString()}자 → 목표 ${Math.round(budget * COMPACT_TARGET).toLocaleString()}자 이하)…` });
+      try {
+        let think = 0;
+        const { text } = await engine.stream([{ role: 'system', content: system }, ...this.history, { role: 'user', content: SUMMARY_PROMPT }],
+          { maxTokens: 1500, temperature: 0.2, signal, think: false }, () => { think++; });
+        if (text.trim().length > 80) {
+          this.history = rebuildWithSummary(this.history, text, this.turnRequest);
+          if (this.turnRequest) this.turnRequest = this.history[0];
+          this.log.line(`[대화 압축] 모델 요약으로 교체: ${before.toLocaleString()}자 → ${size().toLocaleString()}자 (${((Date.now() - t0) / 1000).toFixed(0)}s)\n${text.trim().slice(0, 1500)}`, 'info');
+          this.emit({ type: 'notice', level: 'info', text: `🗜️ 압축 완료: ${before.toLocaleString()}자 → ${size().toLocaleString()}자 (${((Date.now() - t0) / 1000).toFixed(0)}초)` });
+          if (size() <= budget) return true;
+        }
+      } catch (e: any) {
+        if (signal.aborted) throw e;
+        this.log.line(`[대화 압축] 모델 요약 실패 → 규칙으로 줄입니다: ${e?.message ?? e}`, 'error');
+      }
+    }
+    return this.compactHistory(system.length, stateNote) || saved > 0;
+  }
+
+  /** /compact: 사용자가 직접 대화 압축 */
+  async compactNow(): Promise<string> {
+    if (this.running) return '작업 중에는 압축할 수 없습니다. 끝난 뒤 다시 시도하세요.';
+    if (this.history.length < 3) return '압축할 대화가 거의 없습니다.';
+    const before = historyChars(this.history);
+    const ctl = new AbortController();
+    this.abort = ctl;
+    try {
+      this.turnRequest = undefined;
+      await this.compress(this.lastSystem || 'You are a coding assistant.', ctl.signal, '', true);
+    } finally {
+      this.abort = undefined;
+    }
+    return `대화를 압축했습니다: ${before.toLocaleString()}자 → ${historyChars(this.history).toLocaleString()}자`;
+  }
+
+  private compactHistory(systemLen: number, stateNote = ''): boolean {
     const size = () => systemLen + this.history.reduce((n, m) => n + m.content.length, 0);
     const budget = contextCharBudget();
     if (size() <= budget) return false;
@@ -369,10 +432,11 @@ export class AgentSession {
         this.history[i] = { ...m, content: stripToolBlocks(m.content).slice(0, 400) + '\n(코드 블록 생략)' };
       }
     }
-    // 4) 마지막으로 이번 요청의 참고 자료(관련 코드 등)만 줄이고 '사용자 요청' 부분은 그대로 둔다
+    // 4) 마지막으로 이번 요청의 참고 자료(관련 코드 등)만 줄이고 '사용자 요청' + 작업 상태 요약은 그대로 둔다
     const k = this.turnRequest?.content.indexOf('\n\n## 사용자') ?? -1;
     if (size() > target && this.turnRequest && k > 0 && pin() >= 0) {
-      const slim = { ...this.turnRequest, content: '[참고 자료 — 길어서 생략: 필요하면 READ/GREP 로 다시 확인]' + this.turnRequest.content.slice(k) };
+      const head = '[참고 자료 — 길어서 생략: 필요하면 FIND/OUTLINE/READ/GREP 로 다시 확인]' + (stateNote ? `\n${stateNote}` : '');
+      const slim = { ...this.turnRequest, content: head + this.turnRequest.content.slice(k) };
       this.history[pin()] = slim;
       this.turnRequest = slim;
     }
@@ -391,6 +455,8 @@ export class AgentSession {
     const root = this.root();
     const abort = (this.abort = new AbortController());
     const checkpoint = (this.lastCheckpoint = new Checkpoint());
+    this.approvalsAlways.delete('target'); // '이번 요청에선 묻지 않기'는 요청 하나에만
+    this.approvalsAlways.delete('deps');
     this.emit({ type: 'busy', busy: true });
     const started = Date.now();
     let steps = 0;
@@ -436,7 +502,12 @@ export class AgentSession {
       const confirmTarget = !opts.ask && !creating && !repair && !opts.harness && !opts.debug
         && vscode.workspace.getConfiguration('localAgent').get<boolean>('confirmTarget', true);
       const targetOk = new Set<string>();
+      // 요청 범위: 요청에 나온 파일·승인된 파일과 코드로 연결된 파일(import·사용처·테스트)은 묻지 않고 반복 작업
+      const relatedFiles = new Set<string>();
+      const relatedOf = new Map<string, string[]>(); // READ 한 파일 → 연결된 파일 (그 파일이 승인되면 범위에 넣음)
+      const briefed = new Set<string>();
       const baseline = thorough ? projectProblems(root) : [];
+      this.repoName = '';
       let ctx: any = null;
       try {
         if (isRemote()) {
@@ -510,8 +581,57 @@ export class AgentSession {
           this.emit({ type: 'notice', level: 'info', text: `💾 [${tag} 저장됨 · 세션 끊김에도 유지] ${fb.text}` });
         }
       }
+      // 스크린샷으로 화면을 가리킨 수정 요청: 화면 글자를 프로젝트에서 직접 검색해 대상 화면을 정한다 (모델 추측 X)
+      let screenNote = '';
+      let screenLock = '';
+      const shots = attachments.filter((a) => a.kind === 'image');
+      if (shots.length && !opts.ask && wantsChange(prevRequest || userText)) {
+        const said = screenIdsIn(`${userText} ${prevRequest}`);
+        const desc = shots.map((a) => a.content).join('\n');
+        const shown: string[] = [];
+        for (const id of screenIdsIn(desc.split(/^##\s*(?:구조|모양)/m)[0])) if (await screenFileExists(root, id)) shown.push(id);
+        if (said.length) {
+          screenLock = said.join(', ');
+          screenNote = `[대상 화면] 사용자가 화면 ID ${screenLock} 를 지정했습니다. 스크린샷은 그 화면의 모습입니다. ${screenLock} 파일부터 찾아 작업하고 다른 화면은 고치지 마세요.`;
+        } else if (shown.length === 1) {
+          screenLock = shown[0];
+          screenNote = `[대상 화면] 스크린샷에 화면 ID ${screenLock} 가 보이고 프로젝트에 그 파일이 있습니다. ${screenLock} 파일부터 READ 해서 작업하고 다른 화면은 고치지 마세요.`;
+        } else {
+          const labels = screenLabels(desc);
+          if (labels.length >= 2) {
+            this.emit({ type: 'notice', level: 'info', text: `🔎 스크린샷 글자 ${labels.length}개로 대상 화면을 찾는 중…` });
+            const t0 = Date.now();
+            const cands = await locateScreen(root, labels, abort.signal).catch(() => []);
+            this.log.line(`[화면 찾기] 글자 ${labels.length}개 → 후보 ${cands.map((c) => `${c.screen}(${c.score})`).join(', ') || '없음'} (${((Date.now() - t0) / 1000).toFixed(1)}s)`, 'info');
+            if (!cands.length) {
+              screenNote = `[화면 찾기] 스크린샷의 글자(${labels.slice(0, 8).join(', ')})를 프로젝트에서 찾지 못했습니다. 추측으로 다른 화면을 고치지 말고, 어느 화면인지(화면 ID·메뉴 경로) 사용자에게 물어보고 멈추세요.`;
+            } else if (confident(cands) || (await this.approve('target', `스크린샷 화면 확인: ${cands[0].screen}`,
+              `스크린샷에 보이는 글자로 프로젝트를 검색한 후보입니다:\n${candidatesText(cands)}\n\n1번(${cands[0].screen})이 맞으면 허용, 아니면 거부 (거부하면 어느 화면인지 묻습니다)`))) {
+              screenLock = cands[0].screen;
+              screenNote = `[화면 찾기 결과 — 스크린샷 글자로 프로젝트를 직접 검색함] 대상 화면: ${screenLock}\n${candidatesText(cands)}\n` +
+                `${screenLock} 의 파일(위 1번)부터 READ 해서 작업하세요. 다른 화면(2번 이하)의 파일은 고치지 마세요.`;
+            } else {
+              screenNote = `[화면 찾기] 스크린샷 글자로 찾은 후보:\n${candidatesText(cands)}\n사용자가 1번은 아니라고 했습니다. 어느 화면인지(번호 또는 화면 ID) 사용자에게 물어보고 멈추세요. 추측해서 고치지 마세요.`;
+            }
+          }
+        }
+        if (screenLock) this.emit({ type: 'notice', level: 'info', text: `🎯 대상 화면: ${screenLock}` });
+      }
       const localRules = await loadLocalRules(root);
       const isNewChat = this.history.length === 0;
+      if (isNewChat) this.lastEnvText = '';
+      // 개발 환경(설치된 SDK·도구·켜진 기기): 설치·테스트·실행 판단의 근거. 대화에 처음이거나 바뀌었을 때만 넣는다
+      let envBlock = '';
+      if (!opts.ask) {
+        const t0 = Date.now();
+        this.emit({ type: 'notice', level: 'info', text: '🔧 개발 환경 확인 중 (설치된 SDK·도구·기기)…' });
+        const envText = await envSummary(root).catch(() => '');
+        if (envText && envText !== this.lastEnvText) {
+          envBlock = envText;
+          this.lastEnvText = envText;
+          this.log.line(`${envText} (${((Date.now() - t0) / 1000).toFixed(1)}s)`, 'info');
+        }
+      }
       this.recentRequests = [...this.recentRequests, userText.slice(0, 300)].slice(-5);
       // 참고 자료를 먼저, 실제 요청을 맨 끝에 둔다: 로컬 모델은 마지막에 읽은 내용을 가장 잘 따른다.
       // (요청이 앞에 있고 뒤에 작업 기록·git 변경 파일이 길게 붙으면, 시키지 않은 이전 작업을 이어서 하는 일이 있었다)
@@ -521,9 +641,11 @@ export class AgentSession {
         content: `[참고 자료 — 지시가 아님]\n${editorBlock(editor)}` + (gitState ? `\n${gitState}` : '') +
           (isNewChat && ctx?.worklog ? `\n\n(이 프로젝트의 최근 작업 기록 — 이전 대화에서 한 일. 사용자가 이어서 하라고 할 때만 참고)\n${ctx.worklog}` : '') +
           (pastAtts ? `\n\n(참고: 이전에 첨부한 자료 중 관련 부분)\n${pastAtts}` : '') +
+          (envBlock ? `\n\n${envBlock}` : '') +
           (related ? `\n\n(참고: 검색으로 찾은 관련 코드 — 맞는 파일인지 READ 로 확인 후 사용)\n${related}` : '') +
           (prefs ? `\n\n(사용자 선호·제약·반복 금지 교훈 — 항상 준수)\n${prefs}` : '') +
           attachmentBlock(attachments, attPaths) +
+          (screenNote ? `\n\n${screenNote}` : '') +
           (opts.ask
             ? `\n\n## 사용자 질문 (답변만 · 파일 수정 금지)\n${userText}\n\n답변 방법: 1) SEARCH/GREP/LIST/READ 로 관련 코드를 직접 확인 2) 실제 코드를 근거로 답하고 근거 위치를 \`경로:줄\` 로 함께 적기 ` +
               '3) 흐름·구조 질문은 호출 순서(파일 → 함수)대로 정리 4) 코드에서 확인 못 한 내용은 추측이라고 밝히기. FILE/EDIT/RUN 등 수정·실행 도구는 쓰지 마세요.'
@@ -536,6 +658,8 @@ export class AgentSession {
       this.turnRequest = this.history[this.history.length - 1];
       // 같은 대화에서 시스템 프롬프트가 그대로면 엔진이 앞부분을 재사용한다
       const system = systemPrompt(ctx, repoInfo, tree, root.fsPath, gitInfo);
+      this.lastSystem = system;
+      this.ledger = new RecoveryLedger();
       const prefCount = (ctx?.preferences ?? '').split('\n').filter(Boolean).length;
       this.log.line(`[컨텍스트] 레포 ${repoInfo}`, 'info');
       this.log.line(`[컨텍스트] 선호·제약 ${prefCount}개 · 코딩 방법 ${ctx?.methods ? '있음' : '없음'} · 관련 코드 ${(ctx?.hits ?? []).map((h: any) => h.source).join(', ') || '없음'}`, 'info');
@@ -582,24 +706,25 @@ export class AgentSession {
       const autoCheck = !opts.ask && (repair || creating || cfg.get<boolean>('autoCheck', true));
       const verify = cfg.get<boolean>('verifyBeforeFinish', false) || !!opts.harness || repair || creating; // 기본 끔: 매 턴 모델 호출이 한 번 더 늘어 느려짐 (/debug 에서는 항상 켬)
       // 완료 관문 상태: 남은 오류 · 실행 확인 여부 · 같은 독촉을 반복하지 않기 위한 횟수
-      const gate = { errors: 0, errorText: '', ran: false, codeChanged: false, edited: false, wants: false, request: '', impact: new Map<string, string[]>(), thorough, baseline, nudges: { errors: 0, markers: 0, verify: 0, intent: 0, change: 0, impact: 0, project: 0 } };
+      const gate = { errors: 0, errorText: '', ran: false, codeChanged: false, edited: false, wants: false, request: '', impact: new Map<string, string[]>(), thorough, baseline, nudges: { errors: 0, markers: 0, verify: 0, intent: 0, change: 0, impact: 0, project: 0, build: 0, test: 0, recover: 0 }, buildSig: '', buildErrors: 0, testSig: '' };
       const touched = new Set<string>(); // 이번 요청에서 READ·수정한 파일
       const impactFiles = new Set<string>(); // 다음 자동 검사에 함께 넣을 사용처 파일
-      // 생각(계획): 요청의 첫 단계와, 바로 앞 단계가 실패했을 때(EDIT 불일치·검사 오류·명령 실패) 다시 계획하게 한다
+      // 생각(계획): 요청 첫 단계 · 파일 읽은 직후 첫 수정 직전 · 실패 직후에 계획하게 한다
       const thinkBudget = Math.max(0, Math.min(6000, cfg.get<number>('thinkBudget', 1500)));
       let lastFailed = false;
       let thoughtAfterFail = 0;
+      let thoughtBeforeEdit = false;
       let loopHits = 0;
       let announced = 0;
       let truncFixes = 0;
       let mdFixes = 0;
       const baseMaxTok = vscode.workspace.getConfiguration('localAgent').get<number>('maxTokens', 8192);
       let maxTok = baseMaxTok;
-      const baseTemp = cfg.get<number>('temperature', 0.6);
+      const baseTemp = cfg.get<number>('temperature', 0.35);
       let temperature = baseTemp;
 
       gate.wants = !opts.debug && !opts.ask && wantsChange(intentText);
-      gate.request = intentText.slice(0, 300);
+      gate.request = intentText.slice(0, 300) + (screenLock ? `\n대상 화면: ${screenLock}` : '');
       const modeLabel = opts.harness ? '하네스 모드 (TDD)'
         : opts.ask ? '코드·프로젝트 질문'
           : opts.debug ? '디버그·오류 수정'
@@ -651,16 +776,28 @@ export class AgentSession {
         this.emit({ type: 'assistant-start', id });
         let raw = '';
         let lastShown = '';
-        if (this.compactHistory(system.length)) this.log.line(`[대화 압축] 기록이 길어 오래된 도구 결과·코드를 줄였습니다 (이번 단계만 전체 다시 계산)`, 'info');
+        const stateParts = [
+          touched.size ? `이미 확인한 파일: ${[...touched].slice(-12).join(', ')}` : '',
+          checkpoint.originals.size ? `이미 수정한 파일: ${[...checkpoint.originals.keys()].map((p) => cleanRel(root.fsPath, p)).join(', ')}` : '',
+        ].filter(Boolean);
+        if (await this.compress(system, stepSignal, stateParts.join(' · ')).catch((e) => { if (stepSignal.aborted) throw e; return false; })) this.log.line(`[대화 압축] 기록이 길어 줄였습니다 (이번 단계만 전체 다시 계산)`, 'info');
         const messages: ChatMessage[] = [{ role: 'system', content: system }, ...this.history];
         const stepStart = Date.now();
         const chars = messages.reduce((n, m) => n + m.content.length, 0);
         this.log.line(`[모델 #${steps}] 생성 시작 · 메시지 ${messages.length}개 · ${chars.toLocaleString()}자`, 'head');
-        const think = thinkBudget > 0 && (step === 0 || (lastFailed && thoughtAfterFail < 3));
-        if (think && step > 0) thoughtAfterFail++;
+        const preEditThink = !thoughtBeforeEdit && !gate.edited && gate.wants && touched.size > 0 && step > 0;
+        const think = thinkBudget > 0 && (step === 0 || preEditThink || (lastFailed && thoughtAfterFail < 3));
+        if (preEditThink) thoughtBeforeEdit = true;
+        else if (think && step > 0) thoughtAfterFail++;
         // 연결 끊김·응답 없음·엔진 재시작: 같은 단계를 다시 시도 (시간 제한·횟수는 설정 · 웹 관리 페이지)
         const tmo = timeouts();
         let gen: Awaited<ReturnType<typeof engine.stream>> | undefined;
+        // 진행 상황 한 줄 ('생각 중…' 대신): 프롬프트 읽기 · 생각 · 답 쓰기 · 경과 시간 — 1초마다 갱신
+        const prog = newProgress(steps, limit, chars);
+        const showProgress = () => this.emit({ type: 'assistant-progress', id, text: progressText(prog) });
+        showProgress();
+        const progTimer = setInterval(showProgress, 1000);
+        try {
         for (let attempt = 0; !gen; attempt++) {
           try {
             gen = await engine.stream(
@@ -672,12 +809,20 @@ export class AgentSession {
             ...(think ? { think: true, thinkBudget: step === 0 ? thinkBudget : Math.min(800, thinkBudget) } : { think: false }) },
           (tok) => {
             raw += tok;
+            if (prog.phase !== 'answer') { const prev = prog.phase; applyToken(prog, tok); const l = phaseLog(prev, prog); if (l) this.log.line(l, 'info'); } else applyToken(prog, tok);
             this.log.raw(tok);
             const shown = stripToolBlocks(raw);
             if (shown !== lastShown) {
               lastShown = shown;
               this.emit({ type: 'assistant-delta', id, text: shown });
             }
+          },
+          (st) => {
+            const prev = prog.phase;
+            applyStatus(prog, st);
+            const l = phaseLog(prev, prog);
+            if (l) this.log.line(l, 'info');
+            showProgress();
           },
             );
           } catch (e: any) {
@@ -693,10 +838,14 @@ export class AgentSession {
             this.log.line(`\n[연결 끊김] ${e?.message ?? e} → ${wait / 1000}초 뒤 이 단계를 다시 시도합니다 (${attempt + 1}/${tmo.retries})`, 'error');
             this.emit({ type: 'notice', level: 'warn', text: `모델 연결이 끊겨 다시 시도합니다 (${attempt + 1}/${tmo.retries}) · ${e?.message ?? e}` });
             raw = ''; lastShown = '';
+            Object.assign(prog, newProgress(steps, limit, chars));
             this.emit({ type: 'assistant-delta', id, text: '' });
             await new Promise((r) => setTimeout(r, wait));
             if (abort.signal.aborted) throw e;
           }
+        }
+        } finally {
+          clearInterval(progTimer);
         }
         if (!gen) {
           interrupted = '모델 응답 생성 중';
@@ -798,7 +947,7 @@ export class AgentSession {
           const t0 = Date.now();
           this.log.line(`▶ ${describeCall(call)}`, 'tool');
           lastDetail = '';
-          const key = READ_ONLY.has(call.kind) && call.kind !== 'check' ? describeCall(call) : '';
+          const key = READ_ONLY.has(call.kind) && call.kind !== 'check' && call.kind !== 'read' ? describeCall(call) : '';
           if (key && seen.has(key)) {
             dupHits++;
             const r = `[이미 조회함] ${key} — 앞에서 같은 조회를 했고 그 뒤 파일이 바뀌지 않아 결과가 같습니다. 위의 도구 결과를 그대로 쓰고, 다시 조회하지 말고 바로 다음 단계(EDIT/FILE 수정)로 진행하세요.`;
@@ -829,8 +978,26 @@ export class AgentSession {
             continue;
           }
           // 수정 대상 확인: 요청에 나오지 않은 기존 파일을 처음 고칠 때 '이 파일이 맞는지' 사용자에게 묻는다 (엉뚱한 화면 수정 방지)
-          if (confirmTarget && editKey && beforeText !== null && !targetOk.has(relPath)) {
-            if (needsTargetConfirm(relPath, `${userText}\n${gate.request}`, editor.file ?? '')) {
+          const scopeText = `${userText}\n${gate.request}`;
+          const inScope = (f: string) => targetOk.has(f) || relatedFiles.has(f) || gate.impact.has(f) || impactFiles.has(f)
+            || !needsTargetConfirm(f, scopeText, editor.file ?? '');
+          // 새 파일: 요청 범위 파일과 같은 폴더(또는 그 하위)면 그대로, 엉뚱한 곳이면 먼저 묻는다
+          if (confirmTarget && call.kind === 'write' && beforeText === null && relPath && !targetOk.has(relPath)) {
+            const dir = path.posix.dirname(relPath);
+            const near = [...targetOk, ...relatedFiles, ...touched].some((f) => inScope(f) && (dir === path.posix.dirname(f) || dir.startsWith(path.posix.dirname(f) + '/') || path.posix.dirname(f).startsWith(dir + '/')));
+            if (!near && !scopeText.toLowerCase().includes(path.posix.basename(relPath).toLowerCase())) {
+              const reason = stripToolBlocks(this.history[this.history.length - 1]?.content ?? '').trim();
+              if (!(await this.approve('target', `새 파일 위치 확인: ${relPath}`,
+                `요청과 관련된 파일들과 다른 위치에 새 파일을 만들려고 합니다.\n파일: ${relPath}` +
+                (reason ? `\n에이전트가 말한 이유: ${reason.replace(/\s+/g, ' ').slice(0, 300)}` : '') + '\n\n맞으면 허용, 아니면 거부')))  {
+                results.push(`[범위 확인] 사용자가 ${relPath} 에 새 파일을 만드는 것을 거부했습니다. 요청과 관련된 기존 파일·폴더 안에서 해결하거나, 어디에 만들지 물어보세요.`);
+                continue;
+              }
+            }
+            targetOk.add(relPath);
+          }
+          if (confirmTarget && editKey && beforeText !== null && !targetOk.has(relPath) && !inScope(relPath)) {
+            {  // 요청에 나오지 않고 코드로도 연결되지 않은 파일 → 사용자 확인
               const reason = stripToolBlocks(this.history[this.history.length - 1]?.content ?? '').trim();
               if (!(await this.approve('target', `수정 대상 확인: ${relPath}`, targetConfirmDetail(relPath, reason)))) {
                 const r = targetDeniedMessage(relPath);
@@ -842,7 +1009,25 @@ export class AgentSession {
             }
             targetOk.add(relPath);
           }
+          if (editKey && relPath && (targetOk.has(relPath) || inScope(relPath))) {
+            targetOk.add(relPath);
+            for (const f of relatedOf.get(relPath) ?? []) relatedFiles.add(f); // 고치는 파일과 연결된 파일도 범위 안
+          }
           const result = await executeTool(call, host, this.diffProvider);
+          // 수정 요청에서 파일을 처음 통째로 READ 하면: 이 파일이 쓰는 정의 · 이 파일을 쓰는 곳 · 테스트를 함께 보여 준다
+          let related = '';
+          if (call.kind === 'read' && !call.start && gate.wants && relPath && !briefed.has(relPath) && /^\[READ /.test(result) && !/파일이 없습니다/.test(result.split('\n')[0])) {
+            briefed.add(relPath);
+            try {
+              const tr = Date.now();
+              const text = (await readText(resolveInRoot(root, relPath))) ?? '';
+              const r = await collectRelated(root, relPath, text, abort.signal);
+              related = r.brief;
+              relatedOf.set(relPath, r.files);
+              if (inScope(relPath)) for (const f of r.files) relatedFiles.add(f);
+              if (related) this.log.line(`    [관련 코드] ${relPath} → 연결 파일 ${r.files.length}개 (${((Date.now() - tr) / 1000).toFixed(1)}s)`, 'info');
+            } catch (e: any) { this.log.line(`    [관련 코드] 수집 실패: ${e?.message ?? e}`, 'info'); }
+          }
           let impact = '';
           if (relPath && !/오류\]|실패|찾지 못|없습니다/.test(result.split('\n')[0])) gate.impact.delete(relPath); // 사용처 파일을 확인함
           if ((call.kind === 'write' || call.kind === 'edit') && !/오류\]|실패|거부|찾지 못|형식 오류|여러 곳과 일치|취소/.test(result.split('\n')[0])) {
@@ -868,6 +1053,7 @@ export class AgentSession {
           }
           if (relPath) touched.add(relPath);
           results.push(result);
+          if (related) results.push(related);
           if (impact) { results.push(impact); noteFailure(failures, '영향 범위(다른 파일이 쓰는 정의를 바꿈)', impact.split('\n').slice(1).join('\n')); }
           const firstLine = result.split('\n')[0] ?? '';
           const failed = /오류\]|실패|거부|exit code [1-9]/.test(firstLine);
@@ -909,9 +1095,37 @@ export class AgentSession {
             if (gate.errors) noteFailure(failures, 'CHECK 오류', results[i]);
           }
         });
+        // 막힘 대응: 같은 실패가 반복되면 원인 파악 → 다른 방법 → 다시 확인 순서로 진행하게 한다
+        const recov = calls.map((c, i) => this.ledger.observe(c.kind, attemptTarget(c), results[i] ?? '', steps)).filter(Boolean);
+        if (recov.length) {
+          results.push(...recov);
+          this.log.line(`[막힘 대응] ${recov.map((r) => r.split('\n')[0]).join(' / ')}`, 'error');
+          this.emit({ type: 'notice', level: 'warn', text: `🔁 ${recov[0].split('\n')[0].replace(/^\[|\]/g, '')} — 원인을 다시 파악하고 다른 방법을 시도합니다` });
+        }
         // 수정 직후 자동 검사: 문법·타입·IDE 오류·리소스 경로를 바로 돌려줘 다음 단계에서 고치게 한다
         const changed = [...new Set(calls.filter((c) => c.kind === 'write' || c.kind === 'edit').map((c) => (c as any).path as string))];
         if (changed.length) {
+          // 의존성 후속 작업: pubspec.yaml → pub get · 코드 생성 대상(part '*.g.dart') → build_runner (검사 전에 해야 오류가 안 남)
+          const rootPath = root.fsPath;
+          const depActs = depsFollowUp(changed, (r) => fs.existsSync(path.join(rootPath, r)), (r) => { try { return fs.readFileSync(path.join(rootPath, r), 'utf8'); } catch { return null; } });
+          for (const a of depActs) {
+            if (abort.signal.aborted) break;
+            const label = `${a.cmd} ${a.args.join(' ')}${a.dir !== '.' ? ` (${a.dir})` : ''}`;
+            const tid = `dep${Date.now()}`;
+            if (!(await this.approve('deps', `Run: ${label}`, `${a.why}.\n프로젝트 의존성을 받습니다 (이 프로젝트 폴더 안에만 설치).\n명령: ${label}`))) {
+              results.push(`[자동 후속 작업] ${label} — 사용자가 거부했습니다. ${a.kind === 'codegen' ? '생성 파일(.g.dart)이 오래돼 분석 오류가 날 수 있습니다.' : '새 패키지를 아직 받지 않았습니다.'}`);
+              continue;
+            }
+            this.emit({ type: 'tool', id: tid, title: `Run: ${label}`, status: 'running', detail: a.why });
+            const t0 = Date.now();
+            const r = await runDepsAction(root, a, abort.signal);
+            this.emit({ type: 'tool', id: tid, title: `Run: ${label}`, status: r.ok ? 'done' : 'error', detail: r.text.slice(0, 3000) });
+            this.log.line(`[자동 후속 작업] ${r.text.split('\n')[0]} (${((Date.now() - t0) / 1000).toFixed(0)}s)`, r.ok ? 'result' : 'error');
+            results.push(`[자동 후속 작업 — ${a.why}]\n${r.text}`);
+            const rv = this.ledger.observe('deps', label, r.text, steps);
+            if (rv) results.push(rv);
+            if (!r.ok) { noteFailure(failures, `${label} 실패`, r.text); }
+          }
           gate.codeChanged ||= changed.some((f) => /\.(py|m?jsx?|cjs|tsx?|dart|gd|cs|html?|kt|java|rs|go|lua|vue|svelte)$/i.test(f));
           if (autoCheck && !abort.signal.aborted) {
             const t0 = Date.now();
@@ -1014,14 +1228,71 @@ export class AgentSession {
    */
   private async finishGate(root: vscode.Uri, checkpoint: Checkpoint, gate: { errors: number; errorText: string; ran: boolean; codeChanged: boolean;
     edited: boolean; wants: boolean; request: string;
-    impact: Map<string, string[]>; thorough: boolean; baseline: string[];
-    nudges: { errors: number; markers: number; verify: number; intent: number; change: number; impact: number; project: number } }, verify: boolean, debug: boolean): Promise<string> {
+    impact: Map<string, string[]>; thorough: boolean; baseline: string[]; buildSig: string; buildErrors: number; testSig: string;
+    nudges: { errors: number; markers: number; verify: number; intent: number; change: number; impact: number; project: number; build: number; test: number; recover: number } }, verify: boolean, debug: boolean): Promise<string> {
     if (gate.impact.size && gate.nudges.impact < (gate.thorough ? 2 : 1)) {
       gate.nudges.impact++;
       const list = [...gate.impact.entries()].slice(0, 12).map(([f, n]) => `- ${f} (${n.join(', ')})`).join('\n');
       return `[영향 범위 확인] 이번에 바꾼 정의를 쓰는 아래 파일을 아직 확인하지 않았습니다:\n${list}\n` +
         `각 파일을 READ(또는 GREP)해서 바뀐 시그니처·필드·경로와 맞는지 확인하고, 안 맞으면 EDIT 로 함께 고치세요. ` +
         `모두 그대로 동작한다면(예: 선택 인자 추가) 그 이유를 한 줄로 말하고 끝내세요.`;
+    }
+    // 빌드 확인: 끝내기 전에 바꾼 파일이 속한 빌드(Gradle·Maven·tsc)를 실제로 돌려 컴파일 오류를 잡는다
+    // (IDE 진단만으로는 다른 파일의 호출부·다른 모듈·타입 불일치를 놓쳐 '오류 상태'로 끝나는 일이 많았다)
+    if (gate.codeChanged && gate.nudges.build < 3 && vscode.workspace.getConfiguration('localAgent').get<boolean>('buildCheck', true)) {
+      const changed = [...checkpoint.originals.keys()].map((f) => vscode.workspace.asRelativePath(f, false).split('\\').join('/'));
+      if (changed.some((f) => /\.(java|kt|tsx?|vue|dart)$/i.test(f))) {
+        const sig = (await Promise.all(changed.map(async (f) => { try { return `${f}:${(await vscode.workspace.fs.stat(vscode.Uri.joinPath(root, f))).mtime}`; } catch { return f; } }))).join('|');
+        if (sig !== gate.buildSig) {
+          gate.buildSig = sig;
+          const t0 = Date.now();
+          const rep = await buildCheck(root, changed, this.abort?.signal ?? new AbortController().signal, (m) => this.emit({ type: 'notice', level: 'info', text: m }));
+          this.log.line(`${rep.text.split('\n')[0] || '[빌드 확인] 해당 빌드 없음'} (${((Date.now() - t0) / 1000).toFixed(0)}s)`, rep.errors.length ? 'error' : 'result');
+          gate.buildErrors = rep.errors.length;
+          const rvB = this.ledger.observe('build', '빌드 확인', rep.errors.length ? `[빌드] 컴파일 오류 ${rep.errors.length}개\n${rep.text}` : '[빌드] 통과', this.directionState.step);
+          if (rep.errors.length) {
+            gate.nudges.build++;
+            if (rvB) return `${rep.text}\n\n${rvB}`;
+            return `${rep.text}\n→ 위 컴파일 오류를 READ 로 확인하고 고치세요. 오류가 남은 채로 끝내지 마세요. ` +
+              '(다른 파일의 호출부가 원인이면 그 파일도 고칩니다. 정말 이번 수정과 무관하면 그 근거를 한 줄로 말하고 끝내세요.)';
+          }
+          if (rep.note) this.log.line(rep.note, 'info');
+        }
+      }
+    }
+    // 관련 테스트: 바꾼 파일의 짝 테스트(test/x_test.dart · x.test.ts · test_x.py …)를 실제로 돌려 확인한다
+    if (gate.codeChanged && gate.buildErrors === 0 && gate.nudges.test < 3 && vscode.workspace.getConfiguration('localAgent').get<boolean>('autoTest', true)) {
+      const changed = [...checkpoint.originals.keys()].map((f) => vscode.workspace.asRelativePath(f, false).split('\\').join('/'));
+      const tests = relatedTests(changed, (r) => fs.existsSync(path.join(root.fsPath, r)));
+      const sig = tests.map((f) => { try { return `${f}:${fs.statSync(path.join(root.fsPath, f)).mtimeMs}`; } catch { return f; } }).join('|') + '#' +
+        changed.map((f) => { try { return fs.statSync(path.join(root.fsPath, f)).mtimeMs; } catch { return 0; } }).join(',');
+      if (tests.length && sig !== gate.testSig) {
+        gate.testSig = sig;
+        if (await this.approve('run', `Test ${tests.join(' ')}`, `바꾼 코드와 관련된 테스트를 실행해 확인합니다.\n${tests.join('\n')}`)) {
+          const tid = `tst${Date.now()}`;
+          this.emit({ type: 'tool', id: tid, title: `Test (관련 테스트 ${tests.length}개)`, status: 'running', detail: tests.join('\n') });
+          const t0 = Date.now();
+          const rep = await runTests(root, tests, this.abort?.signal ?? new AbortController().signal, (d) => this.emit({ type: 'tool', id: tid, title: `Test (관련 테스트 ${tests.length}개)`, status: 'running', detail: d }));
+          this.emit({ type: 'tool', id: tid, title: `Test (관련 테스트 ${tests.length}개) — ${rep.ok ? '통과' : `실패 ${rep.failed}`}`, status: rep.ok ? 'done' : 'error', detail: rep.text.slice(0, 4000) });
+          this.log.line(`[관련 테스트] ${rep.text.split('\n')[0]} (${((Date.now() - t0) / 1000).toFixed(0)}s)`, rep.ok ? 'result' : 'error');
+          const rvT = this.ledger.observe('test', tests.join(' '), rep.text, this.directionState.step);
+          if (rep.ok) gate.ran = true;
+          else {
+            gate.nudges.test++;
+            if (rvT) return `[관련 테스트 — 끝내기 전 자동 실행]\n${rep.text}\n\n${rvT}`;
+            return `[관련 테스트 — 끝내기 전 자동 실행]\n${rep.text}\n→ 이번 수정 때문에 실패했다면 코드를 고치세요. 요구사항이 바뀌어 테스트가 낡은 것이라면 그 근거를 한 줄로 말하고 테스트를 고치세요. ` +
+              '원래부터 실패하던 테스트(이번 수정과 무관)라면 그 근거를 한 줄로 말하고 끝내세요.';
+          }
+        }
+      }
+    }
+    if (gate.nudges.test >= 3 && gate.nudges.test < 99) {
+      gate.nudges.test = 99;
+      this.emit({ type: 'notice', level: 'warn', text: '⚠️ 관련 테스트가 실패한 채로 끝납니다 (3번 고치게 했지만 남음). 작업 로그의 [관련 테스트]를 확인하세요.' });
+    }
+    if (gate.buildErrors > 0 && gate.nudges.build >= 3 && gate.nudges.build < 99) {
+      gate.nudges.build = 99;
+      this.emit({ type: 'notice', level: 'warn', text: `⚠️ 빌드 오류 ${gate.buildErrors}개가 남은 채로 끝납니다 (3번 고치게 했지만 남음). 작업 로그의 [빌드 확인]을 확인하세요.` });
     }
     // 정밀 모드: 프로젝트 전체 진단을 요청 시작 때와 비교 → 이번 수정으로 다른 파일에 새로 생긴 오류
     if (gate.thorough && gate.codeChanged && gate.nudges.project < 2) {
@@ -1069,6 +1340,14 @@ export class AgentSession {
       return '[완료 관문] 코드를 바꿨지만 실행으로 확인하지 않았습니다. 테스트가 있으면 RUN, 게임·앱이면 PLAY 로 실제 동작을 확인하세요. ' +
         '실행할 수 없는 상황이면(필요한 도구·기기 없음 등) 그 이유를 한 줄로 말하고 끝내세요.';
     }
+    // 해결 안 된 실패: 마지막 시도가 실패로 끝난 명령·테스트·빌드가 있으면 한 번 더 (다른 방법) 또는 막힌 이유 보고
+    const open = this.ledger.unresolved().filter((a) => !/^(CHECK|PLAY|EDIT|WRITE)\b/.test(a.label));
+    if (open.length && gate.nudges.recover < 2) {
+      gate.nudges.recover++;
+      return `[완료 관문 — 해결 안 된 실패] 마지막 시도가 실패로 끝난 작업이 있습니다:\n${open.slice(0, 6).map((a) => `- ${a.label} → ${a.error}`).join('\n')}\n` +
+        '원인을 파악해 다른 방법으로 해결한 뒤 같은 확인을 다시 실행하세요. 요청과 무관하거나 정말 해결할 수 없으면(도구·권한·네트워크 등) ' +
+        '시도한 방법 · 남은 원인 · 사용자가 해야 할 일을 정리해 보고하고 끝내세요.';
+    }
     return '';
   }
 
@@ -1079,7 +1358,7 @@ export class AgentSession {
       root: this.root()!, repoName: this.repoName, signal: this.abort!.signal, checkpoint: new Checkpoint(),
       approve: async () => true, emit: (ev) => this.emit(ev),
     };
-    const key = /30b|qwen3/.test(t) ? 'qwen3-coder-30b' : /14b/.test(t) ? 'qwen2.5-coder-14b' : /7b/.test(t) ? 'qwen2.5-coder-7b' : '';
+    const key = /35b|3\.6|qwen3/.test(t) ? 'qwen3.6-35b-a3b' : /14b/.test(t) ? 'qwen2.5-coder-14b' : /7b/.test(t) ? 'qwen2.5-coder-7b' : '';
     const say = (s: string) => {
       const id = `a${Date.now()}`;
       this.emit({ type: 'assistant-start', id });
@@ -1097,7 +1376,7 @@ export class AgentSession {
       return;
     }
     if (/(다운|받아|설치|download|install)/.test(t)) {
-      await executeTool({ kind: 'model', action: 'download', arg: key || 'qwen3-coder-30b' }, host, this.diffProvider);
+      await executeTool({ kind: 'model', action: 'download', arg: key || 'qwen3.6-35b-a3b' }, host, this.diffProvider);
       say('다운로드를 시작했습니다. 위 설정 카드에서 진행률을 볼 수 있고, 끝나면 "엔진 시작해줘"라고 말해주세요.');
     } else if (/(시작|켜|실행|로드|start|run|load)/.test(t)) {
       const res = await executeTool({ kind: 'model', action: 'start', arg: key }, host, this.diffProvider);
@@ -1122,4 +1401,15 @@ function projectProblems(root: vscode.Uri): string[] {
     for (const d of diags) if (d.severity === vscode.DiagnosticSeverity.Error) out.push(`${rel}:${d.range.start.line + 1}: ${d.message.split('\n')[0].slice(0, 200)}`);
   }
   return out;
+}
+
+/** 막힘 대응용: 같은 작업을 다시 시도했는지 판단할 대상 */
+function attemptTarget(c: ToolCall): string {
+  switch (c.kind) {
+    case 'run': return c.command;
+    case 'test': return c.targets.join(' ');
+    case 'edit': case 'write': return c.path;
+    case 'play': return `${c.req.kind} ${c.req.target}`;
+    default: return '';
+  }
 }

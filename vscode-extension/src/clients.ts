@@ -7,6 +7,9 @@
 import * as vscode from 'vscode';
 import { gzipSync } from 'zlib';
 
+/** 엔진 진행 상황 ({"status": …}): 프롬프트 읽기(done/total 은 Rust 엔진만) · 생각 중 · 답 시작 · 대기열 */
+export interface EngineStatus { phase: 'queue' | 'prompt' | 'think' | 'answer' | 'replan'; done?: number; total?: number; cached?: number; tokens?: number; budget?: number; tail?: string; think_tokens?: number }
+
 export interface ChatMessage {
   role: 'system' | 'user' | 'assistant';
   content: string;
@@ -233,6 +236,7 @@ export const engine = {
     messages: ChatMessage[],
     opts: { maxTokens: number; temperature: number; signal: AbortSignal; think?: boolean; thinkBudget?: number; presencePenalty?: number },
     onToken: (t: string) => void,
+    onStatus?: (s: EngineStatus) => void,
   ): Promise<{ text: string; stats?: GenerateStats }> {
     const c = cfg();
     const url = c.remote ? `${c.backend}/api/llm/generate` : `${c.engine}/generate`;
@@ -260,7 +264,7 @@ export const engine = {
     arm(firstMs, '서버 응답이 없습니다');
     const cleanup = () => { if (idleTimer) clearTimeout(idleTimer); if (genTimer) clearTimeout(genTimer); opts.signal.removeEventListener('abort', onAbort); };
     try {
-      return await this.streamInner(url, enc, ctrl.signal, onToken, () => arm(t.streamIdle * 1000, '모델 응답이 없습니다 (연결 끊김 추정)'));
+      return await this.streamInner(url, enc, ctrl.signal, onToken, () => arm(t.streamIdle * 1000, '모델 응답이 없습니다 (연결 끊김 추정)'), onStatus);
     } catch (e) {
       if (timedOut && !opts.signal.aborted) throw timedOut;
       throw e;
@@ -270,6 +274,7 @@ export const engine = {
   },
 
   async streamInner(url: string, enc: ReturnType<typeof encodeBody>, signal: AbortSignal, onToken: (t: string) => void, alive: () => void,
+    onStatus?: (s: EngineStatus) => void,
   ): Promise<{ text: string; stats?: GenerateStats }> {
     const res = await fetch(url, {
       method: 'POST',
@@ -300,6 +305,8 @@ export const engine = {
         if (typeof ev.token === 'string') {
           text += ev.token;
           onToken(ev.token);
+        } else if (ev.status && typeof ev.status === 'object') {
+          onStatus?.(ev.status as EngineStatus);
         } else if (ev.done) {
           if (ev.error) throw new Error(ev.error);
           stats = ev;

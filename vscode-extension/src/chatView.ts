@@ -23,7 +23,7 @@ const HELP = `**사용법** — 자연어로 요청하면 됩니다. 예:
 
 **슬래시 명령**
 - \`/new\` 새 대화 · \`/stop\` 중단 · \`/undo\` 마지막 턴의 파일 변경 되돌리기
-- \`/model\` 모델 목록 · \`/model 코딩\` 평소 코딩 (Qwen3.6) · \`/model 이전\` 이전 모델 (Qwen3-Coder-30B)
+- \`/model\` 모델 목록 · \`/model 코딩\` 평소 코딩 (Qwen3.6) · \`/model 고품질\` 고품질 코딩 (Qwen3.8-27B · 느림)
 - \`/remember <style|preference|constraint> <global|language:x|profile:x|project> 내용\`
 - \`/task 요구사항\` → 하네스(테스트 우선) 자동 구현 · \`/connect 경로|URL\` · \`/reindex\`
 
@@ -37,6 +37,7 @@ const HELP = `**사용법** — 자연어로 요청하면 됩니다. 예:
 **디버깅**
 - \`/ask 질문\` → 파일을 고치지 않고 코드·프로젝트에 대해 답변 (근거 파일:줄 포함)
 - \`/refine 하고 싶은 일\` → 요청을 목표·대상·지킬 것·영향 확인·완료 조건으로 정리해 입력창에 넣어 줌 (입력창의 ✨ 다듬기 버튼과 같음)
+- \`/compact\` → 대화를 요약해 압축 (길어진 대화로 느려졌을 때 · 앞 작업 내용은 요약으로 유지)
 - \`/timeout\` → 시간 제한 보기·바꾸기 (예: \`/timeout idle 300\` · \`/timeout retry 3\` · \`/timeout reset\`)
 - \`/debug 증상\` → 재현(실행) → 원인 위치 → 가설 → 임시 로그 → 수정 → 재검증 → 정리 순서로 버그 잡기
   예) \`/debug 점프하면 캐릭터가 사라짐\` · \`/debug\` (증상 없이: 실행해서 문제 찾기)
@@ -406,13 +407,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         case '/log': return vscode.commands.executeCommand('localAgent.showLog');
         case '/model': {
           const [action = '', ...a] = rest;
-          const preset = ({ '코딩': 'coder', coder: 'coder', '이전': 'coder-old', '30b': 'coder-old', 'coder-old': 'coder-old', } as Record<string, string>)[action.toLowerCase()];
+          const preset = ({ '코딩': 'coder', coder: 'coder', '고품질': 'coder-quality', '27b': 'coder-quality', '3.8': 'coder-quality', 'coder-quality': 'coder-quality' } as Record<string, string>)[action.toLowerCase()];
           if (!action || preset) {
             try {
               if (!preset) {
                 const r: any = await backend.get('/api/admin/models');
                 const list = r.presets.map((m: any) => `- ${m.active ? '✅' : m.available ? '⬜' : '⏳'} **${m.label}** — ${m.help}${m.available ? '' : ' (아직 없음)'}`).join('\n');
-                return this.post({ type: 'notice', level: 'info', text: `${list}\n\n\`/model 코딩\` · \`/model 이전\` 으로 바꿉니다 (엔진 재시작 20~60초).` });
+                return this.post({ type: 'notice', level: 'info', text: `${list}\n\n\`/model 코딩\` · \`/model 고품질\` 으로 바꿉니다 (엔진 재시작 20~60초).` });
               }
               const r: any = await backend.post('/api/admin/models', { preset });
               this.post({ type: 'notice', level: 'info', text: r.message });
@@ -437,6 +438,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           const request = workflowRequest(arg);
           if (!request.goal) return this.post({ type: 'notice', level: 'info', text: '/langchain 원하는 기능 · /langchain 하네스 목표와 완료 조건' });
           return this.runWorkflowTask(request.goal, request.mode, true).catch(() => undefined);
+        }
+        case '/compact': case '/compress': case '/압축': {
+          this.post({ type: 'notice', level: 'info', text: '🗜️ 대화를 요약해 압축하는 중…' });
+          const msg = await this.session.compactNow().catch((e: any) => `압축 실패: ${e?.message ?? e}`);
+          return this.post({ type: 'notice', level: 'info', text: msg });
         }
         case '/timeout': case '/시간': {
           // /timeout · /timeout idle 300 · /timeout reset  (이 PC 의 VS Code 사용자 설정에 저장)

@@ -61,3 +61,36 @@ def test_search_one_hit_per_file_and_ui_text_to_code():
     assert "frontend/src/views/PTW2011/StatusFlow.tsx" in srcs
     ui = next(h for h in hits if h["source"].endswith("StatusFlow.tsx"))
     assert "화면 문구 'Progress Status'" in ui["content"] and "ptw.status.title" in ui["content"]
+
+
+def test_query_terms_korean_particles_and_compounds():
+    from app.vector_store import query_identifiers, query_terms
+
+    terms = query_terms("작업 기본정보에서 barCard 색상으로 변경")
+    assert "작업" in terms and "기본정보" in terms and "작업기본정보" in terms
+    assert "barcard" in terms and "색상" in terms
+
+    idents = query_identifiers("PTW2011의 '작업 기본정보' barCard 배경색")
+    assert "PTW2011" in idents
+    assert "작업 기본정보" in idents
+    assert "barCard" in idents
+
+
+def test_bm25_rrf_source_lexical_and_proactive_i18n():
+    s = FakeStore()
+    s.index_docs("p", [
+        ("docs/modules/safety/README.md", "PTW2011 작업 기본정보 안내 문서\n" * 5),
+        ("src/main/resources/message/message_ko.properties", "ptw.basic.title=작업 기본정보\n"),
+        ("frontend/src/views/safety/PTW2010/PTW2011.tsx", "export function PTW2011() {\n  return <div>{t('ptw.basic.title')}</div>\n}\n"),
+        ("frontend/src/styles/ehscommon/common-wizard.ts", "export const wizStep = {\n  barCard: 'bg-white',\n}\n"),
+    ], {})
+    # 1) 화면코드 + 정의 검색: 문서보다 실제 소스/정의 파일이 위로
+    hits = s.search("PTW2011 barCard 배경 변경", top_k=4, project="p")
+    srcs = [h["source"] for h in hits]
+    assert srcs[0] in {"frontend/src/styles/ehscommon/common-wizard.ts", "frontend/src/views/safety/PTW2010/PTW2011.tsx"}
+    assert "frontend/src/styles/ehscommon/common-wizard.ts" in srcs[:2]
+    assert srcs.index("docs/modules/safety/README.md") > srcs.index("frontend/src/views/safety/PTW2010/PTW2011.tsx")
+
+    # 2) 따옴표 한글 UI 문구로 능동적 i18n 역조회 → PTW2011.tsx 탐색
+    hits2 = s.search("'작업 기본정보' 카드 수정", top_k=4, project="p")
+    assert any(h["source"].endswith("PTW2011.tsx") for h in hits2)

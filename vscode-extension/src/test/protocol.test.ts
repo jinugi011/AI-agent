@@ -1,6 +1,7 @@
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
-import { applySearchReplace, describeCall, lineDiffStats, parseToolCalls, stripToolBlocks } from '../protocol';
+import { applySearchReplace, applyVerifiedEdit, describeCall, lineDiffStats, parseGrepArg, parseToolCalls, readSpan, stripToolBlocks } from '../protocol';
+import { extractOutline, formatGrep, scoreFileMatch } from '../grepFormat';
 
 test('여러 도구를 등장 순서대로 파싱', () => {
   const text = `먼저 확인합니다.
@@ -160,4 +161,68 @@ test('꺾쇠 없이 쓴 조회 도구 줄도 실행 (실제 모델 출력: READ 
   // 일반 문장·블록이 있는 응답은 건드리지 않음
   assert.deepEqual(parseToolCalls('READ the file first and then change it'), []);
   assert.deepEqual(parseToolCalls('먼저 확인합니다\n<<<READ a.ts>>>\nREAD b.ts').map((c: any) => c.path), ['a.ts']);
+});
+
+test('GREP 셸 플래그·따옴표·경로 분리·BRE \\| 정규화 및 신규 탐색 도구 파싱', () => {
+  assert.deepEqual(parseGrepArg('-i "barCard" frontend/src/styles/'), { kind: 'grep', pattern: 'barCard', scope: 'frontend/src/styles/', ignoreCase: true });
+  assert.deepEqual(parseGrepArg('-i "PTW\\|WorkPermit"'), { kind: 'grep', pattern: 'PTW|WorkPermit', ignoreCase: true });
+  assert.deepEqual(parseGrepArg('"viewer:" frontend/src/styles/ehscommon/common-grid.ts'), { kind: 'grep', pattern: 'viewer:', scope: 'frontend/src/styles/ehscommon/common-grid.ts' });
+  assert.deepEqual(parseGrepArg('-C 2 -w barCard src/'), { kind: 'grep', pattern: 'barCard', scope: 'src/', word: true, context: 2 });
+  assert.deepEqual(parseGrepArg('barCard src/**/*.tsx'), { kind: 'grep', pattern: 'barCard', scope: 'src/**/*.tsx' });
+  assert.deepEqual(parseGrepArg('def total'), { kind: 'grep', pattern: 'def total' });
+  assert.deepEqual(parseGrepArg('src/components :: button'), { kind: 'grep', pattern: 'button', scope: 'src/components' });
+
+  const calls = parseToolCalls('<<<FIND PTW2011>>>\n<<<OUTLINE src/A.tsx>>>\n<<<SYMBOL barCard>>>\n<<<REFS src/A.tsx:10>>>');
+  assert.deepEqual(calls, [
+    { kind: 'find', query: 'PTW2011' },
+    { kind: 'outline', path: 'src/A.tsx' },
+    { kind: 'symbol', name: 'barCard' },
+    { kind: 'refs', target: 'src/A.tsx:10' },
+  ]);
+});
+
+test('EDIT 들여쓰기 보정·줄번호 접두어 제거·CRLF 보존·줄 범위 힌트', () => {
+  const src = 'export const wizStep = {\r\n    barCard:\r\n      "bg-[#fff1f5]",\r\n};\r\n';
+  const span = readSpan(src).span;
+  // 1) 들여쓰기 차이 보정 + CRLF 보존
+  const r1 = applyVerifiedEdit(src, [{ search: '  barCard:\n    "bg-[#fff1f5]",', replace: '  barCard:\n    "bg-white",' }], [span]);
+  assert.equal(r1.applied, 1);
+  assert.ok(r1.content.includes('    barCard:\r\n      "bg-white",\r\n'));
+
+  // 2) READ 줄 번호 접두어(  2| ) 실수 복사 자동 제거
+  const r2 = applyVerifiedEdit(src, [{ search: '   2|     barCard:\n   3|       "bg-[#fff1f5]",', replace: '   2|     barCard:\n   3|       "bg-black",' }], [span]);
+  assert.equal(r2.applied, 1);
+  assert.ok(r2.content.includes('      "bg-black",\r\n'));
+
+  // 3) 중복 코드에서 줄 범위 힌트로 특정 위치만 교체
+  const dup = 'const a = 1;\nconst x = 0;\nconst b = 2;\nconst x = 0;\n';
+  const r3 = applyVerifiedEdit(dup, [{ search: 'const x = 0;', replace: 'const x = 99;' }], [readSpan(dup).span], { start: 3, end: 4 });
+  assert.equal(r3.applied, 1);
+  assert.equal(r3.content, 'const a = 1;\nconst x = 0;\nconst b = 2;\nconst x = 99;\n');
+});
+
+test('formatGrep 소스 우선 정렬 · scoreFileMatch · extractOutline', () => {
+  const lines = [
+    'docs/guide.md:10:barCard 설명',
+    'frontend/src/styles/common-wizard.ts:108:barCard: "bg-white"',
+  ];
+  const formatted = formatGrep(lines);
+  assert.ok(formatted.indexOf('common-wizard.ts') < formatted.indexOf('docs/guide.md'));
+
+  assert.ok(scoreFileMatch('frontend/src/views/safety/PTW2010/PTW2011.tsx', 'PTW2011') > scoreFileMatch('docs/PTW2011.md', 'PTW2011'));
+  const outline = extractOutline('export const wizStep = {\n  barCard: "bg-white",\n};\nexport function render() {}\n', 'common-wizard.ts');
+  assert.ok(outline.some((l) => l.includes('barCard')) && outline.some((l) => l.includes('render')));
+});
+
+test('범위 밖의 원문은 교체하지 않으며 블록 하나라도 실패하면 적용하지 않는다', () => {
+  const file = 'const a = 1;\n  const b = 2;\n';
+  const spans = [readSpan(file).span];
+  const first = { search: 'const a = 1;', replace: 'const a = 10;' };
+  const second = { search: 'const b = 2;', replace: 'const b = 20;' };
+  const outside = applyVerifiedEdit(file, [first, second], spans, { start: 1, end: 1 });
+  assert.equal(outside.applied, 0);
+  assert.equal(outside.content, file);
+  const invalid = applyVerifiedEdit(file, [first], spans, { start: 0, end: 1 });
+  assert.equal(invalid.applied, 0);
+  assert.equal(invalid.content, file);
 });

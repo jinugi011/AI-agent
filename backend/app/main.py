@@ -29,7 +29,7 @@ import time
 import httpx
 
 from .vector_store import CodeVectorStore
-from . import archinfo, artstyle, attachments, mcp_client, webtools, imagegen, imageops, remote, security, sysadmin, worklog
+from . import archinfo, artstyle, attachments, nasdocs, mcp_client, webtools, imagegen, imageops, remote, security, sysadmin, worklog
 
 app = FastAPI(title="Yang Coding", version="1.0.0")
 app.add_middleware(
@@ -123,6 +123,8 @@ threading.Thread(target=_migrate_vectors, daemon=True).start()
 if "pytest" not in __import__("sys").modules:
     threading.Thread(target=lambda: mcp_client.manager.start_all(), daemon=True).start()  # MCP 서버 미리 연결 (도구 목록 확보)
 agent = LocalProjectAgent(vector_store)
+if "pytest" not in __import__("sys").modules:
+    nasdocs.start_scheduler(vector_store)  # NAS 문서 폴더 → 첨부 컬렉션 자동 색인 (30분마다)
 preferences = PreferenceStore(vector_store)
 repos = RepoManager(vector_store)
 coding_agent = CodingAgent(vector_store, repos, preferences)
@@ -333,7 +335,7 @@ def chat_context(request: ContextRequest):
                                               profile=pref_prof),
         "preference_items": [asdict(i) for i in preferences.applicable_for(pref_project, pref_lang, pref_prof)],
         "methods": vector_store.project_methods(project) if project else None,
-        "hits": vector_store.search(search_query, top_k=request.top_k, project=project or None) if request.query else [],
+        "hits": vector_store.search(search_query, top_k=request.top_k, project=project) if request.query and project else [],
         "worklog": worklog.render(request.attachment_project or project),
         "architecture": archinfo.get(project) if project else None,  # 아키텍처 · 코딩 규칙 (자동 분석)  # 최근 작업 기록 (새 대화에서 이어서 작업)
         "mcp": mcp_client.manager.summary(),  # 연결된 MCP 서버의 도구 목록 (시스템 프롬프트용)
@@ -657,6 +659,19 @@ def vision_inspect(request: VisionInspect):
         raise HTTPException(status_code=422, detail=str(exc))
     except (ValueError, TypeError):
         raise HTTPException(status_code=400, detail="image 는 base64 이미지여야 합니다")
+
+
+@app.get("/api/nas/docs")
+def nas_docs_status():
+    return {"success": True, **nasdocs.status()}
+
+
+@app.post("/api/nas/docs/sync")
+def nas_docs_sync():
+    try:
+        return {"success": True, "result": nasdocs.sync(vector_store)}
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
 @app.get("/api/attachments")

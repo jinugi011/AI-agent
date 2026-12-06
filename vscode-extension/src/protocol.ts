@@ -8,10 +8,14 @@ import { parsePlay, PlayRequest, PLAY_DOC } from './debugkit';
 export type ToolCall =
   | { kind: 'read'; path: string; start?: number; end?: number }
   | { kind: 'list'; pattern: string }
-  | { kind: 'grep'; pattern: string }
+  | { kind: 'grep'; pattern: string; scope?: string; ignoreCase?: boolean; word?: boolean; filesOnly?: boolean; context?: number }
+  | { kind: 'find'; query: string }
+  | { kind: 'outline'; path: string }
+  | { kind: 'symbol'; name: string }
+  | { kind: 'refs'; target: string }
   | { kind: 'search'; query: string }
   | { kind: 'write'; path: string; content: string }
-  | { kind: 'edit'; path: string; blocks: { search: string; replace: string }[] }
+  | { kind: 'edit'; path: string; blocks: { search: string; replace: string }[]; start?: number; end?: number }
   | { kind: 'run'; command: string }
   | { kind: 'remember'; memKind: string; scope: string; scopeValue: string; text: string }
   | { kind: 'harness'; task: string }
@@ -19,6 +23,7 @@ export type ToolCall =
   | { kind: 'connect'; location: string }
   | { kind: 'analyze'; path: string }
   | { kind: 'check' }
+  | { kind: 'test'; targets: string[] }
   | { kind: 'play'; req: PlayRequest }
   | { kind: 'image'; path: string; fields: Record<string, string> }
   | { kind: 'delete'; path: string }
@@ -32,22 +37,30 @@ export type ToolCall =
 export const TOOL_DOCS = `## 도구 (필요할 때만, 한 응답에 여러 개 가능)
 도구 블록은 줄 맨 앞에서 시작한다. 결과는 다음 메시지로 돌려준다. 도구 없이 답하면 대화 턴이 끝난다.
 
-<<<READ path/to/file>>>            파일 읽기 (부분: <<<READ path:120-200>>>)
+<<<READ path/to/file>>>            파일 읽기 · 줄 번호 포함 (부분: <<<READ path:120-200>>>)
+<<<OUTLINE path/to/file>>>         파일의 클래스·함수·스타일 키 목차와 줄 번호만 빠르게 보기 (큰 파일 탐색용)
+<<<FIND 키워드>>>                   파일명·경로 퍼지 검색 (정확한 경로를 모를 때 · 예: <<<FIND PTW2011>>>)
+<<<SYMBOL 심볼이름>>>               IDE 인덱스로 함수·클래스·변수·스타일 키 정의 위치 찾기
+<<<REFS 파일:줄 또는 심볼이름>>>     IDE 인덱스로 해당 심볼의 모든 사용처(참조) 찾기
 <<<LIST src/**/*.ts>>>             파일 찾기 (glob)
 <<<LIST lib/screens>>>              폴더 한 단계 보기 (폴더는 / 로 끝남 · LIST . = 최상위)
-<<<GREP 정규식>>>                    워크스페이스 텍스트 검색
+<<<GREP 정규식>>>                    워크스페이스 텍스트 검색 (-i 대소문자 무시 · -w 단어 · -l 파일명만 · -C 2 문맥줄)
+<<<GREP src/components :: 정규식>>>  특정 파일 또는 폴더에서 검색 (<<<GREP -i "패턴" 폴더/>>> 형식도 지원)
 <<<SEARCH 자연어 질의>>>             벡터 DB 에서 관련 코드·코딩 방법 검색
 <<<FILE path/to/file
 전체 파일 내용
 FILE>>>                            파일 생성/전체 교체 (새 파일 또는 작은 파일)
-<<<EDIT path/to/file
+<<<EDIT path/to/file               (줄 범위 힌트 가능: <<<EDIT path:100-140)
 <<<<<<< SEARCH
-기존 코드 (파일과 글자 그대로 일치, 고유해야 함)
+기존 코드 (READ 의 '줄번호| ' 접두어 없이 원문 그대로, 고유해야 함)
 =======
 바꿀 코드
 >>>>>>> REPLACE
 EDIT>>>                            부분 수정 (큰 파일은 반드시 EDIT 사용, SEARCH/REPLACE 쌍 여러 개 가능)
-<<<RUN 셸 명령>>>                    터미널 명령 실행 (테스트, 빌드, git 등. 사용자 승인 필요. Windows 는 PowerShell)
+<<<TEST>>>                          프로젝트 테스트 실행 → 통과 수 · 실패한 테스트 이름·파일:줄·오류만 정리해 돌려줌 (승인 필요)
+<<<TEST test/a_test.dart lib/b.dart>>>  지정한 테스트 파일만 (소스 파일을 주면 짝 테스트) · flutter/dart · jest/vitest · pytest · gradle · maven · go · cargo
+                                   (테스트는 RUN 대신 TEST 로 · 실패하면 테스트가 아니라 코드를 고친다)
+<<<RUN 셸 명령>>>                    터미널 명령 실행 (빌드, 패키지 설치, git 등. 사용자 승인 필요. Windows 는 PowerShell)
 <<<DELETE path>>>                   파일·폴더 삭제 (승인 필요 · 파일은 /undo 로 복구, 폴더는 휴지통)
 <<<MOVE 원래경로 -> 새경로>>>         파일·폴더 이동/이름 바꾸기 (승인 필요 · /undo 가능)
 <<<MKDIR path>>>                    폴더 만들기
@@ -88,7 +101,7 @@ overwrite: yes                     같은 경로에 그림이 이미 있으면 �
 IMAGE>>>                           프로젝트용 그림을 맥의 이미지 모델(FLUX)로 생성·가공해 저장. 한 장에 15~40초.
                                    sheet-split 은 경로_0.png, 경로_1.png … 로 저장. 웹 참고 이미지는 CC0·퍼블릭 도메인만 쓰고 ASSET_CREDITS.md 에 기록.`;
 
-const SIMPLE_RE = /^<<<(READ|LIST|GREP|SEARCH|RUN|MODEL|CONNECT|ANALYZE|CHECK|PLAY|DELETE|MOVE|MKDIR|WEB|FETCH|DOWNLOAD|MCP)(?:[ \t]+([^\n]*?))?>>>[ \t]*$/gm;
+const SIMPLE_RE = /^<<<(READ|LIST|GREP|FIND|OUTLINE|SYMBOL|REFS|SEARCH|RUN|MODEL|CONNECT|ANALYZE|CHECK|TEST|PLAY|DELETE|MOVE|MKDIR|WEB|FETCH|DOWNLOAD|MCP)(?:[ \t]+([^\n]*?))?>>>[ \t]*$/gm;
 const FILE_RE = /^[ \t]*<<<FILE[ \t]+([^\n>]+?)[ \t]*\n([\s\S]*?)\n?^[ \t]*FILE>>>/gm;
 const EDIT_RE = /^[ \t]*<<<EDIT[ \t]+([^\n>]+?)[ \t]*\n([\s\S]*?)\n?^[ \t]*EDIT>>>/gm;
 const REMEMBER_RE = /^<<<REMEMBER[ \t]*([^\n]*)\n([\s\S]*?)\n?^REMEMBER>>>/gm;
@@ -111,11 +124,11 @@ const PARAM_RE = /<parameter=([\w.-]+)>\n?([\s\S]*?)\n?<\/parameter>/g;
  * 이 에이전트의 블록 형식으로 바꾼다. 습관대로 이 형식을 쓰면 예전에는 도구 호출이 없는 답으로 보고 턴이 끝났다.
  */
 // <tool:read>경로</tool:read> 처럼 지어낸 태그 형식 (모델이 가끔 씀)
-const TAGCALL_RE = /<tool:(read|grep|list|search|run|delete|mkdir)>([\s\S]*?)<\/tool:\1>/gi;
+const TAGCALL_RE = /<tool:(read|grep|list|find|outline|symbol|refs|search|run|delete|mkdir)>([\s\S]*?)<\/tool:\1>/gi;
 
 // 꺾쇠 없이 줄 하나에 쓴 조회 도구 (모델이 가끔 씀): "READ `a/b.ts`", "- READ a/b.ts", "LIST src/"
 // 예전에는 도구 호출이 없는 답으로 보고 그 말만 남긴 채 작업이 끝났다. 블록(<<< >>>)이 하나도 없을 때만, 조회 도구만 해석한다.
-const BARE_RE = /^[ \t]*(?:[-*•]\s*|\d+[.)]\s*)?(READ|LIST|GREP)\s*:?\s+`?([^`\n]+?)`?[ \t]*$/gm;
+const BARE_RE = /^[ \t]*(?:[-*•]\s*|\d+[.)]\s*)?(READ|LIST|GREP|FIND|OUTLINE|SYMBOL|REFS)\s*:?\s+`?([^`\n]+?)`?[ \t]*$/gm;
 
 export function convertBareCalls(text: string): string {
   if (text.includes('<<<') || text.includes('<function=')) return text;
@@ -147,8 +160,17 @@ export function convertNativeCalls(text: string): string {
       return one('READ', path && s0 && e0 ? `${path}:${s0}-${e0}` : path);
     }
     if (/^(list|list_files|list_dir|ls|glob|find_files)$/.test(name)) return one('LIST', pick('pattern', 'glob', 'path', 'dir', 'directory') || '.');
-    if (/^(grep|search_files|grep_search|ripgrep|search_code)$/.test(name)) return one('GREP', pick('pattern', 'regex', 'query'));
+    if (/^(find|find_by_name|fuzzy_find|locate_file)$/.test(name)) return one('FIND', pick('query', 'name', 'pattern', 'file'));
+    if (/^(outline|file_outline|document_symbols|list_symbols)$/.test(name)) return one('OUTLINE', path);
+    if (/^(symbol|find_symbol|workspace_symbol|goto_definition|definition)$/.test(name)) return one('SYMBOL', pick('name', 'symbol', 'query'));
+    if (/^(refs|references|find_references|find_usages|usages)$/.test(name)) return one('REFS', pick('target', 'symbol', 'name', 'path'));
+    if (/^(grep|search_files|grep_search|ripgrep|search_code)$/.test(name)) {
+      const pattern = pick('pattern', 'regex', 'query');
+      const scope = pick('scope', 'path', 'dir', 'directory');
+      return one('GREP', scope && pattern ? `${scope} :: ${pattern}` : pattern);
+    }
     if (/^(search|semantic_search|codebase_search|vector_search)$/.test(name)) return one('SEARCH', pick('query', 'q', 'text'));
+    if (/^(test|run_tests?|tests)$/.test(name)) { const t = String(pick('targets', 'path', 'paths', 'file', 'files') || '').replace(/[[\]"]/g, ' ').trim(); return `\n<<<TEST${t ? ' ' + t : ''}>>>\n`; }
     if (/^(run|bash|shell|execute|execute_command|run_command|terminal|powershell)$/.test(name)) return one('RUN', pick('command', 'cmd', 'script'));
     if (/^(delete|delete_file|remove|rm)$/.test(name)) return one('DELETE', path);
     if (/^(mkdir|create_directory|make_dir)$/.test(name)) return one('MKDIR', path);
@@ -230,6 +252,109 @@ function cleanPath(p: string): string {
   return p.trim().replace(/^["'`]|["'`]$/g, '').replace(/^\.\//, '');
 }
 
+const PATH_LIKE_RE = /(?:^[\w.-]+\/|\/[\w.-]*$|\.(?:tsx?|jsx?|mjs|cjs|java|kts?|py|xml|properties|json|ya?ml|vue|svelte|css|scss|less|html?|jsp|md|rs|go|dart|sql|sh|gradle|toml)$)/i;
+
+/**
+ * GREP 인자 파싱:
+ *  - `scope :: pattern` (표준 형식)
+ *  - `-i -w -l -C 2 "pattern" path/or/dir` (모델이 자주 쓰는 셸 grep 습관)
+ *  - BRE `\|` → ERE `|` 자동 변환, 바깥 따옴표/백틱 제거
+ */
+export function parseGrepArg(raw: string): Extract<ToolCall, { kind: 'grep' }> {
+  let scope: string | undefined;
+  let rest = raw.trim();
+  const sep = rest.indexOf(' :: ');
+  if (sep >= 0) {
+    scope = cleanPath(rest.slice(0, sep));
+    rest = rest.slice(sep + 4).trim();
+  }
+  let ignoreCase = false;
+  let word = false;
+  let filesOnly = false;
+  let context: number | undefined;
+
+  while (rest.startsWith('-')) {
+    const mC = /^-(?:C|-context)(?:=|\s*)(\d+)(?:\s+|$)/.exec(rest);
+    if (mC) {
+      context = Math.max(0, Math.min(5, Number(mC[1])));
+      rest = rest.slice(mC[0].length).trim();
+      continue;
+    }
+    const mLong = /^--(ignore-case|word-regexp|files-with-matches|line-number|extended-regexp|fixed-strings|recursive|no-heading|color=\S+)(?:\s+|$)/.exec(rest);
+    if (mLong) {
+      if (mLong[1] === 'ignore-case') ignoreCase = true;
+      else if (mLong[1] === 'word-regexp') word = true;
+      else if (mLong[1] === 'files-with-matches') filesOnly = true;
+      rest = rest.slice(mLong[0].length).trim();
+      continue;
+    }
+    const mShort = /^-([iwlnrREHF]+)(?:\s+|$)/.exec(rest);
+    if (mShort) {
+      const f = mShort[1];
+      if (f.includes('i')) ignoreCase = true;
+      if (f.includes('w')) word = true;
+      if (f.includes('l')) filesOnly = true;
+      rest = rest.slice(mShort[0].length).trim();
+      continue;
+    }
+    const mDash = /^--\s+/.exec(rest);
+    if (mDash) {
+      rest = rest.slice(mDash[0].length).trim();
+      break;
+    }
+    break;
+  }
+
+  let pattern = rest;
+  if ((rest.startsWith('"') || rest.startsWith("'")) && rest.length >= 2) {
+    const q = rest[0];
+    let i = 1;
+    let unesc = '';
+    let closed = false;
+    while (i < rest.length) {
+      if (rest[i] === '\\' && i + 1 < rest.length && (rest[i + 1] === q || rest[i + 1] === '\\')) {
+        unesc += rest[i + 1];
+        i += 2;
+        continue;
+      }
+      if (rest[i] === q) {
+        closed = true;
+        i++;
+        break;
+      }
+      unesc += rest[i++];
+    }
+    if (closed) {
+      pattern = unesc;
+      const tail = rest.slice(i).trim();
+      if (tail && !scope) scope = cleanPath(tail.split(/\s+/)[0]);
+    }
+  } else {
+    if (pattern.startsWith('`') && pattern.endsWith('`') && pattern.length >= 2) {
+      pattern = pattern.slice(1, -1);
+    }
+    if (!scope) {
+      const mTail = /^(.+?)\s+([^\s]+)$/.exec(pattern);
+      if (mTail && PATH_LIKE_RE.test(mTail[2]) && !/[+^$()|]/.test(mTail[2])) {
+        pattern = mTail[1].trim().replace(/^["'`]|["'`]$/g, '');
+        scope = cleanPath(mTail[2]);
+      }
+    }
+  }
+
+  if (pattern.includes('\\|') && !/(?<!\\)\|/.test(pattern)) {
+    pattern = pattern.replace(/\\\|/g, '|');
+  }
+
+  const out: Extract<ToolCall, { kind: 'grep' }> = { kind: 'grep', pattern };
+  if (scope) out.scope = scope;
+  if (ignoreCase) out.ignoreCase = true;
+  if (word) out.word = true;
+  if (filesOnly) out.filesOnly = true;
+  if (context !== undefined) out.context = context;
+  return out;
+}
+
 /** 응답 텍스트에서 도구 호출을 등장 순서대로 추출한다. */
 export function parseToolCalls(text: string): ToolCall[] {
   text = normalizeToolText(text);
@@ -245,7 +370,7 @@ export function parseToolCalls(text: string): ToolCall[] {
   for (const m of text.matchAll(SIMPLE_RE)) {
     const [, tag, raw = ''] = m;
     const arg = raw.trim();
-    if (!arg && !['CHECK', 'PLAY', 'MODEL', 'LIST', 'ANALYZE'].includes(tag)) continue;
+    if (!arg && !['CHECK', 'TEST', 'PLAY', 'MODEL', 'LIST', 'ANALYZE'].includes(tag)) continue;
     switch (tag) {
       case 'READ': {
         const range = /^(.*?):(\d+)-(\d+)$/.exec(arg);
@@ -255,12 +380,17 @@ export function parseToolCalls(text: string): ToolCall[] {
         break;
       }
       case 'LIST': push(m.index!, { kind: 'list', pattern: arg || '.' }); break;
-      case 'GREP': push(m.index!, { kind: 'grep', pattern: arg }); break;
+      case 'GREP': push(m.index!, parseGrepArg(arg)); break;
+      case 'FIND': push(m.index!, { kind: 'find', query: arg.replace(/^["'`]|["'`]$/g, '').trim() }); break;
+      case 'OUTLINE': push(m.index!, { kind: 'outline', path: cleanPath(arg) }); break;
+      case 'SYMBOL': push(m.index!, { kind: 'symbol', name: arg.replace(/^["'`]|["'`]$/g, '').trim() }); break;
+      case 'REFS': push(m.index!, { kind: 'refs', target: arg.replace(/^["'`]|["'`]$/g, '').trim() }); break;
       case 'SEARCH': push(m.index!, { kind: 'search', query: arg }); break;
       case 'RUN': push(m.index!, { kind: 'run', command: arg }); break;
       case 'CONNECT': push(m.index!, { kind: 'connect', location: arg }); break;
       case 'ANALYZE': push(m.index!, { kind: 'analyze', path: arg ? cleanPath(arg) : '' }); break;
       case 'CHECK': push(m.index!, { kind: 'check' }); break;
+      case 'TEST': push(m.index!, { kind: 'test', targets: (arg ?? '').split(/[\s,]+/).map((x) => x.replace(/^["'`]|["'`]$/g, '')).filter(Boolean).slice(0, 12) }); break;
       case 'DELETE': push(m.index!, { kind: 'delete', path: cleanPath(arg) }); break;
       case 'MKDIR': push(m.index!, { kind: 'mkdir', path: cleanPath(arg) }); break;
       case 'MOVE': {
@@ -297,7 +427,11 @@ export function parseToolCalls(text: string): ToolCall[] {
   }
   for (const m of text.matchAll(EDIT_RE)) {
     const blocks = parseSearchReplace(m[2]);
-    push(m.index!, { kind: 'edit', path: cleanPath(m[1]), blocks });
+    const head = m[1].trim();
+    const range = /^(.*?):(\d+)-(\d+)$/.exec(head);
+    push(m.index!, range
+      ? { kind: 'edit', path: cleanPath(range[1]), blocks, start: Number(range[2]), end: Number(range[3]) }
+      : { kind: 'edit', path: cleanPath(head), blocks });
   }
   for (const m of text.matchAll(REMEMBER_RE)) {
     const [memKind = 'preference', scopeRaw = 'global'] = m[1].trim().split(/\s+/).filter(Boolean);
@@ -352,16 +486,190 @@ export interface EditResult {
   failed: string[];
 }
 
-/** SEARCH/REPLACE 적용. 정확히 일치 → 공백 무시 줄 단위 일치 순으로 시도. */
+export type ReadSpan = { start: number; end: number };
+
+const LINE_PREFIX_RE = /^[ \t]*\d+\|[ ]?/;
+
+/** READ/closestSnippet 의 '  108| ' 줄 번호 접두어가 모든 비어있지 않은 줄에 붙어 있으면 제거한다. */
+export function stripLinePrefix(text: string): { text: string; stripped: boolean } {
+  const lines = text.split('\n');
+  const nonEmpty = lines.filter((l) => l.trim() !== '');
+  if (!nonEmpty.length || !nonEmpty.every((l) => LINE_PREFIX_RE.test(l))) return { text, stripped: false };
+  return { text: lines.map((l) => l.replace(LINE_PREFIX_RE, '')).join('\n'), stripped: true };
+}
+
+/** 들여쓰기 무시 매칭 시, 원본 파일의 기준 들여쓰기에 맞춰 replace 줄들의 들여쓰기를 보정한다. */
+export function reindentReplace(fileLines: string[], matchStart: number, searchLines: string[], replaceLines: string[]): string[] {
+  const firstIdx = searchLines.findIndex((l) => l.trim() !== '');
+  if (firstIdx < 0 || matchStart + firstIdx >= fileLines.length) return replaceLines;
+  const fileIndent = /^([ \t]*)/.exec(fileLines[matchStart + firstIdx])?.[1] ?? '';
+  const searchIndent = /^([ \t]*)/.exec(searchLines[firstIdx])?.[1] ?? '';
+  if (fileIndent === searchIndent) return replaceLines;
+  return replaceLines.map((line) => {
+    if (line.trim() === '') return line;
+    if (searchIndent && line.startsWith(searchIndent)) return fileIndent + line.slice(searchIndent.length);
+    if (!searchIndent) return fileIndent + line;
+    const curIndent = /^([ \t]*)/.exec(line)?.[1] ?? '';
+    if (curIndent.length >= searchIndent.length) return fileIndent + curIndent.slice(searchIndent.length) + line.slice(curIndent.length);
+    return fileIndent + line.trimStart();
+  });
+}
+
+function lineOffsets(source: string): number[] {
+  const offs = [0];
+  for (let i = 0; i < source.length; i++) if (source[i] === '\n') offs.push(i + 1);
+  return offs;
+}
+
+export function readSpan(original: string, start = 1, end?: number, limit = 24_000) {
+  const norm = original.replace(/\r\n/g, '\n');
+  const lines = norm.split('\n');
+  const first = Math.max(0, start - 1);
+  const offset = first ? lines.slice(0, first).join('\n').length + 1 : 0;
+  const selected = lines.slice(first, end).join('\n');
+  const body = selected.slice(0, limit);
+  const bodyLines = body === '' ? 0 : body.split('\n').length;
+  return {
+    body,
+    truncated: body.length < selected.length,
+    span: { start: offset, end: offset + body.length },
+    startLine: first + 1,
+    endLine: first + Math.max(1, bodyLines),
+    totalLines: lines.length,
+  };
+}
+
+/** Validate all anchors against one snapshot before constructing the new file. */
+export function applyVerifiedEdit(
+  original: string,
+  blocks: { search: string; replace: string }[],
+  spans: ReadSpan[],
+  rangeHint?: { start: number; end: number },
+): EditResult {
+  const source = original.replace(/\r\n/g, '\n');
+  const srcLines = source.split('\n');
+  const offs = lineOffsets(source);
+  if (rangeHint && (rangeHint.start < 1 || rangeHint.end < rangeHint.start || rangeHint.end > srcLines.length)) {
+    return { content: original, applied: 0, failed: ['EDIT 줄 범위가 파일 범위를 벗어납니다.'] };
+  }
+  const lineFrom = rangeHint ? rangeHint.start - 1 : 0;
+  const lineTo = rangeHint?.end ?? srcLines.length;
+  const hintStart = offs[lineFrom];
+  const hintEnd = lineTo < srcLines.length ? offs[lineTo] - 1 : source.length;
+
+  const patches: { start: number; end: number; replace: string }[] = [];
+  const failed: string[] = [];
+  const inSpans = (s: number, e: number) => spans.some((span) => span.start <= s && e <= span.end);
+
+  for (const [index, block] of blocks.entries()) {
+    const rawSearch = block.search.replace(/\r\n/g, '\n');
+    const rawReplace = block.replace.replace(/\r\n/g, '\n');
+    if (rawSearch.startsWith('\u0000FORMAT\u0000')) {
+      failed.push(`블록 ${index + 1}: EDIT 형식 오류 — <<<<<<< SEARCH 다음에 ======= 와 >>>>>>> REPLACE 가 있어야 합니다`);
+      continue;
+    }
+    const cleanS = stripLinePrefix(rawSearch);
+    const search = cleanS.text;
+    const replace = cleanS.stripped ? stripLinePrefix(rawReplace).text : rawReplace;
+
+    if (!search) {
+      const start = source.length;
+      if (start > hintEnd || !inSpans(start, start)) {
+        failed.push(`블록 ${index + 1}: READ로 확인한 범위를 벗어납니다`);
+        continue;
+      }
+      patches.push({ start, end: start, replace: (source && !source.endsWith('\n') ? '\n' : '') + replace + '\n' });
+      continue;
+    }
+
+    let matchedStart = -1;
+    let matchedEnd = -1;
+    let matchedReplace = replace;
+    let ambiguous: boolean;
+
+    const findExactIn = (lo: number, hi: number): [number, boolean] => {
+      const first = source.indexOf(search, lo);
+      if (first < 0 || first + search.length > hi) return [-1, false];
+      const second = source.indexOf(search, first + 1);
+      if (second >= 0 && second + search.length <= hi) return [-2, true];
+      return [first, false];
+    };
+
+    const [exact, multiple] = findExactIn(hintStart, hintEnd);
+    if (exact >= 0) {
+      matchedStart = exact;
+      matchedEnd = exact + search.length;
+    }
+    ambiguous = multiple;
+
+    if (matchedStart < 0 && !ambiguous) {
+      const sLines = search.split('\n');
+      const needle = sLines.map((l) => l.trim());
+      const findTrim = (loLine: number, hiLine: number) => {
+        let hit = -1;
+        for (let i = loLine; i + needle.length <= hiLine; i++) {
+          if (needle.every((n, j) => srcLines[i + j].trim() === n)) {
+            const st = offs[i];
+            const en = offs[i + needle.length - 1] + srcLines[i + needle.length - 1].length;
+            if (!inSpans(st, en)) continue;
+            if (hit !== -1) return -2;
+            hit = i;
+          }
+        }
+        return hit;
+      };
+      const hit = findTrim(lineFrom, lineTo);
+      if (hit === -2) {
+        ambiguous = true;
+      } else if (hit >= 0) {
+        matchedStart = offs[hit];
+        matchedEnd = offs[hit + needle.length - 1] + srcLines[hit + needle.length - 1].length;
+        matchedReplace = reindentReplace(srcLines, hit, sLines, replace.split('\n')).join('\n');
+      }
+    }
+
+    if (ambiguous) {
+      failed.push(`블록 ${index + 1}: 여러 곳과 일치합니다. 고유한 앞뒤 줄을 포함하거나 <<<EDIT 파일:시작-끝 으로 범위를 지정하세요`);
+      continue;
+    }
+    if (matchedStart < 0) {
+      const snippet = closestSnippet(srcLines, search.split('\n').map((l) => l.trim()));
+      failed.push(`블록 ${index + 1}: 원문이 일치하지 않습니다\n${snippet}`);
+      continue;
+    }
+    if (!inSpans(matchedStart, matchedEnd)) {
+      failed.push(`블록 ${index + 1}: READ로 확인한 범위를 벗어납니다`);
+      continue;
+    }
+    patches.push({ start: matchedStart, end: matchedEnd, replace: matchedReplace });
+  }
+  patches.sort((a, b) => a.start - b.start);
+  if (patches.some((patch, i) => i > 0 && (patch.start < patches[i - 1].end || patch.start === patches[i - 1].start))) {
+    failed.push('수정 범위가 겹칩니다. 하나의 블록으로 합치세요');
+  }
+  if (failed.length) return { content: original, applied: 0, failed };
+  let content = source;
+  for (const patch of patches.reverse()) content = content.slice(0, patch.start) + patch.replace + content.slice(patch.end);
+  if (original.includes('\r\n') && !original.replace(/\r\n/g, '').includes('\n')) content = content.replace(/\n/g, '\r\n');
+  return { content, applied: patches.length, failed };
+}
+
+/** SEARCH/REPLACE 적용. 정확히 일치 → 공백 무시 줄 단위 일치(들여쓰기 보정) → 빈 줄 허용 순으로 시도. */
 export function applySearchReplace(original: string, blocks: { search: string; replace: string }[]): EditResult {
-  let content = original;
+  const isCrlf = original.includes('\r\n') && !original.replace(/\r\n/g, '').includes('\n');
+  let content = original.replace(/\r\n/g, '\n');
   let applied = 0;
   const failed: string[] = [];
-  for (const { search, replace } of blocks) {
-    if (search.startsWith('\u0000FORMAT\u0000')) {
+  for (const block of blocks) {
+    const rawSearch = block.search.replace(/\r\n/g, '\n');
+    const rawReplace = block.replace.replace(/\r\n/g, '\n');
+    if (rawSearch.startsWith('\u0000FORMAT\u0000')) {
       failed.push('EDIT 형식 오류: <<<<<<< SEARCH 다음에 ======= 와 >>>>>>> REPLACE 가 있어야 합니다 (블록마다).');
       continue;
     }
+    const cleanS = stripLinePrefix(rawSearch);
+    const search = cleanS.text;
+    const replace = cleanS.stripped ? stripLinePrefix(rawReplace).text : rawReplace;
     if (search === '') {
       content = content + (content.endsWith('\n') || content === '' ? '' : '\n') + replace + '\n';
       applied++;
@@ -377,9 +685,9 @@ export function applySearchReplace(original: string, blocks: { search: string; r
       applied++;
       continue;
     }
-    // 들여쓰기/후행 공백 차이 허용: 줄 단위 trim 비교
     const lines = content.split('\n');
-    const needle = search.split('\n').map((l) => l.trim());
+    const searchLines = search.split('\n');
+    const needle = searchLines.map((l) => l.trim());
     let hit = -1;
     for (let i = 0; i + needle.length <= lines.length; i++) {
       if (needle.every((n, j) => lines[i + j].trim() === n)) {
@@ -388,12 +696,12 @@ export function applySearchReplace(original: string, blocks: { search: string; r
       }
     }
     if (hit >= 0) {
-      lines.splice(hit, needle.length, ...replace.split('\n'));
+      const replLines = reindentReplace(lines, hit, searchLines, replace.split('\n'));
+      lines.splice(hit, needle.length, ...replLines);
       content = lines.join('\n');
       applied++;
       continue;
     }
-    // 빈 줄 차이 허용: 빈 줄을 뺀 줄들로 비교해 유일하게 맞으면 그 범위를 바꾼다
     const nonEmpty = lines.map((l, i) => [l.trim(), i] as [string, number]).filter(([t]) => t !== '');
     const need2 = needle.filter((n) => n !== '');
     let hit2 = -1;
@@ -408,7 +716,8 @@ export function applySearchReplace(original: string, blocks: { search: string; r
     if (hit2 >= 0) {
       const from = nonEmpty[hit2][1];
       const to = nonEmpty[hit2 + need2.length - 1][1];
-      lines.splice(from, to - from + 1, ...replace.split('\n'));
+      const replLines = reindentReplace(lines, from, searchLines.filter((l) => l.trim() !== ''), replace.split('\n'));
+      lines.splice(from, to - from + 1, ...replLines);
       content = lines.join('\n');
       applied++;
       continue;
@@ -416,6 +725,7 @@ export function applySearchReplace(original: string, blocks: { search: string; r
     failed.push(`SEARCH 블록을 파일에서 찾지 못했습니다${hit === -2 || hit2 === -2 ? ' (여러 곳과 비슷함 — 앞뒤 줄을 더 넣어 고유하게)' : ''}:\n` +
       `${search.slice(0, 200)}\n${closestSnippet(lines, needle)}`);
   }
+  if (isCrlf) content = content.replace(/\n/g, '\r\n');
   return { content, applied, failed };
 }
 
@@ -432,10 +742,21 @@ export function closestSnippet(lines: string[], needle: string[]): string {
     for (let j = i; j < Math.min(lines.length, i + win + 2); j++) if (set.has(lines[j].trim())) score++;
     if (score > bestScore) { bestScore = score; best = i; }
   }
+  if (best < 0 || bestScore === 0) {
+    const tokens = [...new Set(need.join(' ').match(/[A-Za-z0-9_가-힣]{2,}/g) ?? [])].map((t) => t.toLowerCase());
+    if (tokens.length) {
+      for (let i = 0; i < lines.length; i++) {
+        const chunk = lines.slice(i, Math.min(lines.length, i + win + 2)).join(' ').toLowerCase();
+        let score = 0;
+        for (const t of tokens) if (chunk.includes(t)) score += t.length >= 4 ? 2 : 1;
+        if (score > bestScore) { bestScore = score; best = i; }
+      }
+    }
+  }
   if (best < 0 || bestScore === 0) return '(비슷한 부분 없음: 파일을 다시 READ 해서 실제 내용을 확인하세요)';
   const from = Math.max(0, best - 2);
   const to = Math.min(lines.length, best + win + 4);
-  return `파일에서 가장 비슷한 부분 (${from + 1}~${to}줄) — 이 원문을 그대로 SEARCH 에 넣어 EDIT 를 다시 하세요 (FILE 로 전체를 다시 쓰지 말 것):\n` +
+  return `파일에서 가장 비슷한 부분 (${from + 1}~${to}줄) — 이 원문을 그대로 SEARCH 에 넣어 EDIT 를 다시 하세요 (줄 번호 접두어 제외, FILE 로 전체를 다시 쓰지 말 것):\n` +
     lines.slice(from, to).map((l, k) => `${String(from + k + 1).padStart(4)}| ${l}`).join('\n');
 }
 
@@ -461,10 +782,17 @@ export function describeCall(c: ToolCall): string {
   switch (c.kind) {
     case 'read': return `READ ${c.path}${c.start ? `:${c.start}-${c.end}` : ''}`;
     case 'list': return `LIST ${c.pattern}`;
-    case 'grep': return `GREP ${c.pattern}`;
+    case 'grep': {
+      const flags = [c.ignoreCase ? '-i' : '', c.word ? '-w' : '', c.filesOnly ? '-l' : '', c.context ? `-C ${c.context}` : ''].filter(Boolean).join(' ');
+      return `GREP ${c.scope ? c.scope + ' :: ' : ''}${flags ? flags + ' ' : ''}${c.pattern}`;
+    }
+    case 'find': return `FIND ${c.query}`;
+    case 'outline': return `OUTLINE ${c.path}`;
+    case 'symbol': return `SYMBOL ${c.name}`;
+    case 'refs': return `REFS ${c.target}`;
     case 'search': return `SEARCH ${one(c.query)}`;
     case 'write': return `FILE ${c.path} (${c.content.split('\n').length}줄)`;
-    case 'edit': return `EDIT ${c.path} (${c.blocks.length}블록)`;
+    case 'edit': return `EDIT ${c.path}${c.start ? `:${c.start}-${c.end}` : ''} (${c.blocks.length}블록)`;
     case 'run': return `RUN ${one(c.command, 120)}`;
     case 'remember': return `REMEMBER ${c.memKind} ${c.scope}${c.scopeValue ? ':' + c.scopeValue : ''} — ${one(c.text)}`;
     case 'harness': return `HARNESS ${one(c.task)}`;
@@ -472,6 +800,7 @@ export function describeCall(c: ToolCall): string {
     case 'connect': return `CONNECT ${c.location}`;
     case 'analyze': return `ANALYZE ${c.path}`.trim();
     case 'check': return 'CHECK';
+    case 'test': return `TEST ${c.targets.join(' ')}`.trim();
     case 'delete': return `DELETE ${c.path}`;
     case 'move': return `MOVE ${c.from} -> ${c.to}`;
     case 'mkdir': return `MKDIR ${c.path}`;

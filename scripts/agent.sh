@@ -23,8 +23,8 @@ engine_up() { curl -s -m 2 "http://127.0.0.1:$ENGINE_PORT/health" 2>/dev/null | 
 
 pick_model() { # 인자 키 > 받아둔 모델 중 큰 것 순
   local key="${1:-}"
-  local files=(Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf Qwen2.5-Coder-14B-Instruct-Q5_K_M.gguf Qwen2.5-Coder-7B-Instruct-Q5_K_M.gguf)
-  case "$key" in 30b) files=("${files[0]}") ;; 14b) files=("${files[1]}") ;; 7b) files=("${files[2]}") ;; esac
+  local files=(Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf Qwen2.5-Coder-7B-Instruct-Q5_K_M.gguf)
+  case "$key" in 35b|3.6) files=("${files[0]}") ;; 7b) files=("${files[1]}") ;; esac
   for f in "${files[@]}"; do [[ -f "$ROOT/models/$f" ]] && { echo "$ROOT/models/$f"; return; }; done
   ls "$ROOT"/models/*.gguf 2>/dev/null | head -1
 }

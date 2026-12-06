@@ -1,21 +1,27 @@
 /** 도구 실행기: 모델이 요청한 도구를 VS Code 안에서 실행하고, 결과 텍스트를 모델에게 돌려준다. */
-import { ApprovalKind, LocalRule, needsInstallApproval } from './agentWorkflow';
+import { ApprovalKind, LocalRule, cleansIgnored, dangerDetail, destructiveCommand, needsInstallApproval } from './agentWorkflow';
 import { isLongRunning } from './runkit';
 import { runServer, runShell } from './proc';
 import * as path from 'path';
-import { skipUsageFile } from './impact';
+import * as fs from 'fs';
+import * as os from 'os';
+import { definitions, skipUsageFile } from './impact';
+import { extractOutline, formatGrep, scoreFileMatch } from './grepFormat';
+import { decodeUnicode, i18nEntries, isI18nFile, rankScreens, ScreenCandidate } from './screenFind';
+import { candidateFiles, editedRegions, editedSpans, importRefs, relatedBrief, RelatedPart, testGlobs, usersPattern } from './related';
 import * as vscode from 'vscode';
 import { backend, isRemote } from './clients';
-import { applySearchReplace, lineDiffStats, ToolCall } from './protocol';
+import { applyVerifiedEdit, lineDiffStats, readSpan, ReadSpan, ToolCall } from './protocol';
 import { runCheck, runPlay } from './debugRunner';
 import * as art from './art';
 import { isDirListing, isReadOnlyGit, keptRatio, pickStyleSibling } from './wsinfo';
 import { listDir } from './workspace';
+import { commandTimeout, installFailureHint, projectLocalInstall, updatesTestBaseline } from './devkit';
 import { analyzeProject, ensureRemoteIndex, remoteProjectName } from './remoteIndex';
 import { detectTestCommand, harnessFromRequestPrompt, harnessName, HARNESS_DIR } from './harnesskit';
 import { listFiles } from './debugRunner';
 
-const EXCLUDE = '**/{node_modules,.git,dist,build,target,.venv,venv,__pycache__,.next,Pods,.dart_tool,.gradle,models}/**';
+const EXCLUDE = '**/{node_modules,.git,.yang,dist,build,target,.venv,venv,__pycache__,.next,Pods,.dart_tool,.gradle,models}/**';
 const MAX_READ = 24_000; // 큰 파일 하나가 대화 예산을 다 쓰지 않게 (나머지는 줄 범위로)
 const MAX_OUT = 8_000;
 
@@ -38,6 +44,7 @@ export class Checkpoint {
   readonly binaries = new Map<string, Uint8Array>();     // 이미지 등 바이너리 원본
   readonly moves: [string, string][] = [];
   readonly readPaths = new Set<string>();     // 이번 턴에 READ 한 파일 (스타일 기준 확인용)
+  readonly reads = new Map<string, { text: string; disk: string; spans: ReadSpan[] }>();
   readonly styleChecked = new Set<string>();  // 스타일 확인을 이미 한 새 파일
   readonly overwriteOk = new Set<string>();   // 전체 재작성 경고를 이미 한 파일 (두 번째는 허용)               // 이동 기록 [원래, 새] (되돌릴 때 역순으로)
 
@@ -119,12 +126,41 @@ export async function readText(uri: vscode.Uri): Promise<string | null> {
   }
 }
 
+function diskVersion(uri: vscode.Uri): string {
+  try {
+    const stat = fs.statSync(uri.fsPath, { bigint: true });
+    return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(':');
+  } catch (error: any) {
+    if (error?.code === 'ENOENT') return '';
+    throw error;
+  }
+}
+
 /**
  * 파일 쓰기: 에디터에 열린 문서와 어긋나지 않게 WorkspaceEdit 로 적용·저장한 뒤, 디스크 내용을 다시 읽어 확인한다.
  * 예전에는 applyEdit/save 실패를 확인하지 않아 "완료"라고 하고도 파일이 비어 있거나 그대로인 일이 있었다
  * (특히 새 파일: createFile 의 contents 가 무시되면 빈 파일만 생김) → 다르면 디스크에 직접 쓰고, 그래도 다르면 오류.
  */
-async function writeDocument(uri: vscode.Uri, content: string): Promise<void> {
+async function writeDocument(uri: vscode.Uri, content: string, expected?: { text: string | null; disk: string; beforeWrite: () => void }): Promise<void> {
+  if (expected) {
+    const edit = new vscode.WorkspaceEdit();
+    if (expected.text === null) {
+      await vscode.workspace.fs.createDirectory(vscode.Uri.file(path.dirname(uri.fsPath)));
+      if (diskVersion(uri) !== expected.disk || await readText(uri) !== null) throw new Error('파일이 생성되었습니다. READ로 다시 확인하세요.');
+      edit.createFile(uri, { overwrite: false, contents: new TextEncoder().encode(content) });
+      expected.beforeWrite();
+      if (!await vscode.workspace.applyEdit(edit)) throw new Error('새 파일을 만들 수 없습니다.');
+    } else {
+      const doc = await vscode.workspace.openTextDocument(uri);
+      if (doc.getText() !== expected.text || diskVersion(uri) !== expected.disk) throw new Error('파일이 변경되었습니다. READ로 다시 확인하세요.');
+      edit.replace(uri, new vscode.Range(doc.positionAt(0), doc.positionAt(expected.text.length)), content);
+      expected.beforeWrite();
+      if (!await vscode.workspace.applyEdit(edit) || !await doc.save()) throw new Error('에디터에서 파일을 저장하지 못했습니다.');
+    }
+    const saved = await vscode.workspace.fs.readFile(uri);
+    if (Buffer.from(saved).toString('utf8').replace(/\r\n/g, '\n') !== content.replace(/\r\n/g, '\n')) throw new Error('저장된 내용이 패치와 다릅니다. READ로 다시 확인하세요.');
+    return;
+  }
   const norm = (t: string | null) => (t ?? '').replace(/\r\n/g, '\n');
   const want = norm(content);
   try {
@@ -317,19 +353,172 @@ export async function executeTool(call: ToolCall, host: ToolHost, diffProvider: 
     switch (call.kind) {
       case 'read': {
         const uri = resolveInRoot(host.root, call.path);
+        const disk = diskVersion(uri);
         const text = await readText(uri);
         if (text === null) {
+          // 폴더를 READ 하면 '파일 없음' 대신 폴더 목록 (모델이 test/ 같은 폴더를 READ 하는 일이 잦다)
+          const dirRel = call.path.replace(/\/+$/, '');
+          if (fs.existsSync(uri.fsPath) && fs.statSync(uri.fsPath).isDirectory()) {
+            const items = await listDir(host.root, dirRel === '.' ? '' : dirRel);
+            emit(`List ${dirRel}/`, 'done', { detail: `폴더 · ${items.length}개` });
+            return `[READ ${call.path}] 폴더입니다 — 대신 목록을 보여 줍니다 (파일은 READ 경로/파일명).\n[LIST ${dirRel}] ${items.length}개 (폴더는 / 로 끝남)\n${items.join('\n')}`;
+          }
           emit(`Read ${call.path}`, 'error', { detail: '파일 없음' });
-          return `[READ ${call.path}] 파일이 없습니다.`;
+          return `[READ ${call.path}] 파일이 없습니다. 경로를 모르면 FIND 이름 또는 LIST 폴더 로 찾으세요.`;
         }
+        if (diskVersion(uri) !== disk) return `[READ ${call.path}] 실패: 읽는 중 변경되었습니다. 다시 READ 하세요.`;
+        const excerpt = readSpan(text, call.start, call.end, MAX_READ);
+        const previous = host.checkpoint.reads.get(uri.fsPath);
+        const spans = previous?.text === text && previous.disk === disk ? [...previous.spans, excerpt.span] : [excerpt.span];
+        host.checkpoint.reads.set(uri.fsPath, { text, disk, spans });
         host.checkpoint.readPaths.add(call.path.replace(/^\.?\//, ''));
-        let body = text;
-        if (call.start) {
-          const lines = text.split('\n');
-          body = lines.slice(call.start - 1, call.end).join('\n');
+        const bodyLines = excerpt.body.split('\n');
+        const pad = String(excerpt.endLine).length;
+        const numbered = bodyLines.map((l, i) => `${String(excerpt.startLine + i).padStart(Math.max(4, pad))}| ${l}`).join('\n');
+        emit(`Read ${call.path}`, 'done', { detail: `${bodyLines.length}줄 / 전체 ${excerpt.totalLines}줄` });
+        return `[READ ${call.path} lines ${excerpt.startLine}-${excerpt.endLine} / total ${excerpt.totalLines}]\n${numbered}${excerpt.truncated ? `\n…(잘림: 나머지 줄은 <<<READ ${call.path}:${excerpt.endLine + 1}-${Math.min(excerpt.totalLines, excerpt.endLine + 200)}>>> 또는 OUTLINE 으로 확인하세요)` : ''}`;
+      }
+
+      case 'find': {
+        emit(`Find "${call.query}"`, 'running');
+        const uris = await vscode.workspace.findFiles(new vscode.RelativePattern(host.root, '**/*'), EXCLUDE, 60000);
+        const scored: [number, string][] = [];
+        for (const u of uris) {
+          const rel = path.relative(host.root.fsPath, u.fsPath).replace(/\\/g, '/');
+          const sc = scoreFileMatch(rel, call.query);
+          if (sc > 0) scored.push([sc, rel]);
         }
-        emit(`Read ${call.path}${call.start ? `:${call.start}-${call.end}` : ''}`, 'done', { detail: `${body.split('\n').length}줄` });
-        return `[READ ${call.path}${call.start ? ` lines ${call.start}-${call.end}` : ''}]\n${body.length > MAX_READ ? body.slice(0, MAX_READ) + '\n…(잘림: 범위를 지정해 다시 READ 하세요)' : body}`;
+        scored.sort((a, b) => b[0] - a[0] || a[1].localeCompare(b[1]));
+        const top = scored.slice(0, 30).map(([, r]) => r);
+        emit(`Find "${call.query}"`, 'done', { detail: `${top.length}개` });
+        if (!top.length) return `[FIND ${call.query}] 일치하는 파일이 없습니다. 키워드를 줄이거나 LIST . 으로 폴더 구조를 확인하세요.`;
+        return `[FIND ${call.query}] ${scored.length}개 중 상위 ${top.length}개\n${top.join('\n')}`;
+      }
+
+      case 'outline': {
+        const uri = resolveInRoot(host.root, call.path);
+        const text = await readText(uri);
+        if (text === null) {
+          emit(`Outline ${call.path}`, 'error', { detail: '파일 없음' });
+          return `[OUTLINE ${call.path}] 파일이 없습니다. FIND 로 정확한 경로를 찾으세요.`;
+        }
+        const totalLines = text.replace(/\r\n/g, '\n').split('\n').length;
+        const items: string[] = [];
+        try {
+          const syms = await vscode.commands.executeCommand<(vscode.DocumentSymbol | vscode.SymbolInformation)[]>(
+            'vscode.executeDocumentSymbolProvider', uri,
+          );
+          const walk = (list: vscode.DocumentSymbol[], depth = 0) => {
+            for (const s of list) {
+              if (items.length >= 120) return;
+              const ln = s.selectionRange.start.line + 1;
+              const endLn = s.range.end.line + 1;
+              const kind = vscode.SymbolKind[s.kind] ?? '';
+              items.push(`${String(ln).padStart(4)}| ${'  '.repeat(depth)}${s.name} (${kind}, L${ln}-${endLn})`);
+              if (s.children?.length && depth < 2) walk(s.children, depth + 1);
+            }
+          };
+          if (syms?.length) {
+            if ('selectionRange' in syms[0]) walk(syms as vscode.DocumentSymbol[]);
+            else {
+              for (const s of (syms as vscode.SymbolInformation[]).slice(0, 120)) {
+                const ln = s.location.range.start.line + 1;
+                items.push(`${String(ln).padStart(4)}| ${s.name} (${vscode.SymbolKind[s.kind] ?? ''})`);
+              }
+            }
+          }
+        } catch { /* LSP 미지원 언어는 정규식 폴백 */ }
+        const resultLines = items.length ? items : extractOutline(text, call.path);
+        emit(`Outline ${call.path}`, 'done', { detail: `${resultLines.length}개 심볼 · ${totalLines}줄` });
+        if (!resultLines.length) return `[OUTLINE ${call.path}] (전체 ${totalLines}줄 · 추출된 심볼 없음 — READ ${call.path}:1-120 으로 직접 확인하세요)`;
+        return `[OUTLINE ${call.path}] 총 ${totalLines}줄 · 심볼 ${resultLines.length}개\n${resultLines.join('\n')}`;
+      }
+
+      case 'symbol': {
+        emit(`Symbol ${call.name}`, 'running');
+        const out: string[] = [];
+        const seenLoc = new Set<string>();
+        const rootNorm = host.root.fsPath.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+        try {
+          const syms = await vscode.commands.executeCommand<vscode.SymbolInformation[]>(
+            'vscode.executeWorkspaceSymbolProvider', call.name,
+          );
+          for (const s of syms ?? []) {
+            const fp = s.location.uri.fsPath.replace(/\\/g, '/');
+            if (!fp.toLowerCase().startsWith(rootNorm + '/')) continue;
+            const rel = fp.slice(rootNorm.length + 1);
+            if (/(^|\/)(node_modules|\.git|\.yang|dist|build|target)\//.test(rel)) continue;
+            const ln = s.location.range.start.line + 1;
+            const key = `${rel}:${ln}`;
+            if (seenLoc.has(key)) continue;
+            seenLoc.add(key);
+            out.push(`${rel}:${ln}  ${s.name} (${vscode.SymbolKind[s.kind] ?? ''})${s.containerName ? ` in ${s.containerName}` : ''}`);
+          }
+        } catch { /* 폴백 */ }
+        // 스타일 객체 키(barCard:)·상수 등 LSP 워크스페이스 심볼에 안 잡히는 정의를 정규식으로 보강
+        if (out.length < 15) {
+          const esc = call.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          const defPat = `(?:(?:export|public|private|protected|const|let|var|function|class|interface|type|enum|def|fun|val)\\s+${esc}\\b|^\\s*['"]?${esc}['"]?\\s*[:=(])`;
+          const hits = await grepFiles(host.root, defPat, host.signal, 40, undefined, { ignoreCase: true });
+          for (const h of hits) {
+            const loc = h.split(':').slice(0, 2).join(':');
+            if (seenLoc.has(loc)) continue;
+            seenLoc.add(loc);
+            out.push(h);
+            if (out.length >= 30) break;
+          }
+        }
+        emit(`Symbol ${call.name}`, 'done', { detail: `${out.length}건` });
+        if (!out.length) return `[SYMBOL ${call.name}] 정의를 찾지 못했습니다. GREP -i ${call.name} 또는 FIND 로 찾아 보세요.`;
+        return `[SYMBOL ${call.name}] ${out.length}건\n${out.slice(0, 30).join('\n')}`;
+      }
+
+      case 'refs': {
+        emit(`Refs ${call.target}`, 'running');
+        const locMatch = /^(.+?):(\d+)(?::(\d+))?$/.exec(call.target);
+        const out: string[] = [];
+        if (locMatch) {
+          const uri = resolveInRoot(host.root, locMatch[1]);
+          const lineNum = Math.max(1, Number(locMatch[2]));
+          const text = await readText(uri);
+          if (text !== null) {
+            const lineText = text.replace(/\r\n/g, '\n').split('\n')[lineNum - 1] ?? '';
+            let col = locMatch[3] ? Math.max(0, Number(locMatch[3]) - 1) : 0;
+            if (!locMatch[3]) {
+              const idM = /(?:export|public|private|protected|const|let|var|function|class|interface|type|enum|def|fun|val)\s+([A-Za-z_$][\w$]*)|([A-Za-z_$][\w$]*)\s*[:=(]/.exec(lineText);
+              const sym = idM?.[1] ?? idM?.[2];
+              if (sym) col = Math.max(0, lineText.indexOf(sym));
+            }
+            try {
+              const locs = await vscode.commands.executeCommand<vscode.Location[]>(
+                'vscode.executeReferenceProvider', uri, new vscode.Position(lineNum - 1, col),
+              );
+              const rootNorm = host.root.fsPath.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+              for (const loc of (locs ?? []).slice(0, 60)) {
+                const fp = loc.uri.fsPath.replace(/\\/g, '/');
+                if (!fp.toLowerCase().startsWith(rootNorm + '/')) continue;
+                const rel = fp.slice(rootNorm.length + 1);
+                const ln = loc.range.start.line + 1;
+                const t = await readText(loc.uri);
+                const snippet = t ? (t.replace(/\r\n/g, '\n').split('\n')[ln - 1] ?? '').trim().slice(0, 200) : '';
+                out.push(`${rel}:${ln}: ${snippet}`);
+              }
+            } catch { /* 폴백 */ }
+            if (!out.length) {
+              const idM = /([A-Za-z_$][\w$]{2,})/.exec(lineText.slice(col));
+              if (idM) {
+                const usages = await findUsages(host.root, [idM[1]], locMatch[1], host.signal, 40);
+                out.push(...(usages.get(idM[1]) ?? []));
+              }
+            }
+          }
+        } else {
+          const usages = await findUsages(host.root, [call.target], '', host.signal, 40);
+          out.push(...(usages.get(call.target) ?? []));
+        }
+        emit(`Refs ${call.target}`, 'done', { detail: `${out.length}건` });
+        if (!out.length) return `[REFS ${call.target}] 참조를 찾지 못했습니다.`;
+        return `[REFS ${call.target}] ${out.length}건\n${truncate(formatGrep(out))}`;
       }
 
       case 'list': {
@@ -352,9 +541,17 @@ export async function executeTool(call: ToolCall, host: ToolHost, diffProvider: 
 
       case 'grep': {
         emit(`Grep ${call.pattern}`, 'running');
-        const lines = await grepFiles(host.root, call.pattern, host.signal);
-        emit(`Grep ${call.pattern}`, 'done', { detail: `${lines.length}건` });
-        return `[GREP ${call.pattern}] ${lines.length}건${lines.length >= 200 ? ' (200건까지만)' : ''}\n${truncate(lines.join('\n'))}`;
+        if (!call.pattern.trim()) return '[GREP] 실패: 검색 패턴이 필요합니다.';
+        const grepOpts = { ignoreCase: call.ignoreCase, word: call.word, filesOnly: call.filesOnly, context: call.context };
+        let lines = await grepFiles(host.root, call.pattern, host.signal, 300, call.scope, grepOpts);
+        let retried = false;
+        if (!lines.length && !call.ignoreCase && /[A-Za-z]/.test(call.pattern)) {
+          lines = await grepFiles(host.root, call.pattern, host.signal, 300, call.scope, { ...grepOpts, ignoreCase: true });
+          retried = lines.length > 0;
+        }
+        emit(`Grep ${call.pattern}`, 'done', { detail: `${lines.length}건${retried ? ' (대소문자 무시)' : ''}` });
+        const body = call.filesOnly ? lines.join('\n') : truncate(formatGrep(lines));
+        return `[GREP ${call.scope ? call.scope + ' :: ' : ''}${call.pattern}] ${lines.length}건${retried ? ' (대소문자 무시 재검색)' : ''}${lines.length >= 300 ? ' (300건까지만 — 더 구체적인 패턴이나 경로로 좁히세요)' : ''}\n${body}`;
       }
 
       case 'delete': case 'move': case 'mkdir':
@@ -364,7 +561,8 @@ export async function executeTool(call: ToolCall, host: ToolHost, diffProvider: 
         return await internetTool(call, host, emit);
 
       case 'search': {
-        const res = await backend.post('/api/style/search', { query: call.query, top_k: 6, project: host.repoName || null });
+        if (!host.repoName) return '[SEARCH] 현재 프로젝트의 색인을 찾지 못했습니다. 이 작업 폴더에서 FIND, SYMBOL 또는 경로를 지정한 GREP을 사용하세요.';
+        const res = await backend.post('/api/style/search', { query: call.query, top_k: 6, project: host.repoName });
         const hits = (res.hits ?? []) as any[];
         emit(`Search "${call.query}"`, 'done', { detail: hits.map((h) => h.source).join(', ') });
         return `[SEARCH ${call.query}]\n` + hits.map((h) => `--- ${h.source} (${h.kind}, ${h.score.toFixed(2)}) ---\n${h.content}`).join('\n');
@@ -373,9 +571,16 @@ export async function executeTool(call: ToolCall, host: ToolHost, diffProvider: 
       case 'write':
       case 'edit': {
         const uri = resolveInRoot(host.root, call.path);
+        const disk = diskVersion(uri);
         const before = await readText(uri);
+        const version = host.checkpoint.reads.get(uri.fsPath);
+        if (before !== null && (!version || version.text !== before || version.disk !== disk)) {
+          return `[${call.kind.toUpperCase()} ${call.path}] 실패: 현재 파일의 수정 구간을 먼저 READ 하세요.`;
+        }
+        if (before !== null && call.kind === 'write' && !version?.spans.some(({ start, end }) => start === 0 && end === before.replace(/\r\n/g, '\n').length)) {
+          return `[FILE ${call.path}] 실패: 부분 READ로 확인한 기존 파일은 EDIT로 수정하세요.`;
+        }
         let after: string;
-        let warn = '';
         let styleNote = '';
         if (call.kind === 'write') {
           after = call.content.endsWith('\n') ? call.content : call.content + '\n';
@@ -401,13 +606,13 @@ export async function executeTool(call: ToolCall, host: ToolHost, diffProvider: 
             return `[EDIT ${call.path}] 파일이 없습니다. 새 파일은 FILE 블록으로 만드세요.`;
           }
           if (call.blocks.length === 0) return `[EDIT ${call.path}] SEARCH/REPLACE 블록을 찾지 못했습니다. 형식을 확인하세요.`;
-          const r = applySearchReplace(before, call.blocks);
+          const rangeHint = call.start && call.end ? { start: call.start, end: call.end } : undefined;
+          const r = applyVerifiedEdit(before, call.blocks, version!.spans, rangeHint);
           if (r.applied === 0) {
             emit(`Edit ${call.path}`, 'error', { detail: r.failed.join('\n') });
             return `[EDIT ${call.path}] 실패 (파일은 그대로):\n${r.failed.join('\n')}\n위에 보인 실제 원문으로 SEARCH 를 고쳐 EDIT 를 다시 하세요. FILE 로 파일 전체를 다시 쓰지 마세요.`;
           }
           after = r.content;
-          if (r.failed.length) warn = `\n일부 블록 실패:\n${r.failed.join('\n')}`;
         }
         if (before === after) return `[${call.kind.toUpperCase()} ${call.path}] 변경 사항 없음`;
         // 처음부터 다시 쓰기 방지: 기존 파일 대부분을 FILE 로 갈아엎으려 하면 한 번 멈추고 EDIT 를 권한다
@@ -431,17 +636,43 @@ export async function executeTool(call: ToolCall, host: ToolHost, diffProvider: 
           emit(title, 'denied');
           return `[${title}] 사용자가 거부했습니다.`;
         }
-        host.checkpoint.record(uri, before);
+        await writeDocument(uri, after, { text: before, disk, beforeWrite: () => host.checkpoint.record(uri, before) });
+        host.checkpoint.reads.delete(uri.fsPath);
+        if (call.kind === 'edit') {
+          // 결과에 줄 번호로 보여 준 구간은 READ 한 것으로 친다 (같은 곳을 이어서 고칠 때 다시 READ 하지 않게)
+          const saved = await readText(uri);
+          const spans = saved === null ? [] : editedSpans(saved, call.blocks.map((b) => b.replace));
+          if (saved !== null && spans.length) host.checkpoint.reads.set(uri.fsPath, { text: saved, disk: diskVersion(uri), spans });
+        }
         diffProvider.put(id, before ?? '');
-        await writeDocument(uri, after);
         emit(title, 'done', { diff: { path: call.path, ...stats }, detail: id });
-        return `[${title}] 완료 (+${stats.added} −${stats.removed}) · 저장 위치 ${uri.fsPath}${warn}${styleNote}`;
+        const shown = call.kind === 'edit' ? editedRegions(after, call.blocks.map((b) => b.replace)) : '';
+        return `[${title}] 완료 (+${stats.added} −${stats.removed}) · 저장 위치 ${uri.fsPath}${styleNote}${shown}`;
       }
 
       case 'run': {
         const title = `Run: ${call.command}`;
         const install = needsInstallApproval(call.command);
-        if ((install || !isReadOnlyGit(call.command)) && !(await host.approve(install ? 'install' : 'run', title, install ? `설치 명령을 실행할까요? 프로젝트/전역 환경이 변경될 수 있습니다.\n명령: ${call.command}\n작업 폴더: ${host.root.fsPath}` : call.command))) {
+        // 되돌릴 수 없는 명령 (git clean · reset --hard · rm -rf …): 매번 경고 승인 + 실행 직전 작업물 자동 백업
+        const danger = destructiveCommand(call.command);
+        let backupNote = '';
+        if (danger) {
+          if (!(await host.approve('danger', `⚠️ ${call.command}`, dangerDetail(call.command, danger,
+            `허용하면 실행 직전에 커밋하지 않은 수정·새 파일을 ${backupRoot()} 에 자동 백업합니다.`)))) {
+            emit(title, 'denied');
+            return `[RUN ${call.command}] 사용자가 거부했습니다 (되돌릴 수 없는 명령: ${danger}). ` +
+              '이 명령 없이 요청을 진행하세요. 같은 효과를 내는 다른 삭제·초기화 명령으로 우회하지 마세요.';
+          }
+          const bk = await backupWorktree(host.root, host.repoName, call.command, host.signal);
+          backupNote = `\n[자동 백업] ${bk.note}`;
+          emit('작업물 자동 백업', 'done', { detail: bk.note });
+        } else if (updatesTestBaseline(call.command)) {
+          // 골든·스냅샷 기준 덮어쓰기: 실패한 테스트를 '통과'로 바꿔 버릴 수 있어 매번 묻는다
+          if (!(await host.approve('danger', `⚠️ ${call.command}`, `테스트 기준 갱신: ${updatesTestBaseline(call.command)}.\n화면·결과를 일부러 바꾼 경우에만 허용하세요. 실패를 감추려는 것이면 거부하세요.\n명령: ${call.command}`))) {
+            emit(title, 'denied');
+            return `[RUN ${call.command}] 사용자가 테스트 기준 갱신을 거부했습니다. 기준을 덮어쓰지 말고 코드를 고쳐 테스트를 통과시키세요.`;
+          }
+        } else if ((install || !isReadOnlyGit(call.command)) && !(await host.approve(install ? (projectLocalInstall(call.command) ? 'deps' : 'install') : 'run', title, install ? `${projectLocalInstall(call.command) ? '프로젝트 의존성을 받습니다 (이 프로젝트 폴더 안에만 설치).' : '설치 명령을 실행할까요? 전역 환경(이 PC 전체)이 변경될 수 있습니다.'}\n명령: ${call.command}\n작업 폴더: ${host.root.fsPath}` : call.command))) {
           emit(title, 'denied');
           return `[RUN ${call.command}] 사용자가 실행을 거부했습니다. 다른 방법을 제안하거나 이유를 물어보세요.`;
         }
@@ -451,13 +682,30 @@ export async function executeTool(call: ToolCall, host: ToolHost, diffProvider: 
           emit(title, r.ok ? 'done' : 'error', { detail: r.text.slice(-3000) });
           return truncate(r.text);
         }
-        const res = await runShell(call.command, host.root.fsPath, host.signal);
+        const res = await runShell(call.command, host.root.fsPath, host.signal, commandTimeout(call.command));
         const out = truncate(res.output.trim());
-        emit(title, res.code === 0 ? 'done' : 'error', { detail: `exit ${res.code}\n${out.slice(-3000)}` });
-        return `[RUN ${call.command}] exit code ${res.code}\n${out}`;
+        const hint = res.code === 0 ? '' : installFailureHint(res.output);
+        if (res.code !== 0 && (install || /command not found|is not recognized/.test(res.output))) (await import('./debugRunner')).invalidateEnv(host.root);
+        if (install && res.code === 0) (await import('./debugRunner')).invalidateEnv(host.root);
+        emit(title, res.code === 0 ? 'done' : 'error', { detail: `exit ${res.code}\n${out.slice(-3000)}${hint}` });
+        return `[RUN ${call.command}] exit code ${res.code}${res.code === null ? ` (시간 제한 ${Math.round(commandTimeout(call.command) / 60000)}분 초과로 중단)` : ''}\n${out}${hint}${backupNote}`;
       }
 
       case 'image': return await runImage(call, host, emit);
+
+      case 'test': {
+        const title = `Test${call.targets.length ? ' ' + call.targets.join(' ') : ' (전체)'}`;
+        if (!(await host.approve('run', title, `테스트를 실행합니다 (프로젝트 코드가 실행됩니다).\n대상: ${call.targets.join(', ') || '프로젝트 전체'}`))) {
+          emit(title, 'denied');
+          return `[TEST] 사용자가 실행을 거부했습니다.`;
+        }
+        emit(title, 'running');
+        const { runTests, invalidateEnv } = await import('./debugRunner');
+        const rep = await runTests(host.root, call.targets, host.signal, (d) => emit(title, 'running', { detail: d }));
+        if (/찾지 못했습니다/.test(rep.text)) invalidateEnv(host.root);
+        emit(`${title} — ${rep.ok ? '통과' : `실패 ${rep.failed}`}`, rep.ok ? 'done' : 'error', { detail: rep.text.slice(0, 4000) });
+        return rep.text;
+      }
 
       case 'check': {
         emit('Check (정적 검사)', 'running');
@@ -544,7 +792,7 @@ export async function executeTool(call: ToolCall, host: ToolHost, diffProvider: 
           return `[MODEL ${a}]\n${engLine}\n${lines.join('\n')}`;
         }
         if (a === 'download') {
-          const res = await backend.post('/api/models/download', { model: call.arg || 'qwen3-coder-30b' });
+          const res = await backend.post('/api/models/download', { model: call.arg || 'qwen3.6-35b-a3b' });
           emit(`Model download ${res.model}`, 'done', { detail: res.status });
           host.emit({ type: 'notice', level: 'info', text: `모델 다운로드: ${res.model} (${res.status})` });
           return `[MODEL download] ${res.model}: ${res.status}`;
@@ -689,11 +937,262 @@ async function runImage(call: Extract<ToolCall, { kind: 'image' }>, host: ToolHo
 
 
 // ---- GREP (셸 없이: Windows 에서도 동작) ---------------------------------------------------------
-export async function grepFiles(root: vscode.Uri, pattern: string, signal: AbortSignal, limit = 200): Promise<string[]> {
+// ---- 스크린샷 → 화면 찾기 (화면 글자를 프로젝트에서 직접 검색) ------------------------------------------------
+const SCREEN_GLOB = '**/*.{ts,tsx,js,jsx,vue,svelte,jsp,html,htm,xml,properties,json,yml,yaml}';
+
+export async function locateScreen(root: vscode.Uri, labels: string[], signal: AbortSignal): Promise<ScreenCandidate[]> {
+  const hits = new Map<string, Set<string>>(labels.map((l) => [l, new Set<string>()]));
+  const keyLabels = new Map<string, Set<string>>(); // i18n 키 → 그 값에 들어 있는 화면 글자
+  const uris = await vscode.workspace.findFiles(new vscode.RelativePattern(root, SCREEN_GLOB), EXCLUDE, 80000);
+  const codeFiles: [string, vscode.Uri][] = [];
+  for (const u of uris) {
+    if (signal.aborted) break;
+    const rel = path.relative(root.fsPath, u.fsPath).replace(/\\/g, '/');
+    if (/(^|\/)(package-lock|yarn\.lock|pnpm-lock)|\.min\.|(^|\/)(static\/(lib|libs|vendor|plugins)|bin\/(main|test))\//.test(rel)) continue;
+    let text: string;
+    try {
+      const b = await vscode.workspace.fs.readFile(u);
+      if (b.length > 2_000_000) continue;
+      text = Buffer.from(b).toString('utf8');
+    } catch { continue; }
+    if (isI18nFile(rel)) {
+      for (const [key, value] of i18nEntries(text)) {
+        for (const l of labels) {
+          if (value === l || (l.length >= 3 && value.includes(l))) {
+            const s = keyLabels.get(key) ?? new Set<string>();
+            s.add(l);
+            keyLabels.set(key, s);
+          }
+        }
+      }
+      continue;
+    }
+    if (/\.(json|ya?ml|properties)$/i.test(rel)) continue;
+    codeFiles.push([rel, u]);
+    const t = text.includes('\\u') ? decodeUnicode(text) : text;
+    for (const l of labels) if (t.includes(l)) hits.get(l)!.add(rel);
+  }
+  // 다국어 키 → 그 키를 쓰는 코드 (키가 너무 많으면 흔한 문구이므로 앞의 400개만)
+  const keys = [...keyLabels.keys()].filter((k) => k.length >= 4 && /[.\-_]/.test(k)).slice(0, 400);
+  if (keys.length) {
+    for (const [rel, u] of codeFiles) {
+      if (signal.aborted) break;
+      let text: string;
+      try { text = Buffer.from(await vscode.workspace.fs.readFile(u)).toString('utf8'); } catch { continue; }
+      for (const k of keys) {
+        if (!text.includes(k)) continue;
+        for (const l of keyLabels.get(k) ?? []) hits.get(l)!.add(rel);
+      }
+    }
+  }
+  for (const [l, f] of [...hits]) if (!f.size) hits.delete(l);
+  return rankScreens(hits);
+}
+
+export async function screenFileExists(root: vscode.Uri, id: string): Promise<boolean> {
+  const found = await vscode.workspace.findFiles(new vscode.RelativePattern(root, `**/*${id}*`), EXCLUDE, 1);
+  return found.length > 0;
+}
+
+// ---- 관련 코드 묶음 (READ 할 때 이 파일이 쓰는 정의 · 이 파일을 쓰는 곳 · 테스트) ------------------------------
+const CODE_GLOB = '**/*.{ts,tsx,js,jsx,mjs,vue,svelte,java,kt}';
+
+export async function collectRelated(root: vscode.Uri, relPath: string, text: string, signal: AbortSignal): Promise<{ brief: string; files: string[] }> {
+  const rel = relPath.replace(/\\/g, '/').replace(/^\.\//, '');
+  const files: string[] = [];
+  const uses: RelatedPart[] = [];
+  for (const ref of importRefs(text, rel)) {
+    if (signal.aborted || uses.length >= 8) break;
+    let file = '';
+    let body: string | null = null;
+    if (ref.kind === 'rel') {
+      for (const c of candidateFiles(ref)) {
+        try { body = await readText(resolveInRoot(root, c)); } catch { body = null; }
+        if (body !== null) { file = c; break; }
+      }
+    } else {
+      const found = await vscode.workspace.findFiles(new vscode.RelativePattern(root, `**/${ref.target}.{java,kt}`), EXCLUDE, 1);
+      if (found[0]) { file = path.relative(root.fsPath, found[0].fsPath).replace(/\\/g, '/'); body = await readText(found[0]); }
+    }
+    if (!file || body === null) continue;
+    const defs = definitions(body, file);
+    let sigs = ref.kind === 'rel' ? ref.names.flatMap((n) => defs.get(n) ?? []) : [];
+    if (!sigs.length) sigs = [...defs.values()].flat().slice(0, 8);
+    files.push(file);
+    if (sigs.length) uses.push({ file, sigs: [...new Set(sigs)] });
+  }
+  // 이 파일을 쓰는 곳: 코드 파일만, 이름이 들어 있는 파일만 정규식 검사
+  const users: string[] = [];
+  const base = path.posix.basename(rel).replace(/\.[^.]+$/, '');
+  const key = base === 'index' ? path.posix.basename(path.posix.dirname(rel)) : base;
+  const re = new RegExp(usersPattern(rel));
+  const uris = await vscode.workspace.findFiles(new vscode.RelativePattern(root, CODE_GLOB), EXCLUDE, 60000);
+  for (const u of uris) {
+    if (signal.aborted || users.length >= 20) break;
+    const r = path.relative(root.fsPath, u.fsPath).replace(/\\/g, '/');
+    if (r === rel) continue;
+    let t: string;
+    try {
+      const bytes = await vscode.workspace.fs.readFile(u);
+      if (bytes.length > 800_000) continue;
+      t = Buffer.from(bytes).toString('utf8');
+    } catch { continue; }
+    if (!t.includes(key)) continue;
+    const lines = t.split(/\r?\n/);
+    for (let i = 0; i < lines.length; i++) {
+      if (re.test(lines[i])) { users.push(`${r}:${i + 1}: ${lines[i].trim()}`); files.push(r); break; }
+    }
+  }
+  const tests: string[] = [];
+  for (const g of testGlobs(rel)) {
+    const found = await vscode.workspace.findFiles(new vscode.RelativePattern(root, g), EXCLUDE, 3);
+    for (const f of found) tests.push(path.relative(root.fsPath, f.fsPath).replace(/\\/g, '/'));
+  }
+  files.push(...tests);
+  return { brief: relatedBrief(rel, uses, users, tests), files: [...new Set(files)] };
+}
+
+// ---- 되돌릴 수 없는 명령 전 자동 백업 (작업 폴더 밖: ~/.yang-coding/backups/<레포>/<시각>/) -------------------
+const BACKUP_SKIP = /(^|\/)(node_modules|\.git|dist|build|target|out|bin|obj|\.gradle|\.next|\.nuxt|\.venv|venv|__pycache__|\.dart_tool|Pods|coverage)\//;
+const BACKUP_MAX_BYTES = 500 * 1024 * 1024;
+
+export function backupRoot(): string {
+  return path.join(os.homedir(), '.yang-coding', 'backups');
+}
+
+/** 커밋하지 않은 수정 파일 · 새 파일(· git clean -x 면 무시 파일)을 복사하고 git diff 도 남긴다 */
+export async function backupWorktree(root: vscode.Uri, repoName: string, command: string, signal: AbortSignal): Promise<{ dir: string; files: number; note: string }> {
+  const ls = await runShell('git ls-files -m -o --exclude-standard', root.fsPath, signal, 60_000);
+  if (ls.code !== 0) return { dir: '', files: 0, note: 'git 저장소가 아니라 자동 백업을 하지 못했습니다.' };
+  let rels = ls.output.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  if (cleansIgnored(command)) {
+    const ig = await runShell('git ls-files -o -i --exclude-standard', root.fsPath, signal, 60_000);
+    if (ig.code === 0) rels.push(...ig.output.split(/\r?\n/).map((l) => l.trim()).filter(Boolean));
+  }
+  rels = [...new Set(rels)].filter((r) => !BACKUP_SKIP.test(r));
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+  const dir = path.join(backupRoot(), (repoName || path.basename(root.fsPath)).replace(/[^\w.-]/g, '_'), stamp);
+  let files = 0;
+  let bytes = 0;
+  let skipped = 0;
+  for (const rel of rels) {
+    const src = path.join(root.fsPath, rel);
+    try {
+      const st = await fs.promises.stat(src);
+      if (!st.isFile()) continue;
+      if (bytes + st.size > BACKUP_MAX_BYTES) { skipped++; continue; }
+      const dst = path.join(dir, rel);
+      await fs.promises.mkdir(path.dirname(dst), { recursive: true });
+      await fs.promises.copyFile(src, dst);
+      files++;
+      bytes += st.size;
+    } catch { /* 지워졌거나 읽을 수 없는 파일 */ }
+  }
+  await fs.promises.mkdir(dir, { recursive: true });
+  const diff = await runShell('git diff HEAD', root.fsPath, signal, 60_000);
+  if (diff.code === 0 && diff.output.trim()) await fs.promises.writeFile(path.join(dir, 'changes.patch'), diff.output);
+  await fs.promises.writeFile(path.join(dir, 'COMMAND.txt'), `${new Date().toString()}\n작업 폴더: ${root.fsPath}\n명령: ${command}\n`);
+  const note = files
+    ? `커밋하지 않은 파일 ${files}개(${(bytes / 1024 / 1024).toFixed(1)}MB)를 ${dir} 에 백업했습니다${skipped ? ` (500MB 초과로 ${skipped}개 제외)` : ''}. 복구: 그 폴더의 파일을 작업 폴더로 복사.`
+    : `커밋하지 않은 파일이 없어 백업할 것이 없었습니다 (기록: ${dir}).`;
+  return { dir, files, note };
+}
+
+/** VS Code 에 들어 있는 ripgrep (없으면 '') */
+let rgCache: string | undefined;
+function rgPath(): string {
+  if (rgCache !== undefined) return rgCache;
+  const exe = process.platform === 'win32' ? 'rg.exe' : 'rg';
+  const base = vscode.env.appRoot;
+  const plat = `${process.platform}-${process.arch}`;
+  for (const nm of ['node_modules', 'node_modules.asar.unpacked']) {
+    for (const dir of ['@vscode/ripgrep/bin', `@vscode/ripgrep-universal/bin/${plat}`, 'vscode-ripgrep/bin']) {
+      const p = path.join(base, nm, dir, exe);
+      if (fs.existsSync(p)) return (rgCache = p);
+    }
+  }
+  return (rgCache = '');
+}
+
+const RG_EXCLUDE = ['node_modules', '.git', '.yang', 'dist', 'build', 'target', '.venv', 'venv', '__pycache__', '.next', 'Pods', '.dart_tool', '.gradle', 'models', 'bin', 'out', 'coverage'];
+
+export interface GrepOptions {
+  ignoreCase?: boolean;
+  word?: boolean;
+  filesOnly?: boolean;
+  context?: number;
+}
+
+/** 프로젝트 전체 검색 (큰 프로젝트도 끝까지: ripgrep → 없으면 직접 읽기). 결과 'rel:줄:내용' */
+export async function grepFiles(
+  root: vscode.Uri,
+  pattern: string,
+  signal: AbortSignal,
+  limit = 200,
+  scope?: string,
+  opts: GrepOptions = {},
+): Promise<string[]> {
+  let target = root;
+  let isFile = false;
+  let glob: string | undefined;
+  if (scope) {
+    try {
+      const scoped = resolveInRoot(root, scope);
+      if (/[*?{}\[\]]/.test(scope)) {
+        glob = path.relative(root.fsPath, scoped.fsPath).replace(/\\/g, '/');
+      } else {
+        target = scoped;
+        const stat = await vscode.workspace.fs.stat(target);
+        isFile = (stat.type & vscode.FileType.File) !== 0;
+      }
+    } catch {
+      return [];
+    }
+  }
+  const targetRel = path.relative(root.fsPath, target.fsPath).replace(/\\/g, '/');
+  const rg = rgPath();
+  if (rg) {
+    const args = ['--color', 'never', '--max-columns', '300', '--max-columns-preview', '--max-filesize', '1M',
+      ...RG_EXCLUDE.flatMap((d) => ['-g', `!**/${d}/**`]), '-g', '!*.min.*', '-g', '!*.map', '-g', '!*lock*'];
+    if (opts.filesOnly) {
+      args.push('--files-with-matches');
+    } else {
+      args.push('--line-number', '--with-filename', '--no-heading', '--max-count', '30');
+      if (opts.context && opts.context > 0) args.push('-C', String(opts.context));
+    }
+    if (glob) args.push('-g', glob);
+    if (opts.ignoreCase) args.push('-i');
+    if (opts.word) args.push('-w');
+    args.push('-e', pattern, '--', targetRel ? './' + targetRel : '.');
+    const out = await new Promise<string[] | null>((resolve) => {
+      const lines: string[] = [];
+      let buf = '';
+      const cp = require('child_process').spawn(rg, args, { cwd: root.fsPath });
+      const stop = () => { try { cp.kill(); } catch { /* */ } };
+      signal.addEventListener('abort', stop, { once: true });
+      cp.stdout.on('data', (d: Buffer) => {
+        buf += d.toString('utf8');
+        let i: number;
+        while ((i = buf.indexOf('\n')) >= 0) {
+          const raw = buf.slice(0, i);
+          buf = buf.slice(i + 1);
+          if (raw === '--') continue;
+          const l = raw.replace(/^\.[\\/]/, '').replace(/^(.+?)([:-])(\d+)([:-])/, (_, file: string, s1: string, line: string, s2: string) => file.replace(/\\/g, '/') + s1 + line + s2);
+          if (lines.length < limit) lines.push(l); else stop();
+        }
+      });
+      cp.on('error', () => resolve(null));
+      cp.on('close', (code: number | null) => resolve(code === 2 && !lines.length ? null : lines)); // 2 = 정규식 오류 등
+    });
+    if (out) return out;
+  }
+  const flags = opts.ignoreCase ? 'i' : '';
+  const pat = opts.word ? `\\b(?:${pattern})\\b` : pattern;
   let re: RegExp;
-  try { re = new RegExp(pattern); } catch { re = new RegExp(pattern.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')); }
-  const uris = await vscode.workspace.findFiles(new vscode.RelativePattern(root, '**/*'), EXCLUDE, 6000);
+  try { re = new RegExp(pat, flags); } catch { re = new RegExp(pattern.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), flags); }
+  const uris = isFile ? [target] : await vscode.workspace.findFiles(new vscode.RelativePattern(target, glob ?? '**/*'), EXCLUDE, 60000);
   const out: string[] = [];
+  const ctx = opts.context ?? 0;
   for (const u of uris) {
     if (signal.aborted || out.length >= limit) break;
     let bytes: Uint8Array;
@@ -701,12 +1200,27 @@ export async function grepFiles(root: vscode.Uri, pattern: string, signal: Abort
     if (bytes.length > 1_000_000 || bytes.subarray(0, 4000).includes(0)) continue; // 큰 파일·바이너리 제외
     const rel = path.relative(root.fsPath, u.fsPath).replace(/\\/g, '/');
     const lines = Buffer.from(bytes).toString('utf8').split(/\r?\n/);
-    for (let i = 0; i < lines.length && out.length < limit; i++) {
-      if (re.test(lines[i])) out.push(`${rel}:${i + 1}:${lines[i].length > 300 ? lines[i].slice(0, 300) + '…' : lines[i]}`);
+    let matched = 0;
+    const emitted = new Set<number>();
+    for (let i = 0; i < lines.length && out.length < limit && matched < 30; i++) {
+      if (re.test(lines[i])) {
+        matched++;
+        if (opts.filesOnly) { out.push(rel); break; }
+        const lo = Math.max(0, i - ctx);
+        const hi = Math.min(lines.length - 1, i + ctx);
+        for (let k = lo; k <= hi && out.length < limit; k++) {
+          if (emitted.has(k)) continue;
+          emitted.add(k);
+          const sep = k === i ? ':' : '-';
+          const txt = lines[k].length > 300 ? lines[k].slice(0, 300) + '…' : lines[k];
+          out.push(`${rel}${sep}${k + 1}${sep}${txt}`);
+        }
+      }
     }
   }
   return out;
 }
+
 
 // ---- DELETE · MOVE · MKDIR (IDE 파일 API: Windows·macOS·Linux 모두 동작, 승인 필요, /undo 지원) -------------
 async function fileOp(call: Extract<ToolCall, { kind: 'delete' | 'move' | 'mkdir' }>, host: ToolHost,
@@ -836,7 +1350,7 @@ export async function findUsages(root: vscode.Uri, names: string[], excludeRel: 
   const literal = names.filter((n) => !/^[\w$]+$/.test(n));
   const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const re = new RegExp([...(words.length ? [`\\b(${words.map(esc).join('|')})\\b`] : []), ...literal.map(esc)].join('|'), 'g');
-  const uris = await vscode.workspace.findFiles(new vscode.RelativePattern(root, '**/*'), EXCLUDE, 12000);
+  const uris = await vscode.workspace.findFiles(new vscode.RelativePattern(root, '**/*'), EXCLUDE, 60000);
   const ex = excludeRel.replace(/\\/g, '/').replace(/^\.\//, '');
   for (const u of uris) {
     if (signal.aborted) break;

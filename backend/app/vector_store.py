@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import re
 import threading
 import uuid
@@ -75,43 +76,79 @@ def _collection_suffix(model_name: str) -> str:
 
 
 _IDENT_RE = re.compile(r"[A-Za-z_$][A-Za-z0-9_$-]{3,}")
+_SCREEN_ID_RE = re.compile(r"\b([A-Za-z]{2,5}\d{3,5})\b")
+_QUOTED_PHRASE_RE = re.compile(r"['\"`“”‘’]([^'\"`“”‘’\n]{2,36})['\"`“”‘’]")
+_KO_PARTICLES_2 = ("에서는", "으로는", "에게서", "에서는", "에서", "으로", "까지", "부터", "에게", "처럼", "하고", "보다", "라도", "이나", "에는", "에도", "와는", "과는")
+_DOC_PATH_RE = re.compile(r"(^|/)(docs?|documentation|notes?|changelog|readme)(/|$)|\.(md|rst|adoc|txt)$", re.IGNORECASE)
+_TEST_PATH_RE = re.compile(r"(^|/)(tests?|__tests__|spec|e2e)(/|$)|(\.test\.|\.spec\.|_test\.|Tests?\.\w+$)", re.IGNORECASE)
 _COMMON_WORDS = {"this", "that", "with", "from", "file", "page", "color", "background", "button", "change", "update", "style", "status", "progress", "error"}
 
 
 def query_identifiers(query: str) -> List[str]:
-    """글자 그대로 찾을 코드 식별자: camelCase · 숫자·_·- 포함 · 6자 이상 (흔한 영어 단어는 제외)."""
+    """글자 그대로 찾을 코드 식별자·화면코드·따옴표 문구: 화면 ID 우선 + camelCase/snake_case/6자 이상 영문 + 따옴표 UI 문구."""
     out: List[str] = []
-    for w in _IDENT_RE.findall(query or ""):
+    q = query or ""
+    # 1) 화면 코드 (PTW2011, CCS6111, TRA2010 등) 최우선
+    for m in _SCREEN_ID_RE.findall(q):
+        if m not in out:
+            out.append(m)
+    # 2) 따옴표로 묶인 UI 문구·식별자 ('작업 기본정보', "barCard" 등)
+    for m in _QUOTED_PHRASE_RE.findall(q):
+        s = m.strip()
+        if len(s) >= 2 and s.lower() not in _COMMON_WORDS and s not in out:
+            out.append(s)
+    # 3) 영문 코드 식별자
+    for w in _IDENT_RE.findall(q):
         w = w.strip("-")
         if w.lower() in _COMMON_WORDS or len(w) < 4:
             continue
         if re.search(r"[a-z][A-Z]|[0-9_$-]", w) or len(w) >= 6:
             if w not in out:
                 out.append(w)
-    return out[:4]
+    return out[:8]
 
 
 def definition_re(ident: str) -> "re.Pattern[str]":
     i = re.escape(ident)
-    return re.compile(rf"(?m)^\s*(?:export\s+)?(?:default\s+)?(?:const|let|var|function|class|interface|type|enum|def|fun|val)\s+{i}\b|^\s*['\"]?{i}['\"]?\s*[:=(]")
+    return re.compile(rf"(?m)^\s*(?:export\s+)?(?:default\s+)?(?:const|let|var|function|class|interface|type|enum|def|fun|val)\s+{i}\b|^\s*['\"]?{i}['\"]?\s*[:=(]", re.IGNORECASE)
+
+
+def _strip_ko_particle(t: str) -> str:
+    if not re.fullmatch(r"[가-힣]+", t):
+        return t
+    for suf in _KO_PARTICLES_2:
+        if len(t) > len(suf) + 1 and t.endswith(suf):
+            return t[: -len(suf)]
+    if len(t) >= 3 and t[-1] in "을를이가은는에의로와과도만":
+        return t[:-1]
+    return t
 
 
 def query_terms(query: str) -> List[str]:
-    """키워드 재순위용 검색어: 영문 식별자는 camelCase/snake_case 도 쪼갠다, 한글 단어(UI 문구·주석)도 포함."""
+    """키워드 재순위용 검색어: 영문 camelCase/snake_case 분리 + 한국어 1~2글자 조사 제거 + 인접 한글 붙여쓰기 변형."""
+    raw_words = _WORD_RE.findall(query or "")
     terms: List[str] = []
-    for w in _WORD_RE.findall(query):
-        terms.append(w.lower())
+    ko_seq: List[str] = []
+    for w in raw_words:
+        low = w.lower()
+        terms.append(low)
         parts = [x.lower() for x in _CAMEL_RE.split(w) if len(x) >= 3]
         if len(parts) > 1:
             terms.extend(parts)
-    # 한국어 조사 떼기 (로그인을 → 로그인, 버튼이 → 버튼)
-    out = []
+        if re.fullmatch(r"[가-힣]{2,}", low):
+            ko_seq.append(_strip_ko_particle(low))
+        else:
+            ko_seq.append("")
+    # 인접한 한글 2단어 붙여쓰기 변형 추가 ("작업 기본정보" → "작업기본정보")
+    for a, b in zip(ko_seq, ko_seq[1:]):
+        if a and b and len(a) + len(b) <= 12:
+            terms.append(a + b)
+    out: List[str] = []
     for t in terms:
-        if re.fullmatch(r"[가-힣]+", t) and len(t) >= 3 and t[-1] in "을를이가은는에의로와과도만":
-            t = t[:-1]
-        if t not in out:
+        t = _strip_ko_particle(t)
+        if len(t) >= 2 and t not in out:
             out.append(t)
-    return out[:24]
+    return out[:28]
 
 
 def keyword_score(terms: List[str], text: str) -> float:
@@ -119,6 +156,29 @@ def keyword_score(terms: List[str], text: str) -> float:
         return 0.0
     low = text.lower()
     return sum(1 for t in terms if t in low) / len(terms)
+
+
+def bm25_scores(terms: List[str], docs: List[str], k1: float = 1.5, b: float = 0.75) -> List[float]:
+    """후보 풀 내 희소어(IDF) 가중 BM25 점수 (식별자·고유 도메인어에 높은 가중치, 흔한 단어 감쇠)."""
+    n = len(docs)
+    if not n or not terms:
+        return [0.0] * n
+    lows = [d.lower() for d in docs]
+    lengths = [max(1, len(d) / 4.0) for d in lows]
+    avgdl = sum(lengths) / n
+    df = {t: sum(1 for d in lows if t in d) for t in terms}
+    scores: List[float] = []
+    for d, dl in zip(lows, lengths):
+        sc = 0.0
+        for t in terms:
+            tf = d.count(t)
+            if tf <= 0:
+                continue
+            idf = math.log((n - df[t] + 0.5) / (df[t] + 0.5) + 1.0)
+            sc += idf * (tf * (k1 + 1.0)) / (tf + k1 * (1.0 - b + b * dl / avgdl))
+        scores.append(sc)
+    mx = max(scores, default=0.0)
+    return [s / mx for s in scores] if mx > 0 else scores
 
 
 def iter_source_files(root: Path) -> Iterable[Path]:
@@ -746,13 +806,14 @@ class CodeVectorStore:
         return self.index_repository(project_name, project_root)
 
     def search(self, query: str, top_k: int = 4, project: Optional[str] = None, kind: Optional[str] = None) -> List[Dict[str, Any]]:
-        """하이브리드 검색: 벡터 후보를 넉넉히 뽑은 뒤 식별자·UI 문구 키워드 일치로 재순위.
-        ('장바구니 버튼' → 코드 안의 '장바구니' 문자열, 'CartButton' 같은 이름을 가진 청크가 위로)"""
-        pool = max(top_k * 5, 20)
+        """하이브리드 검색: Dense 벡터 + Lexical(content·source 경로 일치) 후보를 모은 뒤 BM25·RRF·정의/화면코드 가산으로 재순위."""
+        pool = max(top_k * 6, 24)
         hits = self.query(self.collection_name, query, top_k=pool, filters={"project": project, "kind": kind})
-        # 식별자(barCard, Ptw2011StatusFlow, PTW2011 …)는 글자 그대로 일치하는 청크도 후보에 넣는다:
-        # 벡터 후보에만 키워드 가산점을 주면, 정의 파일이 의미상 멀어 후보에 못 들면 영영 못 찾는다
+        for rank_i, h in enumerate(hits):
+            h["_dense_rank"] = rank_i + 1
+        # 식별자·화면코드·따옴표 문구는 content 와 source(파일 경로) 모두에서 글자 그대로 일치하는 청크를 후보에 추가
         idents = query_identifiers(query)
+        screen_ids = [s.lower() for s in _SCREEN_ID_RE.findall(query or "")]
         if idents:
             floor = min((h["score"] for h in hits), default=0.8)
             seen = {(h.get("source", ""), h.get("content", "")[:200]) for h in hits}
@@ -760,16 +821,39 @@ class CodeVectorStore:
                 key = (h.get("source", ""), h.get("content", "")[:200])
                 if key not in seen:
                     seen.add(key)
-                    hits.append({**h, "score": floor})
+                    hits.append({**h, "score": floor, "_dense_rank": pool + 10})
         terms = query_terms(query)
-        for h in hits:
+        docs_text = [f"{h.get('source', '')}\n{h.get('content', '')}" for h in hits]
+        bm25 = bm25_scores(terms, docs_text)
+        wants_docs = bool(re.search(r"문서|가이드|docs?|readme|명세|설계서", query or "", re.IGNORECASE))
+        wants_test = bool(re.search(r"테스트|test|spec|단위\s*검증", query or "", re.IGNORECASE))
+
+        # BM25 순위 산출 (RRF 결합용)
+        lex_order = sorted(range(len(hits)), key=lambda i: -bm25[i])
+        lex_rank = {idx: r + 1 for r, idx in enumerate(lex_order)}
+
+        for idx, h in enumerate(hits):
             h["vector_score"] = h["score"]
+            src = h.get("source", "")
+            src_low = src.lower()
             body = h.get("content", "")
-            kw = keyword_score(terms, f"{h.get('source', '')}\n{body}")
-            src_kw = keyword_score(terms, h.get("source", ""))
-            # 식별자가 '정의된' 청크(const barCard = / barCard: / function X / class X)는 사용처보다 위로
-            defined = any(definition_re(i).search(body) for i in idents)
-            h["score"] = h["score"] + 0.25 * kw + 0.1 * src_kw + (0.3 if defined else 0.0)
+            kw = keyword_score(terms, docs_text[idx])
+            src_kw = keyword_score(terms, src)
+            defined = any(definition_re(i).search(body) for i in idents if re.fullmatch(r"[A-Za-z0-9_$-]+", i))
+            screen_hit = any(sid in src_low for sid in screen_ids)
+            rrf = (1.0 / (60.0 + h.get("_dense_rank", pool + 10))) + (1.0 / (60.0 + lex_rank[idx]))
+            # RRF 정규화(최대 ~0.0328 → 0~0.25 범위) + 기존 벡터/키워드/정의 가산점 조합
+            doc_penalty = -0.08 if (not wants_docs and _DOC_PATH_RE.search(src)) else (-0.04 if (not wants_test and _TEST_PATH_RE.search(src)) else 0.0)
+            h["score"] = (
+                h["score"]
+                + 4.0 * rrf
+                + 0.22 * bm25[idx]
+                + 0.12 * kw
+                + 0.12 * src_kw
+                + (0.30 if defined else 0.0)
+                + (0.22 if screen_hit else 0.0)
+                + doc_penalty
+            )
         hits.sort(key=lambda h: -h["score"])
         # 같은 파일의 여러 청크가 자리를 다 차지하지 않게: 파일마다 가장 좋은 청크 하나 (평가 hit@6 79% → 88%)
         seen_src: set = set()
@@ -782,26 +866,31 @@ class CodeVectorStore:
         ]
 
     def ui_text_usages(self, query: str, hits: List[Dict[str, Any]], project: Optional[str], top_k: int) -> List[Dict[str, Any]]:
-        """화면 문구 → 코드: 상위 결과에 메시지 번들(.properties · locales/*.json)이 있으면, 질문 단어가 든 문구의 키를 찾아
-        그 키를 쓰는 화면 코드를 바로 뒤에 넣는다. (스크린샷의 영어 문구는 소스에 없고 키로만 있어 엉뚱한 화면을 고치던 문제)"""
+        """화면 문구 → 코드:
+        1) 상위 결과에 메시지 번들(.properties · locales/*.json)이 있으면 키→화면 코드를 바로 뒤에 추가.
+        2) 상위에 메시지 번들이 없더라도 질의에 따옴표 문구·한글 UI 키워드가 있으면 i18n 청크를 직접 역조회해 화면 코드를 보강."""
         terms = [t for t in query_terms(query) if len(t) >= 2]
         if not terms or not project:
             return hits
         out: List[Dict[str, Any]] = []
         rest = list(hits)
         added = 0
+
+        def _extract_keys(content: str) -> List[Tuple[str, str]]:
+            keys: List[Tuple[str, str]] = []
+            for line in content.splitlines():
+                m = re.match(r'^\s*"?([\w.$-]{3,})"?\s*[:=]\s*"?(.+?)"?,?\s*$', line)
+                if m and sum(t in m.group(2).lower() for t in terms) >= max(1, min(2, len(terms) // 2)):
+                    keys.append((m.group(1), m.group(2)[:60]))
+            return keys
+
         while rest:
             h = rest.pop(0)
             out.append(h)
             src = h.get("source", "")
             if added >= 3 or len(out) > top_k or not I18N_RE.search(src):
                 continue
-            keys = []
-            for line in h.get("content", "").splitlines():
-                m = re.match(r'^\s*"?([\w.$-]{3,})"?\s*[:=]\s*"?(.+?)"?,?\s*$', line)
-                if m and sum(t in m.group(2).lower() for t in terms) >= max(1, min(2, len(terms) // 2)):
-                    keys.append((m.group(1), m.group(2)[:60]))
-            for key, text in keys[:2]:
+            for key, text in _extract_keys(h.get("content", ""))[:2]:
                 for u in self.lexical(self.collection_name, [key], project=project, kind="code", per=6):
                     us = u.get("source", "")
                     if us in {o.get("source", "") for o in out} or I18N_RE.search(us):
@@ -811,29 +900,74 @@ class CodeVectorStore:
                     out.append({**u, "score": h["score"] - 0.001, "content": f"[화면 문구 '{text}' (키 {key}) 를 쓰는 코드]\n{line}\n\n{u.get('content', '')}"})
                     added += 1
                     break
+
+        # 능동적 i18n 역조회: 상위에 메시지 파일이 안 잡혔어도 따옴표 문구·한글 도메인어가 있으면 직접 i18n 키를 찾아 화면 연결
+        if added == 0:
+            quoted = [q.strip() for q in _QUOTED_PHRASE_RE.findall(query or "") if len(q.strip()) >= 2]
+            ko_phrases = [t for t in terms if re.fullmatch(r"[가-힣]{3,}", t)][:3]
+            probes = (quoted + ko_phrases)[:3]
+            if probes:
+                top_score = out[0]["score"] if out else 0.85
+                i18n_hits = [p for p in self.lexical(self.collection_name, probes, project=project, kind="code", per=8) if I18N_RE.search(p.get("source", ""))]
+                for ih in i18n_hits[:2]:
+                    for key, text in _extract_keys(ih.get("content", ""))[:2]:
+                        if added >= 2:
+                            break
+                        for u in self.lexical(self.collection_name, [key], project=project, kind="code", per=6):
+                            us = u.get("source", "")
+                            if us in {o.get("source", "") for o in out} or I18N_RE.search(us):
+                                continue
+                            line = next((l.strip() for l in u.get("content", "").splitlines() if key in l), "")[:200]
+                            out.insert(min(2, len(out)), {
+                                **u,
+                                "score": top_score - 0.01 * (added + 1),
+                                "content": f"[화면 문구 '{text}' (키 {key}) 를 쓰는 코드]\n{line}\n\n{u.get('content', '')}",
+                            })
+                            added += 1
+                            break
         return out
 
     def lexical(self, collection: str, idents: List[str], project: Optional[str] = None, kind: Optional[str] = None, per: int = 8) -> List[Dict[str, Any]]:
-        """식별자가 글자 그대로 들어 있는 청크 (Qdrant 부분 문자열 일치 · 색인 없이도 동작)."""
+        """식별자·화면코드·문구가 본문(content) 또는 파일 경로(source)에 들어 있는 청크 검색."""
         collection = self._c(collection)
         out: List[Dict[str, Any]] = []
-        for ident in idents[:4]:
+        for ident in idents[:8]:
             if self.qdrant_client is None:
+                id_low = ident.lower()
                 pts = [p["payload"] for p in self._memory.get(collection, [])
-                       if ident in p["payload"].get("content", "") and (not project or p["payload"].get("project") == project)
+                       if (id_low in p["payload"].get("content", "").lower() or id_low in p["payload"].get("source", "").lower())
+                       and (not project or p["payload"].get("project") == project)
                        and (not kind or p["payload"].get("kind") == kind)][:per]
                 out.extend(dict(p) for p in pts)
                 continue
-            must = [FieldCondition(key="content", match=MatchText(text=ident))]
+            must = []
             if project:
                 must.append(FieldCondition(key="project", match=MatchValue(value=project)))
             if kind:
                 must.append(FieldCondition(key="kind", match=MatchValue(value=kind)))
+            should = [
+                FieldCondition(key="content", match=MatchText(text=ident)),
+                FieldCondition(key="source", match=MatchText(text=ident)),
+            ]
             try:
-                pts, _ = self.qdrant_client.scroll(collection_name=collection, scroll_filter=Filter(must=must), limit=per,
-                                                   with_payload=True, with_vectors=False)
-            except Exception:  # noqa: BLE001 — 글자 일치 검색은 보조 수단
-                continue
+                pts, _ = self.qdrant_client.scroll(
+                    collection_name=collection,
+                    scroll_filter=Filter(must=must or None, should=should),
+                    limit=per,
+                    with_payload=True,
+                    with_vectors=False,
+                )
+            except Exception:  # noqa: BLE001 — fallback to content-only MatchText
+                try:
+                    pts, _ = self.qdrant_client.scroll(
+                        collection_name=collection,
+                        scroll_filter=Filter(must=must + [FieldCondition(key="content", match=MatchText(text=ident))]),
+                        limit=per,
+                        with_payload=True,
+                        with_vectors=False,
+                    )
+                except Exception:  # noqa: BLE001
+                    continue
             out.extend(dict(p.payload or {}) for p in pts)
         return out
 

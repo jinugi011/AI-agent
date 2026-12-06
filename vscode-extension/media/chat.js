@@ -426,14 +426,29 @@
         const el = assistants.get(m.id);
         if (el) {
           const nearBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
-          el.innerHTML = markdown(m.text) || '<span class="typing">작업 준비 중…</span>';
+          const pg = el.querySelector(':scope > .progress');
+          el.innerHTML = markdown(m.text) || (pg ? '' : '<span class="typing">작업 준비 중…</span>');
+          if (pg) el.appendChild(pg); // 진행 상황 줄은 답 아래에 유지
           if (nearBottom) log.scrollTop = log.scrollHeight;
         }
+        return;
+      }
+      case 'assistant-progress': {
+        // 진행 상황 한 줄: 프롬프트 읽기 · 생각 중(토큰·마지막 생각) · 답 쓰는 중(쓰는 파일) · 경과 시간
+        const el = assistants.get(m.id);
+        if (!el) return;
+        const typing = el.querySelector(':scope > .typing');
+        if (typing) typing.remove();
+        let pg = el.querySelector(':scope > .progress');
+        if (!pg) { pg = div('progress', ''); el.appendChild(pg); }
+        pg.textContent = m.text;
         return;
       }
       case 'assistant-end': {
         const el = assistants.get(m.id);
         if (el) {
+          const pg = el.querySelector(':scope > .progress');
+          if (pg) pg.remove();
           el.classList.remove('streaming');
           if (!el.textContent.trim() || el.querySelector('.typing')) el.remove();
           else if (m.stats) el.appendChild(div('stats', esc(m.stats)));
@@ -444,9 +459,9 @@
       case 'approval': {
         const card = add(div('approval'));
         card.dataset.req = m.reqId;
-        card.innerHTML = `<div><strong>${m.kind === 'target' ? '🎯 수정 대상 확인 — 이 파일이 맞나요?' : m.kind === 'install' ? '패키지·프로그램 설치 승인' : m.kind === 'run' ? '명령 실행 승인' : m.kind === 'files' ? '파일·폴더 삭제/이동 승인' : m.kind === 'index' ? '프로젝트 분석·임베딩 승인' : '파일 수정 승인'}</strong></div>
-          <pre>${esc(m.kind === 'run' || m.kind === 'target' ? m.detail : `${m.title}  ${m.detail}`)}</pre>
-          <div class="buttons"><button data-answer="allow">허용</button>${m.kind === 'install' ? '' : `<button class="secondary" data-answer="always">${m.kind === 'target' ? '이번 대화에선 묻지 않기' : '항상 허용'}</button>`}<button class="secondary" data-answer="deny">거부</button></div>`;
+        card.innerHTML = `<div><strong>${m.kind === 'danger' ? '⚠️ 되돌릴 수 없는 명령 — 정말 실행할까요?' : m.kind === 'target' ? '🎯 수정 대상 확인 — 요청과 관련된 파일이 맞나요?' : m.kind === 'install' ? '패키지·프로그램 설치 승인 (이 PC 전체)' : m.kind === 'deps' ? '📦 프로젝트 의존성 받기 승인 (이 프로젝트 안에만)' : m.kind === 'run' ? '명령 실행 승인' : m.kind === 'files' ? '파일·폴더 삭제/이동 승인' : m.kind === 'index' ? '프로젝트 분석·임베딩 승인' : '파일 수정 승인'}</strong></div>
+          <pre>${esc(m.kind === 'run' || m.kind === 'target' || m.kind === 'danger' ? m.detail : `${m.title}  ${m.detail}`)}</pre>
+          <div class="buttons"><button data-answer="allow">허용</button>${m.kind === 'install' || m.kind === 'danger' ? '' : `<button class="secondary" data-answer="always">${m.kind === 'target' || m.kind === 'deps' ? '이번 요청에선 묻지 않기' : '항상 허용'}</button>`}<button class="${m.kind === 'danger' ? '' : 'secondary'}" data-answer="deny">거부</button></div>`;
         log.scrollTop = log.scrollHeight;
         return;
       }

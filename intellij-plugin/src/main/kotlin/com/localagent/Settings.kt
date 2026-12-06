@@ -26,12 +26,15 @@ class AgentSettings : PersistentStateComponent<AgentSettings.Data> {
         var approveFileOps: String = "ask",
         var maxSteps: Int = 30,
         var maxTokens: Int = 8192,
-        var temperature: Double = 0.6, // Qwen3.6 코딩 권장 (0.3 이하는 같은 답을 되풀이하는 루프가 생김)
+        var temperature: Double = 0.35, // 코드 검색·EDIT 정확도와 반복 방지 균형값 (0.3 미만은 반복 루프 위험)
         var thinkBudget: Int = 1500,  // 첫 단계·실패 직후의 생각(계획) 토큰 · 0 = 끔
         var autoCheck: Boolean = true,
         var verifyBeforeFinish: Boolean = false, // 기본 끔 (매 턴 모델 호출 +1 → 느림). /debug 에서는 항상 켬
         // 시간 제한 (-1 = 웹 관리 페이지(서버) 값을 따름)
         var confirmTarget: Boolean = true, // 수정 대상 확인: 요청에 없는 파일을 처음 고치기 전에 묻기
+        var buildCheck: Boolean = true, // 끝내기 전 빌드 확인 (Gradle·Maven·tsc·Flutter 로 컴파일 오류 확인)
+        var autoTest: Boolean = true, // 끝내기 전 관련 테스트 실행 (바꾼 파일의 짝 테스트)
+        var compressMode: String = "summary", // 대화 압축: summary(모델 요약) · trim(잘라내기)
         var learnFromMistakes: Boolean = true, // 실수에서 배우기: 실패·지적 → 재발 방지 교훈 자동 저장
         var thorough: Boolean = true, // 정밀 모드: 사용처 먼저 찾기 · READ 안 한 파일 수정 금지 · 마지막 전체 확인
         var refinePrompt: String = "button", // 요청 다듬기: button · always · off
