@@ -38,7 +38,7 @@ private val HELP = """**사용법** — 자연어로 요청하면 됩니다. 예
 
 **슬래시 명령**
 - `/new` 새 대화 · `/stop` 중단 · `/undo` 마지막 턴의 파일 변경 되돌리기 · `/log` 작업 로그 콘솔 열기
-- `/model` 모델 목록 · `/model 코딩` 평소 코딩 (Qwen3.6) · `/model 고품질` 고품질 코딩 (Qwen3.8-27B · 느림)
+- `/model` 모델 목록 · `/model 코딩` 평소 코딩 (Qwen4-35B-A3B) · `/model 고품질` 고품질 코딩 (Qwen3.8-27B · 느림)
 - `/remember <style|preference|constraint> <global|language:x|profile:x|project> 내용`
 - `/task 요구사항` → 하네스(테스트 우선) 자동 구현 · `/connect 경로|URL` · `/reindex`
 - `/langchain 원하는 기능` 서버 LangChain으로 명세 생성 → 이 PC에서 구현 · `/langchain 하네스 목표와 완료 조건` 테스트 우선 구현
@@ -588,7 +588,7 @@ class ChatPanel(private val project: Project) : Disposable {
                 "/log" -> log.show()
                 "/model" -> pooled {
                     val action = parts.getOrElse(1) { "" }
-                    val preset = mapOf("코딩" to "coder", "coder" to "coder", "고품질" to "coder-quality", "27b" to "coder-quality", "3.8" to "coder-quality", "coder-quality" to "coder-quality")[action.lowercase()]
+                    val preset = mapOf("코딩" to "qwen4", "qwen4" to "qwen4", "4" to "qwen4", "coder" to "qwen4", "고품질" to "coder-quality", "27b" to "coder-quality", "3.8" to "coder-quality", "coder-quality" to "coder-quality")[action.lowercase()]
                     if (action.isNotEmpty() && preset == null) return@pooled notice(direct(ToolCall.Model(action, parts.drop(2).joinToString(" "))))
                     try {
                         if (preset == null) {

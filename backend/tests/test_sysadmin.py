@@ -57,20 +57,22 @@ def test_switch_model_refuses_missing_or_downloading(env_file, tmp_path, monkeyp
     monkeypatch.setattr(sysadmin, "MODELS", tmp_path)
     monkeypatch.setattr(sysadmin, "_ollama_models", lambda: [])
     with pytest.raises(ValueError):
-        sysadmin.switch_model("coder")                  # 파일 없음
+        sysadmin.switch_model("qwen4")                  # 파일 없음
     with pytest.raises(ValueError):
         sysadmin.switch_model("coder-quality")          # Ollama 모델 없음
-    (tmp_path / "Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf").write_bytes(b"x")
+    (tmp_path / sysadmin.QWEN4).parent.mkdir(parents=True)
+    (tmp_path / sysadmin.QWEN4).write_bytes(b"x")
     monkeypatch.setattr(sysadmin, "_downloading", lambda name: True)
     with pytest.raises(ValueError):
-        sysadmin.switch_model("coder")                  # 다운로드 중
+        sysadmin.switch_model("qwen4")                  # 다운로드 중
     with pytest.raises(ValueError):
         sysadmin.switch_model("nope")
 
 
 def test_switch_model_writes_preset_env(env_file, tmp_path, monkeypatch):
     monkeypatch.setattr(sysadmin, "MODELS", tmp_path)
-    gguf = tmp_path / "Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf"
+    gguf = tmp_path / sysadmin.QWEN4
+    gguf.parent.mkdir(parents=True)
     gguf.write_bytes(b"x")
     monkeypatch.setattr(sysadmin, "_downloading", lambda name: False)
     monkeypatch.setattr(sysadmin, "_ollama_models", lambda: ["qwen3.8:27b-mlx"])
@@ -81,8 +83,9 @@ def test_switch_model_writes_preset_env(env_file, tmp_path, monkeypatch):
     env = sysadmin.read_env()
     assert env["ENGINE_BACKEND"] == "ollama" and env["ENGINE_OLLAMA_MODEL"] == "qwen3.8:27b-mlx" and env["ENGINE_CTX"] == "65536"
     assert next(p for p in sysadmin.presets() if p["id"] == "coder-quality")["active"]
-    sysadmin.switch_model("coder")
+    sysadmin.switch_model("qwen4")
     env = sysadmin.read_env()
-    assert env["ENGINE_BACKEND"] == "llama" and env["ENGINE_MODEL_PATH"].endswith("Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf")
-    assert env["ENGINE_THINKING"] == "off" and env["ENGINE_KV_TYPE"] == "f16" and env["ENGINE_CTX"] == "65536"
+    assert env["ENGINE_BACKEND"] == "llamaserver" and env["ENGINE_MODEL_PATH"].endswith("Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf")
+    assert next(p for p in sysadmin.presets() if p["id"] == "qwen4")["active"]
+    assert env["ENGINE_THINKING"] == "off" and env["ENGINE_KV_TYPE"] == "q8_0" and env["ENGINE_CTX"] == "131072"
     assert calls == ["restart-engine", "restart-engine"]

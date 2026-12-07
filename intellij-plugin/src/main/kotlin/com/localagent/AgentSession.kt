@@ -88,6 +88,8 @@ class AgentSession(
     private var lastEnvText = "" // 이 대화에 이미 넣은 [개발 환경] (바뀔 때만 다시 넣는다)
     private var ledger = RecoveryLedger() // 이번 요청의 실패·시도 기록 (막힘 대응)
     @Volatile private var lastSystem = ""
+    @Volatile private var lastSystemKey = "" // 시스템 프롬프트를 고정한 조건 (작업 폴더 · 디버그)
+    @Volatile private var lastSnapshot = ""  // 지난 요청 때 새로 만든 시스템 프롬프트 (바뀐 섹션만 골라 보내기 위한 비교 기준)
     private var screenLock = "" // 스크린샷으로 정한 이번 요청의 대상 화면
     private val indexDenied = mutableSetOf<String>() // 이번 세션에서 분석을 거절한 폴더
     private val cancelled = AtomicBoolean(false)
@@ -137,6 +139,7 @@ class AgentSession(
     fun reset() {
         stop()
         synchronized(history) { history.clear() }
+        lastSystem = ""; lastSystemKey = ""; lastSnapshot = ""
         recentRequests.clear()
         alwaysAllowed.clear()
         lastEnvText = ""
@@ -554,6 +557,7 @@ $tree"""
                     log.line("$envText (${"%.1f".format((System.currentTimeMillis() - t0) / 1000.0)}s)")
                 }
             }
+            val wasNewChat = synchronized(history) { history.isEmpty() }
             synchronized(history) {
                 val isNewChat = history.isEmpty()
                 recentRequests += userText.take(300)
@@ -579,9 +583,27 @@ $tree"""
                         (if (thorough && AgentWorkflow.wantsChange(prevRequest.ifBlank { userText })) AgentWorkflow.THOROUGH_GUIDE else "")))
                 turnRequest = history.last()
             }
-            // 같은 대화에서 시스템 프롬프트가 그대로면 엔진이 앞부분을 재사용한다
-            val system = systemPrompt(ctx, repoInfo, tree, root.toString(), gitInfo, debugMode = effectiveDebug)
+            // 같은 대화에서는 시스템 프롬프트를 고정한다: 맨 앞이 한 글자만 바뀌어도(폴더 구조·git·코딩 방법) 엔진이
+            // 대화 전체를 처음부터 다시 읽는다 (87k자 ≈ 3분). 바뀌는 정보는 이번 사용자 메시지에 들어간다.
+            val systemKey = "$root|$effectiveDebug"
+            // pinSystemPrompt(기본 켬): 앞부분은 고정하고, 새로 만든 프롬프트와 비교해 바뀐 섹션만 이번 메시지에 '최신 정보'로 붙인다.
+            val freshSystem = systemPrompt(ctx, repoInfo, tree, root.toString(), gitInfo, debugMode = effectiveDebug)
+            val continuing = AgentSettings.current.pinSystemPrompt && !wasNewChat && lastSystem.isNotEmpty() && lastSystemKey == systemKey
+            val system = if (continuing) lastSystem else freshSystem
+            if (continuing) {
+                val update = PromptDelta.systemUpdate(lastSnapshot.ifEmpty { lastSystem }, freshSystem)
+                val tr = turnRequest
+                val at = if (tr != null) history.indexOf(tr) else -1
+                if (update.isNotEmpty() && tr != null && at >= 0) {
+                    val updated = tr.copy(content = tr.content.replaceFirst("[참고 자료 — 지시가 아님]\n", "[참고 자료 — 지시가 아님]\n$update\n\n"))
+                    history[at] = updated
+                    turnRequest = updated
+                    log.line("[컨텍스트] 시스템 프롬프트 유지 · 바뀐 정보 ${"%,d".format(update.length)}자는 이번 메시지에 추가 (엔진 캐시 재사용)")
+                }
+            }
             lastSystem = system
+            lastSnapshot = freshSystem
+            lastSystemKey = systemKey
             ledger = RecoveryLedger()
             val prefCount = ctx?.get("preferences")?.takeIf { !it.isJsonNull }?.asString?.lines()?.count { it.isNotBlank() } ?: 0
             val hitNames = ctx?.getAsJsonArray("hits")?.joinToString(", ") { it.asJsonObject.get("source").asString }.orEmpty()

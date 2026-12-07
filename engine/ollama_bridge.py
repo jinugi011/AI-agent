@@ -24,9 +24,16 @@ import httpx
 OLLAMA = os.environ.get("OLLAMA_URL", "http://127.0.0.1:11434").rstrip("/")
 MODEL = os.environ.get("ENGINE_OLLAMA_MODEL", "qwen3.8:27b-mlx")
 CTX = int(os.environ.get("ENGINE_CTX") or 65536)
+# 성능 옵션: on 이면 Ollama 가 실제로 올린 컨텍스트(/api/ps)로 줄여 보고한다 → 플러그인이 일찍 압축 (빠르지만 읽은 코드를 더 자주 잊음)
+CTX_CLAMP = (os.environ.get("ENGINE_CTX_CLAMP") or "off").lower() in ("on", "1", "true")
 PORT = int(os.environ.get("ENGINE_PORT") or 18091)
 IMAGEGEN_PORT = int(os.environ.get("IMAGEGEN_PORT") or 18093)
 KEEP_ALIVE: Any = int(os.environ.get("ENGINE_OLLAMA_KEEP_ALIVE") or -1)  # -1 = 계속 올려 둔다 (첫 요청 로딩 대기 방지 · 문자열 "-1" 은 무시됨)  # 계속 올려 둔다 (첫 요청 로딩 대기 방지)
+# ENGINE_BACKEND=llamaserver: Ollama 대신 llama-server(llama.cpp)를 자식 프로세스로 띄워 쓴다 (Qwen4 등 · engine/llamaserver.py)
+LS = (os.environ.get("ENGINE_BACKEND") or "").lower() == "llamaserver"
+if LS:
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import llamaserver  # noqa: E402
 THINK_CLOSE = "\n\nOkay, I have enough to act now. I'll do it step by step with the tools."
 
 _lock = threading.Lock()  # 엔진처럼 한 번에 하나씩 (메모리 · KV 캐시 재사용)
@@ -35,7 +42,10 @@ _info: Dict[str, Any] = {}
 
 def model_info() -> Dict[str, Any]:
     """Ollama /api/show 로 모델 정보 (엔진 /health 의 model 형식)"""
+    if LS:
+        return llamaserver.model_info()
     if _info:
+        _info["n_ctx"] = effective_ctx()
         return _info
     try:
         r = httpx.post(f"{OLLAMA}/api/show", json={"model": MODEL}, timeout=10).json()
@@ -48,7 +58,7 @@ def model_info() -> Dict[str, Any]:
                 size = m.get("size", 0)
         base, _, tag = MODEL.partition(":")  # qwen3.8:27b-mlx → Qwen3.8-27B-MLX
         name = re.sub(r"^qwen", "Qwen", base) + ("-" + tag.upper() if tag else "")
-        _info.update({"model_path": f"ollama:{MODEL}", "model_name": name, "n_ctx": CTX, "n_params": int(params or 0),
+        _info.update({"model_path": f"ollama:{MODEL}", "model_name": name, "n_ctx": effective_ctx(), "n_params": int(params or 0),
                       "size_bytes": int(size), "backend": "ollama", "family": details.get("family", ""),
                       "quantization": details.get("quantization_level", ""),
                       "vision": "vision" in (r.get("capabilities") or [])})
@@ -58,11 +68,44 @@ def model_info() -> Dict[str, Any]:
     return _info
 
 
-def loaded() -> bool:
+_ps_cache: Tuple[float, Optional[Dict[str, Any]]] = (0.0, None)
+_PS_TTL = 5.0  # /health 를 여러 곳(플러그인·watchdog·웹)이 자주 부른다 → Ollama /api/ps 를 초당 몇 번씩 부르지 않게
+
+
+def _ps_entry() -> Optional[Dict[str, Any]]:
+    """Ollama /api/ps 의 이 모델 항목 (5초 캐시 · 없으면 None)"""
+    global _ps_cache
+    now = time.monotonic()
+    if now - _ps_cache[0] < _PS_TTL:
+        return _ps_cache[1]
+    entry = None
     try:
-        return any(m.get("name") == MODEL or m.get("model") == MODEL for m in httpx.get(f"{OLLAMA}/api/ps", timeout=3).json().get("models", []))
+        for m in httpx.get(f"{OLLAMA}/api/ps", timeout=3).json().get("models", []):
+            if m.get("name") == MODEL or m.get("model") == MODEL:
+                entry = m
+                break
     except Exception:  # noqa: BLE001
-        return False
+        entry = None
+    _ps_cache = (now, entry)
+    return entry
+
+
+def effective_ctx() -> int:
+    """실제로 쓰이는 컨텍스트 길이: ENGINE_CTX 를 요청해도 Ollama(MLX 러너)는 더 작게 올릴 수 있다 (예: 32768).
+    더 크게 보고하면 플러그인이 대화를 그만큼 쌓고, 넘친 앞부분은 Ollama 가 잘라 캐시가 깨지고 요청이 사라진다."""
+    if LS:
+        return llamaserver.model_info().get("n_ctx") or CTX  # GPU 메모리 부족으로 낮춰 띄웠으면 그 값
+    if not CTX_CLAMP:
+        return CTX  # 이전 동작 (기본)
+    e = _ps_entry()
+    real = int((e or {}).get("context_length") or 0)
+    return min(CTX, real) if real > 0 else CTX
+
+
+def loaded() -> bool:
+    if LS:
+        return llamaserver.running()
+    return _ps_entry() is not None
 
 
 def stop_imagegen() -> None:
@@ -81,14 +124,17 @@ def options(req: Dict[str, Any]) -> Dict[str, Any]:
                   ("repeat_penalty", "repeat_penalty"), ("seed", "seed")):
         if req.get(k) is not None:
             o[ok] = req[k]
-    if req.get("stop"):
-        o["stop"] = req["stop"]
+    # 모델이 학습된 자체 도구 호출 태그를 쓰기 시작하면 거기서 멈춘다 (Ollama 파서 "EOF" 오류 예방 · 우리 도구는 <<<…>>> 형식)
+    o["stop"] = list(req.get("stop") or []) + ["<tool_call>"]
     return o
 
 
 def chat_stream(messages: List[Dict[str, Any]], opts: Dict[str, Any], think: bool,
                 cancelled) -> Iterator[Tuple[str, str, Dict[str, Any]]]:
     """Ollama /api/chat 스트림 → (종류 'think'|'text'|'done', 조각, 마지막 통계)"""
+    if LS:
+        yield from llamaserver.chat_stream(messages, opts, think, cancelled)
+        return
     body = {"model": MODEL, "messages": messages, "stream": True, "think": think, "options": opts, "keep_alive": KEEP_ALIVE}
     with httpx.Client(timeout=httpx.Timeout(None, connect=10)) as c:
         with c.stream("POST", f"{OLLAMA}/api/chat", json=body) as resp:
@@ -101,7 +147,14 @@ def chat_stream(messages: List[Dict[str, Any]], opts: Dict[str, Any], think: boo
                     continue
                 ev = json.loads(line)
                 if ev.get("error"):
-                    raise RuntimeError(str(ev["error"]))
+                    err = str(ev["error"])
+                    # Ollama 내장 도구 호출 파서(qwen3coder/qwen3.5)가 모델이 쓴 <tool_call> 조각을 못 읽으면 "EOF" 를 보낸다.
+                    # 우리는 그 파서를 쓰지 않는다(<<<READ …>>> 형식) → 오류로 멈추지 말고 지금까지 받은 답으로 끝낸다.
+                    if err.strip().upper() == "EOF" or "tool call" in err.lower():
+                        print(f"[bridge] Ollama 도구 호출 파서 오류 무시: {err}", flush=True)
+                        yield "done", "", {"done_reason": "stop"}
+                        return
+                    raise RuntimeError(err)
                 msg = ev.get("message") or {}
                 if msg.get("thinking"):
                     yield "think", msg["thinking"], {}
@@ -234,7 +287,7 @@ def generate(req: Dict[str, Any], emit, cancelled, status=lambda d: True) -> Dic
     ev_n, ev_d = stats.get("eval_count", 0), stats.get("eval_duration", 0) / 1e9
     return {"text": "".join(text), "prompt_tokens": stats.get("prompt_eval_count", 0), "completion_tokens": ev_n,
             "finish_reason": finish, "tokens_per_second": (ev_n / ev_d) if ev_d else 0.0,
-            "cached_tokens": 0, "prompt_seconds": stats.get("prompt_eval_duration", 0) / 1e9,
+            "cached_tokens": stats.get("cached_tokens", 0), "prompt_seconds": stats.get("prompt_eval_duration", 0) / 1e9,
             "think_tokens": think_chunks, "seconds": time.time() - t0}
 
 
@@ -242,11 +295,16 @@ def vision(req: Dict[str, Any]) -> Dict[str, Any]:
     prompt = req.get("prompt") or "이 이미지를 개발자 관점에서 자세히 분석하세요: 화면 구성, 보이는 글자, 오류 메시지, 요소 위치."
     stop_imagegen()
     t0 = time.time()
+    if LS:
+        with _lock:
+            d = llamaserver.vision(prompt, req.get("image", ""), int(req.get("max_tokens") or 2048), float(req.get("temperature", 0.1)))
+        return {**d, "model_name": model_info().get("model_name", ""), "image_width": 0, "image_height": 0,
+                "loaded_now": False, "image_cached": False, "seconds": time.time() - t0}
     with _lock:
         r = httpx.post(f"{OLLAMA}/api/chat", timeout=600, json={
             "model": MODEL, "stream": False, "think": False, "keep_alive": KEEP_ALIVE,
             "messages": [{"role": "user", "content": prompt, "images": [req.get("image", "")]}],
-            "options": {"num_ctx": min(CTX, 16384), "num_predict": int(req.get("max_tokens") or 2048), "temperature": float(req.get("temperature", 0.1))}})
+            "options": {"num_ctx": CTX, "num_predict": int(req.get("max_tokens") or 2048), "temperature": float(req.get("temperature", 0.1))}})
     if r.status_code >= 400:
         raise RuntimeError(f"Ollama 이미지 분석 오류 {r.status_code}: {r.text[:300]}")
     d = r.json()
@@ -266,6 +324,10 @@ def vision(req: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def unload() -> None:
+    if LS:
+        with _lock:
+            llamaserver.stop()
+        return
     try:
         httpx.post(f"{OLLAMA}/api/generate", json={"model": MODEL, "keep_alive": 0}, timeout=30)
     except Exception:  # noqa: BLE001
@@ -295,9 +357,9 @@ class Handler(BaseHTTPRequestHandler):
             info = model_info()
             if not info:
                 return self._json(503, {"status": "error", "error": f"Ollama({OLLAMA}) 또는 모델 {MODEL} 을 찾을 수 없습니다"})
-            return self._json(200, {"status": "ok", "model": info, "coder_loaded": loaded(), "backend": "ollama",
+            return self._json(200, {"status": "ok", "model": info, "coder_loaded": loaded(), "backend": "llamaserver" if LS else "ollama",
                                     "vision": {"available": bool(info.get("vision")), "loaded": loaded(), "idle_unload_seconds": 0,
-                                               "model_path": info["model_path"], "mmproj_path": "", "n_ctx": min(CTX, 16384)}})
+                                               "model_path": info["model_path"], "mmproj_path": "", "n_ctx": effective_ctx()}})
         self._json(404, {"error": "not found"})
 
     def do_POST(self):  # noqa: N802
@@ -374,6 +436,16 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main() -> None:
+    if LS:
+        print(f"[bridge] llama-server · 모델 {llamaserver.MODEL_PATH} · ctx {CTX}", flush=True)
+        try:
+            llamaserver.ensure()
+        except Exception as exc:  # noqa: BLE001
+            print(f"[bridge] 미리 올리기 실패 (첫 요청 때 다시 시도): {exc}", flush=True)
+        srv = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
+        print(f"[engine] listening on http://127.0.0.1:{PORT}", flush=True)
+        srv.serve_forever()
+        return
     print(f"[bridge] Ollama {OLLAMA} · 모델 {MODEL} · ctx {CTX}", flush=True)
     for i in range(60):  # Ollama 가 늦게 뜰 수 있다
         if model_info():

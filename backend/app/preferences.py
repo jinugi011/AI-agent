@@ -42,6 +42,13 @@ _ACTIONABLE_RE = re.compile(r"하지\s*마|하지마|금지|절대|말고|바꾸
 _CONCRETE_RE = re.compile(r"[A-Za-z_][\w.-]{2,}|\d|[`\"'「」]|#[0-9a-f]{3,6}", re.I)
 _FILLER_LEAD_RE = re.compile(r"^(?:아니|응|네|어|아|그럼|그냥|우선|일단)[,.\s]+")
 _STACKTRACE_RE = re.compile(r"traceback \(most recent call last\)|at\s+[\w.$]+\([\w.]+:\d+\)|^\s*File \"", re.I | re.M)
+# 붙여 넣은 빌드·실행 로그 (Gradle "* What went wrong:" · Flutter/Dart·Kotlin 컴파일 오류 등): 사용자 지적이 아니다
+_BUILD_LOG_RE = re.compile(
+    r"\* What went wrong:|FAILURE: Build failed|BUILD FAILED|Launching lib/|Exception in thread|^Caused by:|"
+    r"^\S+\.(?:dart|kt|kts|java|ts|tsx|js|jsx|py|swift|gradle|xml):\d+(?::\d+)?:?\s*(?:error|warning)\b|"
+    r"^\s*e: |^(?:WARNING|ERROR|FATAL)\b[:\s]|^\s*at\s+\S+\s*\(\S+:\d+",
+    re.I | re.M,
+)
 
 
 def _norm_text(text: str) -> str:
@@ -53,7 +60,7 @@ def detect_feedback_rule(text: str, project: str = "") -> Optional[Dict[str, str
     raw = (text or "").strip()
     if len(raw) < 6 or len(raw) > 2000:
         return None
-    if raw.startswith("/") or raw.startswith("[새 프로젝트 생성]") or _STACKTRACE_RE.search(raw):
+    if raw.startswith("/") or raw.startswith("[새 프로젝트 생성]") or _STACKTRACE_RE.search(raw) or _BUILD_LOG_RE.search(raw):
         return None
     is_mistake = bool(_MISTAKE_RE.search(raw))
     is_constraint = bool(_CONSTRAINT_RE.search(raw))

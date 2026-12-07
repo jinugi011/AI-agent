@@ -103,3 +103,16 @@ test('요청 다듬기: 군말·생각 태그 제거, 자료 포함', () => {
   const msg = refineUserMessage('알림 넣어줘', { project: 'gehs', files: ['a/BizAlert.tsx'], file: 'x.java' });
   assert.match(msg, /gehs[\s\S]*BizAlert\.tsx[\s\S]*알림 넣어줘/);
 });
+
+test('pasted Flutter/Gradle build logs are not saved as rules, and error locations are found', async () => {
+  const wf = await import('../agentWorkflow');
+  const log = `Launching lib/main.dart on SM S911N in debug mode...
+WARNING: Your app uses the following plugins that apply Kotlin Gradle Plugin (KGP): firebase_core
+Future versions of Flutter will fail to build. guide: https://docs.flutter.dev/release/breaking-changes/migrate-to-built-in-kotlin/for-app-developers#report
+lib/features/main_dashboard/presentation/screens/main_dashboard_layout.dart:196:21: Error: The method '_DashboardCarousel' isn't defined
+* What went wrong:
+Execution failed for task ':app:compileFlutterBuildDebug'.`;
+  assert.equal(wf.detectFeedbackRule(log, 'gehs_mobile'), null);
+  assert.ok(wf.detectFeedbackRule('또 틀렸어 main.dart 건드리지 마', 'gehs_mobile'));
+  assert.deepEqual(wf.errorLocations(log), ['lib/features/main_dashboard/presentation/screens/main_dashboard_layout.dart:196']);
+});

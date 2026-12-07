@@ -133,6 +133,18 @@ export function needsInstallApproval(command: string): boolean {
     || /(?:^|[\s/'"])(?:install|setup|bootstrap)[\w.-]*\.(?:sh|ps1|bat|cmd|py)\b/.test(c);
 }
 
+/** 오류 로그에서 '경로:줄' 위치를 뽑는다 (예: lib/a.dart:196:21: Error → lib/a.dart:196) · 최대 5개 */
+export function errorLocations(text: string): string[] {
+  const out: string[] = [];
+  for (const m of text.matchAll(/(?:^|[\s(])((?:[A-Za-z]:)?[\w./\\-]+\.(?:dart|kt|kts|java|ts|tsx|js|jsx|py|swift|gradle|xml|go|rs|cs)):(\d+)(?::\d+)?/gm)) {
+    if (/^https?:/i.test(m[1])) continue;
+    const loc = `${m[1].replace(/\\/g, '/')}:${m[2]}`;
+    if (!out.includes(loc)) out.push(loc);
+    if (out.length >= 5) break;
+  }
+  return out;
+}
+
 export function autoFixRequest(text: string): boolean {
   if (text.startsWith('[새 프로젝트 생성]')) return false;
   if (/설명만|원인만|수정하지|고치지|분석만|explain only|do not (?:edit|fix)/i.test(text)) return false;
@@ -322,6 +334,8 @@ const GLOBAL_RULE_RE = /모든\s*프로젝트|전역|항상\s*모든|all\s+proje
 const MISTAKE_RULE_RE = /(잘못\s*(고쳤|수정|짰|구현|작성|했|됨|된|됐)|틀렸|틀린|그거\s*아니|그게\s*아니|아니라\s|실수|또\s*(그랬|바꿨|지웠|건드렸|틀렸|실수)|왜\s*또|놓쳤|빠뜨렸|원래대로|이렇게\s*하면\s*안|그렇게\s*하면\s*안|다시\s*는\s*.*(하지\s*마|말아)|wrong|mistake|don't\s+repeat|stop\s+doing\s+that|you\s+broke)/i;
 const CONSTRAINT_RULE_RE = /(제약\s*사항|제약\s*:|규칙\s*:|주의\s*사항|주의\s*:|반드시|절대|금지|하지\s*마|하지마|하지\s*말고|말아\s*줘|말아줘|바꾸지\s*마|건드리지\s*마|지우지\s*마|쓰지\s*마|사용하지\s*마|앞으로(?:는)?|항상\s|기억해|꼭\s*지켜|유지해\s*줘|대신\s+.{1,40}(?:써|사용)|never\s+|must\s+not|do\s+not\s+|always\s+use|remember\s+to|constraint\s*:)/i;
 const STACK_RE = /traceback \(most recent call last\)|at\s+[\w.$]+\([\w.]+:\d+\)|^\s*File "/im;
+/** 붙여 넣은 빌드·실행 로그 (Gradle "* What went wrong:" · Flutter/Dart·Kotlin 컴파일 오류 등): 사용자 지적이 아니다 */
+export const BUILD_LOG_RE = /\* What went wrong:|FAILURE: Build failed|BUILD FAILED|Launching lib\/|Exception in thread|^Caused by:|^\S+\.(?:dart|kt|kts|java|ts|tsx|js|jsx|py|swift|gradle|xml):\d+(?::\d+)?:?\s*(?:error|warning)\b|^\s*e: |^(?:WARNING|ERROR|FATAL)\b[:\s]|^\s*at\s+\S+\s*\(\S+:\d+/im;
 
 /** 일반 프롬프트 코딩 중 사용자가 제약사항이나 잘못된 점을 지적했는지 감지한다. */
 const VAGUE_META_RE = /오류\s*(가\s*)?없이|제대로|잘\s*좀|세션|처음부터|지금까지|똑바로|복구했|기억만\s*해|알겠어|괜찮아|됐어|고마워/;
@@ -332,7 +346,7 @@ const FILLER_LEAD_RE = /^(?:아니|응|네|어|아|그럼|그냥|우선|일단)[
 export function detectFeedbackRule(text: string, project = ''): { kind: 'constraint' | 'mistake'; scope: 'global' | 'project'; scopeValue: string; text: string } | null {
   const raw = (text || '').trim();
   if (raw.length < 6 || raw.length > 2000) return null;
-  if (raw.startsWith('/') || raw.startsWith('[새 프로젝트 생성]') || STACK_RE.test(raw)) return null;
+  if (raw.startsWith('/') || raw.startsWith('[새 프로젝트 생성]') || STACK_RE.test(raw) || BUILD_LOG_RE.test(raw)) return null;
   const isMistake = MISTAKE_RULE_RE.test(raw);
   const isConstraint = CONSTRAINT_RULE_RE.test(raw);
   if (!isMistake && !isConstraint) return null;

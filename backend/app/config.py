@@ -13,7 +13,7 @@ class Settings:
     engine_url: str = os.getenv("ENGINE_URL", "http://127.0.0.1:18091")
     engine_timeout: float = float(os.getenv("ENGINE_TIMEOUT", "900"))
     model_path: str = os.getenv(
-        "ENGINE_MODEL_PATH", str(_ROOT / "models" / "Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf")
+        "ENGINE_MODEL_PATH", str(_ROOT / "models" / "Qwen4-35B-A3B-GGUF" / "UD-Q4_K_XL" / "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf")
     )
 
     # 엔진이 없을 때만 쓰는 대체 경로

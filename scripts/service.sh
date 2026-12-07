@@ -14,6 +14,15 @@ case "$1" in
   engine)
     # Ollama 브리지 (agent.env: ENGINE_BACKEND=ollama · ENGINE_OLLAMA_MODEL=qwen3.8:27b-mlx):
     # 엔진과 같은 주소·API 로 Ollama 모델(MLX)을 제공 → 플러그인·백엔드는 그대로
+    # llama-server 방식 (agent.env: ENGINE_BACKEND=llamaserver · Qwen4 등 최신 llama.cpp 가 필요한 모델):
+    # 브리지가 llama-server 를 자식 프로세스로 띄워 같은 API 로 중계 (engine/llamaserver.py)
+    if [ "${ENGINE_BACKEND:-llama}" = "llamaserver" ]; then
+      if [ -n "${ENGINE_OLLAMA_MODEL:-}" ]; then  # Ollama 에 올려 둔 모델을 내린다 (둘 다 올리면 메모리 부족)
+        curl -s -m 20 http://127.0.0.1:11434/api/generate -d "{\"model\":\"$ENGINE_OLLAMA_MODEL\",\"keep_alive\":0}" >/dev/null 2>&1 || true
+      fi
+      pkill -f "llama-server .*--port ${ENGINE_LS_PORT:-18095}" 2>/dev/null || true  # 지난번 브리지가 남긴 프로세스
+      exec "$ROOT/backend/.venv/bin/python" "$ROOT/engine/ollama_bridge.py"
+    fi
     if [ "${ENGINE_BACKEND:-llama}" = "ollama" ]; then
       exec "$ROOT/backend/.venv/bin/python" "$ROOT/engine/ollama_bridge.py"
     fi

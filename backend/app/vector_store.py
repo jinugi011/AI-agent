@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import os
 import hashlib
 import math
 import re
@@ -449,7 +450,7 @@ class CodeVectorStore:
     def backend(self) -> str:
         return "qdrant" if self.qdrant_client is not None else "memory"
 
-    _model_lock = threading.Lock()
+    _model_lock = threading.RLock()  # 재진입 가능: 잠금 안에서 model 속성을 읽어도 멈추지 않게
 
     @property
     def model(self):
@@ -459,13 +460,34 @@ class CodeVectorStore:
                 if self._model is None:
                     from sentence_transformers import SentenceTransformer
 
-                    self._model = SentenceTransformer(settings.embedding_model)
+                    dev = os.environ.get("EMBED_DEVICE") or None  # 비우면 자동 (맥: mps)
+                    try:
+                        self._model = SentenceTransformer(settings.embedding_model, device=dev)
+                    except Exception as exc:  # noqa: BLE001
+                        # 코딩 모델이 GPU 를 차지한 채 처음 올리면 MPS 로 옮기는 단계에서 메모리 부족 → CPU 로 올린다
+                        if dev == "cpu" or ("out of memory" not in str(exc).lower()
+                                            and "outofmemory" not in type(exc).__name__.lower()):
+                            raise
+                        print(f"[vector] GPU 메모리 부족 → 임베딩을 CPU 로 로드: {str(exc)[:120]}", flush=True)
+                        self._model = SentenceTransformer(settings.embedding_model, device="cpu")
         return self._model
 
     def embed(self, texts: List[str], query: bool = False) -> np.ndarray:
         if self._e5:
             texts = [("query: " if query else "passage: ") + t for t in texts]
-        return self.model.encode(texts, convert_to_numpy=True, normalize_embeddings=True, batch_size=32)
+        try:
+            return self.model.encode(texts, convert_to_numpy=True, normalize_embeddings=True, batch_size=32)
+        except Exception as exc:  # noqa: BLE001
+            # 코딩 모델(Qwen4 ≈ 26GB)이 GPU 메모리를 차지하면 MPS 에서 임베딩이 메모리 부족으로 죽는다
+            # → CPU 로 옮겨 다시 (e5-base 는 작아서 CPU 로도 충분 · 이후 계속 CPU)
+            if "out of memory" not in str(exc).lower() and "outofmemory" not in type(exc).__name__.lower():
+                raise
+            model = self.model  # 잠금 밖에서 먼저 올린다
+            with self._model_lock:
+                if str(getattr(model, "device", "")) != "cpu":
+                    print(f"[vector] GPU 메모리 부족 → 임베딩을 CPU 로 전환: {str(exc)[:120]}", flush=True)
+                    self._model = model.to("cpu")
+            return self.model.encode(texts, convert_to_numpy=True, normalize_embeddings=True, batch_size=32)
 
     _KNOWN_DIMS = {"all-minilm-l6-v2": 384, "multilingual-e5-small": 384, "multilingual-e5-base": 768,
                    "multilingual-e5-large": 1024, "bge-m3": 1024}

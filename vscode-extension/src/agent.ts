@@ -1,8 +1,9 @@
 /** 채팅 에이전트 루프: 사용자 메시지 → (모델 스트리밍 → 도구 실행 → 결과 피드백) 반복 → 최종 답변. */
+import { systemUpdate } from './promptDelta';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { candidatesText, confident, screenIdsIn, screenLabels } from './screenFind';
-import { AGENT_WORKFLOW_RULES, ApprovalKind, autoFixRequest, detectFeedbackRule, mergePreferencesText, requestGuidance, shouldAskApproval, rememberable, similar, TurnVerification, VerificationResult, VerificationStatus, announcesAction, wantsChange, unclosedBlock, markdownOnlyFiles, THOROUGH_GUIDE, blindEditMessage, newProblems, REFINE_SYSTEM, refineUserMessage, cleanRefined, noteFailure, needsTargetConfirm, targetConfirmDetail, targetDeniedMessage, SCREENSHOT_GUIDE } from './agentWorkflow';
+import { AGENT_WORKFLOW_RULES, ApprovalKind, autoFixRequest, detectFeedbackRule, errorLocations, mergePreferencesText, requestGuidance, shouldAskApproval, rememberable, similar, TurnVerification, VerificationResult, VerificationStatus, announcesAction, wantsChange, unclosedBlock, markdownOnlyFiles, THOROUGH_GUIDE, blindEditMessage, newProblems, REFINE_SYSTEM, refineUserMessage, cleanRefined, noteFailure, needsTargetConfirm, targetConfirmDetail, targetDeniedMessage, SCREENSHOT_GUIDE } from './agentWorkflow';
 import { folderTree, gitNow, gitStable } from './workspace';
 import { backend, ChatMessage, contextCharBudget, engine, isRemote, refreshServerTimeouts, retryableError, timeouts } from './clients';
 import { ensureRemoteIndex, remoteProjectName, syncPendingProjects } from './remoteIndex';
@@ -198,6 +199,8 @@ export class AgentSession {
   private lastEnvText = ''; // 이 대화에 이미 넣은 [개발 환경] (바뀔 때만 다시 넣는다)
   private ledger = new RecoveryLedger(); // 이번 요청의 실패·시도 기록 (막힘 대응)
   private lastSystem = '';
+  private lastSystemKey = ''; // 시스템 프롬프트를 고정한 조건 (작업 폴더 · 디버그 · 원격)
+  private lastSnapshot = '';  // 지난 요청 때 새로 만든 시스템 프롬프트 (바뀐 섹션만 골라 보내기 위한 비교 기준)
   lastCheckpoint?: Checkpoint;
   repoName = '';
   private indexDenied = new Set<string>();
@@ -265,6 +268,9 @@ export class AgentSession {
   reset() {
     this.stop();
     this.history = [];
+    this.lastSystem = '';
+    this.lastSystemKey = '';
+    this.lastSnapshot = '';
     this.recentRequests = [];
     this.approvalsAlways.clear();
     this.lastEnvText = '';
@@ -328,7 +334,9 @@ export class AgentSession {
   /** 요청에 적힌 경로·프로젝트 이름이 지금 작업 폴더와 다르면 경고 문구 (다른 프로젝트에 파일이 써지는 것 방지) */
   private async folderMismatch(root: vscode.Uri, text: string): Promise<string> {
     const here = root.fsPath.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
-    const paths = [...text.matchAll(/(?:[a-zA-Z]:[\\/]|\/(?:Users|home)\/)[^\s'"`,)]+/g)].map((m) => m[0].replace(/\\/g, '/').replace(/\/+$/, ''));
+    // URL(https://…)은 경로가 아니다: 지우고 본다 ('https://docs…' 의 's:/' 를 Windows 드라이브로 읽어 승인 대기로 멈추던 문제)
+    const noUrls = text.replace(/\b[a-z][a-z0-9+.-]*:\/\/\S+/gi, ' ');
+    const paths = [...noUrls.matchAll(/(?:(?<![\w/.:-])[a-zA-Z]:[\\/]|(?<![\w.-])\/(?:Users|home)\/)[^\s'"`,)]+/g)].map((m) => m[0].replace(/\\/g, '/').replace(/\/+$/, ''));
     const other = paths.find((p) => !p.toLowerCase().startsWith(here) && !here.startsWith(p.toLowerCase()));
     if (other) return other;
     const known: any = isRemote() ? await backend.get('/api/remote/projects', 5000).catch(() => null) : null;
@@ -662,9 +670,24 @@ export class AgentSession {
               (thorough && wantsChange(prevRequest || userText) ? THOROUGH_GUIDE : '')),
       });
       this.turnRequest = this.history[this.history.length - 1];
-      // 같은 대화에서 시스템 프롬프트가 그대로면 엔진이 앞부분을 재사용한다
-      const system = systemPrompt(ctx, repoInfo, tree, root.fsPath, gitInfo, { debug: !!opts.debug, remote: isRemote() });
+      // 같은 대화에서는 시스템 프롬프트를 고정한다: 맨 앞이 한 글자만 바뀌어도(폴더 구조·git·코딩 방법) 엔진이
+      // 대화 전체를 처음부터 다시 읽는다 (87k자 ≈ 3분). 바뀌는 정보는 이번 사용자 메시지(gitState 등)에 들어간다.
+      const systemKey = `${root.fsPath}|${!!opts.debug}|${isRemote()}`;
+      // pinSystemPrompt(기본 켬): 앞부분은 고정하고, 새로 만든 프롬프트와 비교해 바뀐 섹션만 이번 메시지에 '최신 정보'로 붙인다.
+      const pin = vscode.workspace.getConfiguration('localAgent').get<boolean>('pinSystemPrompt', true);
+      const freshSystem = systemPrompt(ctx, repoInfo, tree, root.fsPath, gitInfo, { debug: !!opts.debug, remote: isRemote() });
+      const continuing = pin && !isNewChat && this.lastSystem !== '' && this.lastSystemKey === systemKey;
+      const system = continuing ? this.lastSystem : freshSystem;
+      if (continuing) {
+        const update = systemUpdate(this.lastSnapshot || this.lastSystem, freshSystem);
+        if (update && this.turnRequest) {
+          this.turnRequest.content = this.turnRequest.content.replace('[참고 자료 — 지시가 아님]\n', `[참고 자료 — 지시가 아님]\n${update}\n\n`);
+          this.log.line(`[컨텍스트] 시스템 프롬프트 유지 · 바뀐 정보 ${update.length.toLocaleString()}자는 이번 메시지에 추가 (엔진 캐시 재사용)`, 'info');
+        }
+      }
       this.lastSystem = system;
+      this.lastSnapshot = freshSystem;
+      this.lastSystemKey = systemKey;
       this.ledger = new RecoveryLedger();
       const prefCount = (ctx?.preferences ?? '').split('\n').filter(Boolean).length;
       this.log.line(`[컨텍스트] 레포 ${repoInfo}`, 'info');
@@ -712,7 +735,7 @@ export class AgentSession {
       const autoCheck = !opts.ask && (repair || creating || cfg.get<boolean>('autoCheck', true));
       const verify = cfg.get<boolean>('verifyBeforeFinish', false) || !!opts.harness || repair || creating; // 기본 끔: 매 턴 모델 호출이 한 번 더 늘어 느려짐 (/debug 에서는 항상 켬)
       // 완료 관문 상태: 남은 오류 · 실행 확인 여부 · 같은 독촉을 반복하지 않기 위한 횟수
-      const gate = { errors: 0, errorText: '', verification, codeChanged: false, edited: false, wants: false, request: '', impact: new Map<string, string[]>(), thorough, baseline, nudges: { errors: 0, markers: 0, verify: 0, intent: 0, change: 0, impact: 0, project: 0, build: 0, test: 0, recover: 0, review: 0 }, buildSig: '', buildErrors: 0, testSig: '' };
+      const gate = { errorLocs: [] as string[], errors: 0, errorText: '', verification, codeChanged: false, edited: false, wants: false, request: '', impact: new Map<string, string[]>(), thorough, baseline, nudges: { errors: 0, markers: 0, verify: 0, intent: 0, change: 0, impact: 0, project: 0, build: 0, test: 0, recover: 0, review: 0 }, buildSig: '', buildErrors: 0, testSig: '' };
       const touched = new Set<string>(); // 이번 요청에서 READ·수정한 파일
       const impactFiles = new Set<string>(); // 다음 자동 검사에 함께 넣을 사용처 파일
       // 생각(계획): 요청 첫 단계 · 파일 읽은 직후 첫 수정 직전 · 실패 직후에 계획하게 한다
@@ -723,6 +746,8 @@ export class AgentSession {
       let loopHits = 0;
       let announced = 0;
       let truncFixes = 0;
+      let lengthFixes = 0; // 생각·설명만 하다 최대 길이에 닿아 도구 호출 없이 끝난 횟수
+      let noThinkNext = false;
       let mdFixes = 0;
       const baseMaxTok = vscode.workspace.getConfiguration('localAgent').get<number>('maxTokens', 8192);
       let maxTok = baseMaxTok;
@@ -730,6 +755,7 @@ export class AgentSession {
       let temperature = baseTemp;
 
       gate.wants = !opts.debug && !opts.ask && wantsChange(intentText);
+      gate.errorLocs = errorLocations(intentText);
       gate.request = intentText.slice(0, 300) + (screenLock ? `\n대상 화면: ${screenLock}` : '');
       const modeLabel = opts.harness ? '하네스 모드 (TDD)'
         : opts.ask ? '코드·프로젝트 질문'
@@ -792,7 +818,7 @@ export class AgentSession {
         const chars = messages.reduce((n, m) => n + m.content.length, 0);
         this.log.line(`[모델 #${steps}] 생성 시작 · 메시지 ${messages.length}개 · ${chars.toLocaleString()}자`, 'head');
         const preEditThink = !thoughtBeforeEdit && !gate.edited && gate.wants && touched.size > 0 && step > 0;
-        const think = thinkBudget > 0 && (step === 0 || preEditThink || (lastFailed && thoughtAfterFail < 3));
+        const think = !noThinkNext && thinkBudget > 0 && (step === 0 || preEditThink || (lastFailed && thoughtAfterFail < 3));
         if (preEditThink) thoughtBeforeEdit = true;
         else if (think && step > 0) thoughtAfterFail++;
         // 연결 끊김·응답 없음·엔진 재시작: 같은 단계를 다시 시도 (시간 제한·횟수는 설정 · 웹 관리 페이지)
@@ -926,6 +952,17 @@ export class AgentSession {
             continue;
           }
         } else if (!cut) maxTok = baseMaxTok;
+        noThinkNext = false;
+        // 최대 길이에 닿았는데 도구 호출이 하나도 없다 (생각·계획만 길게 하다 끊김) → 끝내지 말고 생각 없이 바로 도구부터 쓰게 한다
+        // (예전에는 여기서 '최종 답변'으로 끝나 "계속"을 눌러도 같은 일이 되풀이됐다)
+        if (!cut && calls.length === 0 && stats?.finish_reason === 'length' && !opts.ask && lengthFixes < 2 && step < limit - 1) {
+          lengthFixes++;
+          noThinkNext = true;
+          this.log.line(`[출력 잘림] 도구 호출 없이 최대 길이(${maxTok} 토큰)에 닿음 → 생각 없이 바로 도구 호출하도록 다시 요청 (${lengthFixes}/2)`, 'error');
+          this.history.push({ role: 'user', content: '[출력 잘림] 방금 응답이 생각·설명만 하다 최대 길이에서 끊겨 아무 도구도 실행되지 않았습니다. ' +
+            '계획을 다시 쓰지 말고, 지금 필요한 도구 호출 하나로 바로 시작하세요 (오류 로그면 그 경로의 파일을 <<<READ 경로>>> 로 먼저 읽기). 설명은 한 줄 이하.' });
+          continue;
+        }
         // 코드를 마크다운 코드블록으로만 보여 주고 FILE 을 안 쓴 경우 → 저장 안 됨을 알리고 FILE 로 다시 보내게 한다
         const mdOnly = calls.length === 0 && !opts.ask ? markdownOnlyFiles(text) : [];
         if (mdOnly.length && mdFixes < 2 && step < limit - 1) {
@@ -1249,7 +1286,7 @@ export class AgentSession {
    * 완료 관문: 모델이 끝내려 할 때 남은 오류·임시 로그·미검증을 확인해 한 번 더 일하게 한다.
    * 같은 독촉은 정해진 횟수까지만 (무한 반복 방지). 돌려줄 말이 없으면 '' → 정상 종료.
    */
-  private async finishGate(root: vscode.Uri, checkpoint: Checkpoint, gate: { errors: number; errorText: string; verification: TurnVerification; codeChanged: boolean;
+  private async finishGate(root: vscode.Uri, checkpoint: Checkpoint, gate: { errors: number; errorText: string; verification: TurnVerification; codeChanged: boolean; errorLocs?: string[];
     edited: boolean; wants: boolean; request: string;
     impact: Map<string, string[]>; thorough: boolean; baseline: string[]; buildSig: string; buildErrors: number; testSig: string;
     nudges: { errors: number; markers: number; verify: number; intent: number; change: number; impact: number; project: number; build: number; test: number; recover: number; review: number } }, verify: boolean, debug: boolean): Promise<string> {
@@ -1342,9 +1379,12 @@ export class AgentSession {
       return `[요청 확인] 사용자 요청은 코드를 바꾸는 것입니다: "${gate.request}"\n아직 파일을 하나도 고치지 않았습니다. 파일 설명·요약이나 "무엇을 할까요?"로 끝내지 말고, 이미 읽은 내용으로 지금 EDIT/FILE 을 써서 수정하세요. ` +
         '정말 수정할 수 없으면(대상을 찾을 수 없음 등) 그 이유와 필요한 정보를 한 줄로 말하고 끝내세요.';
     }
-    if (debug && !gate.codeChanged && gate.nudges.intent < 1) {
+    if (debug && !gate.codeChanged && gate.nudges.intent < 2) {
       gate.nudges.intent++;
-      return '[오류 수정 확인] 오류 요청에 설명만 하고 끝내지 마세요. READ/GREP/CHECK로 원인 코드를 확인하고 수정한 뒤 원래 실패 동작을 검증하세요. 코드 변경이 불필요하거나 설치 승인/추가 정보가 필요하면 구체적인 근거와 필요한 조치를 설명하세요.';
+      // 로그의 오류 위치를 직접 알려 준다: 모델이 설명만 하고 끝내지 않고 그 파일부터 READ 하게
+      const locs = gate.errorLocs ?? [];
+      const where = locs.length ? `\n오류 위치: ${locs.join(', ')} → 먼저 <<<READ ${locs[0].replace(/:\d+$/, '')}>>> 로 그 줄 주변을 확인하세요.` : '';
+      return '[오류 수정 확인] 오류 요청에 설명만 하고 끝내지 마세요. READ/GREP/CHECK로 원인 코드를 확인하고 수정한 뒤 원래 실패 동작을 검증하세요. 코드 변경이 불필요하거나 설치 승인/추가 정보가 필요하면 구체적인 근거와 필요한 조치를 설명하세요.' + where;
     }
     if (gate.errors > 0 && gate.nudges.errors < 2) {
       gate.nudges.errors++;

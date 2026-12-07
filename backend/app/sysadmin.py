@@ -38,7 +38,9 @@ def coder_models() -> List[str]:
         return []
     # 다운로드 중인(아직 덜 받은) 파일은 고를 수 없게 — 고르면 엔진이 로드에 실패해 계속 재시작한다
     busy = _run("pgrep", "-fl", "curl")
-    return sorted(str(p) for p in MODELS.glob("*.gguf")
+    # 분할 모델(Qwen4 등)은 하위 폴더의 첫 조각(-00001-of-…)만 고를 수 있게 한다
+    files = list(MODELS.glob("*.gguf")) + list(MODELS.glob("*/*/*-00001-of-*.gguf")) + list(MODELS.glob("*/*-00001-of-*.gguf"))
+    return sorted(str(p) for p in files
                   if not re.search(r"mmproj|-VL-", p.name, re.I) and p.name not in busy)
 
 
@@ -50,18 +52,41 @@ def fields() -> List[Dict]:
          "options": models, "labels": [Path(m).name for m in models], "default": models[0] if models else "",
          "help": "바꾸면 엔진을 다시 시작합니다 (모델 로딩 20~60초)."},
         {"key": "ENGINE_CTX", "label": "컨텍스트 길이 (토큰)", "type": "select", "service": "engine",
-         "options": ["16384", "32768", "49152", "65536", "98304", "131072"], "default": "65536",
-         "help": "길수록 큰 파일·긴 대화를 보지만 메모리를 더 쓰고 느려집니다. 36GB 맥 + Qwen3.6 은 65536 권장 "
+         "options": ["16384", "32768", "49152", "65536", "98304", "131072"], "default": "131072",
+         "help": "길수록 큰 파일·긴 대화를 보지만 메모리를 더 쓰고 느려집니다. 36GB 맥 + Qwen4/Qwen3.6 은 65536 권장 "
                  "(실측: 대화 6만 토큰에서 27 tok/s · 10만 토큰은 16 tok/s 로 느려지고 메모리 여유 10%). "
-                 "Qwen3.8 MLX(Ollama)는 32768 (Ollama 가 32K 로 올림 · 메모리 26GB). 플러그인은 이 값에 맞춰 대화 길이를 정합니다."},
+                 "Qwen3.8 MLX(Ollama)는 실제로 32K 로 올라갑니다. Qwen4(llama-server)는 131072 + KV q8_0 권장 (실측 12/07: 9.5만 토큰에서 읽기 550 tok/s · 생성 43~58 tok/s · GPU 메모리 여유 ~3GB). "
+                 "KV f16 으로 131072 는 GPU 메모리가 모자라 엔진이 자동으로 KV q8_0 → 컨텍스트 절반 순서로 낮춰 다시 띄웁니다 "
+                 "(실측: 5.5만 토큰에서도 생성 40 tok/s 유지). 플러그인은 이 값에 맞춰 대화 길이를 정합니다."},
+        {"key": "ENGINE_CTX_CLAMP", "label": "성능: 실제 컨텍스트로 줄여 보고", "type": "select", "service": "engine",
+         "options": ["off", "on"], "labels": ["끔 (이전 방식 · 코딩 품질 우선)", "켬 (Ollama 실제 값 · 빠름)"], "default": "off",
+         "help": "켜면 Ollama 가 실제로 올린 컨텍스트(예: 32K)에 맞춰 플러그인이 대화를 일찍 압축합니다. 빠르지만 읽은 코드를 더 자주 잊을 수 있습니다."},
         {"key": "ENGINE_BACKEND", "label": "엔진 방식", "type": "select", "service": "engine",
-         "options": ["llama", "ollama"], "labels": ["llama.cpp (GGUF · Rust 엔진)", "Ollama (MLX)"], "default": "llama",
-         "help": "Ollama 는 Qwen3.8-27B MLX 처럼 Ollama 로 받은 모델을 씁니다 (같은 포트로 중계)."},
+         "options": ["llamaserver", "llama", "ollama"],
+         "labels": ["llama-server (최신 llama.cpp · Qwen4)", "llama.cpp (GGUF · Rust 엔진)", "Ollama (MLX)"], "default": "llamaserver",
+         "help": "Qwen4 는 llama-server 로만 돌아갑니다 (n-gram 표를 SSD 에서 읽어 36GB 맥에 들어감). "
+                 "Ollama 는 Qwen3.8-27B MLX 처럼 Ollama 로 받은 모델을 씁니다 (같은 포트로 중계)."},
+        {"key": "ENGINE_LS_MMPROJ_GPU", "label": "이미지 인코더 GPU 사용 (Qwen4)", "type": "select", "service": "engine",
+         "options": ["off", "on"], "labels": ["끔 (CPU · GPU 메모리 ~1GB 확보)", "켬 (GPU · 이미지 분석 빠름)"], "default": "off",
+         "help": "Qwen4 본체+KV 가 GPU 메모리(약 28.7GB)를 거의 다 써서 기본은 이미지 인코더를 CPU 에 둡니다. 이미지 분석이 몇 초 느려집니다."},
+        {"key": "ENGINE_ENGRAM", "label": "n-gram 표 정밀도 (Qwen4)", "type": "select", "service": "engine",
+         "options": ["q8_0", "bundled", "q5_1", "bf16"],
+         "labels": ["Q8_0 (기본 · 오차 0.5% · 21.8GB)", "IQ4_NL (분할 파일에 포함 · 오차 7.6% · 11.5GB)", "Q5_1 (오차 3.8% · 15.4GB)", "BF16 (무손실 · 41GB)"],
+         "default": "q8_0",
+         "help": "Qwen4 의 n-gram 임베딩 표. SSD 에서 쓰는 줄만 읽으므로 정밀도를 올려도 메모리는 거의 늘지 않고 디스크만 더 씁니다. "
+                 "models/Qwen4-35B-A3B-GGUF/engram/ 에 받은 파일만 쓸 수 있고, 없으면 분할 파일에 든 IQ4_NL 표를 씁니다."},
+        {"key": "ENGINE_REASONING", "label": "생각 강도 (Qwen4)", "type": "select", "service": "engine",
+         "options": ["high", "xhigh", "low"], "labels": ["high (기본)", "xhigh (복잡한 작업 · 느림)", "low (빠름)"], "default": "high",
+         "help": "에이전트가 생각을 켤 때(첫 단계·실패 후) 쓰는 Qwen4 reasoning_effort. 끄는 것은 플러그인이 정합니다."},
         {"key": "ENGINE_OLLAMA_MODEL", "label": "Ollama 모델", "type": "select", "service": "engine",
          "options": ["qwen3.8:27b-mlx"], "default": "qwen3.8:27b-mlx", "help": "엔진 방식이 Ollama 일 때만 씁니다."},
         {"key": "ENGINE_KV_TYPE", "label": "KV 캐시 형식", "type": "select", "service": "engine",
          "options": ["f16", "q8_0", "q4_0"], "default": "f16",
          "help": "f16 이 가장 빠름 (측정 결과). q8_0 은 메모리 절반, 조금 느림."},
+        {"key": "ENGINE_TEMPLATE", "label": "채팅 형식 (Qwen4 · 생각 끔)", "type": "select", "service": "engine",
+         "options": ["official", "cached"], "labels": ["공식 템플릿 그대로", "캐시 우선 (앞부분 고정)"], "default": "official",
+         "help": "official: 생각을 끌 때 공식 형식(Reasoning effort off)으로 보냅니다. cached: 생각 켬/끔과 상관없이 첫 줄을 고정하고 "
+                 "끝에 </think> 만 붙여 캐시가 안 깨집니다 (공식 형식과 다름). 켬/끔을 자주 오가면 cached 가 빠릅니다."},
         {"key": "ENGINE_FLASH", "label": "Flash Attention", "type": "select", "service": "engine",
          "options": ["auto", "on", "off"], "default": "auto", "help": "off 는 약 40% 느립니다."},
         {"key": "ENGINE_THINKING", "label": "생각(추론) 모드", "type": "select", "service": "engine",
@@ -118,10 +143,11 @@ def client_config() -> Dict:
 
 
 # ---- 모델 프리셋 (플러그인 /model · 관리 페이지 '모델 선택') -----------------------------------------
+QWEN4 = "Qwen4-35B-A3B-GGUF/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"
 PRESETS = [
-    {"id": "coder", "label": "코딩 (Qwen3.6-35B-A3B)", "files": ["Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf", "Qwen3.6-35B-A3B-UD-Q4_K_M.gguf"],
-     "env": {"ENGINE_BACKEND": "llama", "ENGINE_CTX": "65536", "ENGINE_KV_TYPE": "f16", "ENGINE_THINKING": "off"},
-     "help": "평소 코딩용. 빠름 (MoE · 활성 3B · 약 26~35 tok/s)."},
+    {"id": "qwen4", "label": "코딩 (Qwen4-35B-A3B)", "files": [QWEN4],
+     "env": {"ENGINE_BACKEND": "llamaserver", "ENGINE_CTX": "131072", "ENGINE_KV_TYPE": "q8_0", "ENGINE_THINKING": "off"},
+     "help": "기본 코딩 모델. MoE 활성 3B + MTP 예측 생성 · n-gram 표는 SSD 에서 읽음 (llama-server)."},
     {"id": "coder-quality", "label": "고품질 코딩 (Qwen3.8-27B MLX)", "ollama": "qwen3.8:27b-mlx",
      "env": {"ENGINE_BACKEND": "ollama", "ENGINE_OLLAMA_MODEL": "qwen3.8:27b-mlx", "ENGINE_CTX": "65536", "ENGINE_THINKING": "off"},
      "help": "복잡한 추론·설계에 강함. Ollama MLX (약 23~34 tok/s · 컨텍스트 64K)."},
@@ -138,7 +164,7 @@ def _preset_ready(p: Dict) -> tuple:
     if p.get("ollama"):
         return p["ollama"] in _ollama_models(), p["ollama"]
     path = next((MODELS / f for f in p["files"] if (MODELS / f).exists()), None)
-    return (path is not None and not _downloading(path.name)), (path.name if path else p["files"][0])
+    return (path is not None and not _downloading(path.name)), (p["files"][p["files"].index(str(path.relative_to(MODELS)))] if path else p["files"][0])
 
 
 def presets() -> List[Dict]:
@@ -151,15 +177,15 @@ def presets() -> List[Dict]:
         if p.get("ollama"):
             active = backend == "ollama" and env.get("ENGINE_OLLAMA_MODEL", p["ollama"]) == p["ollama"]
         else:
-            active = backend != "ollama" and name == current
-        out.append({"id": p["id"], "label": p["label"], "help": p["help"], "available": ok, "file": name, "active": active})
+            active = backend == p["env"]["ENGINE_BACKEND"] and os.path.basename(name) == current
+        out.append({"id": p["id"], "label": p["label"], "help": p["help"], "available": ok, "file": os.path.basename(name), "active": active})
     return out
 
 
 def switch_model(preset_id: str) -> Dict:
     p = next((x for x in PRESETS if x["id"] == preset_id), None)
     if p is None:
-        raise ValueError(f"알 수 없는 모델: {preset_id} (coder | coder-quality)")
+        raise ValueError(f"알 수 없는 모델: {preset_id} (qwen4 | coder-quality)")
     ok, name = _preset_ready(p)
     if not ok:
         raise ValueError(f"{p['label']} 모델이 아직 없습니다 (다운로드 중이거나 설치 전)")
