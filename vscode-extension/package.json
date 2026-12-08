@@ -2,7 +2,7 @@
   "name": "local-coding-agent",
   "displayName": "Yang Coding",
   "description": "Yang Coding — 로컬 코딩 모델(Rust + llama.cpp)로 자연어 채팅을 통해 코딩하는 에이전트",
-  "version": "0.9.32",
+  "version": "0.12.1",
   "publisher": "local",
   "license": "UNLICENSED",
   "private": true,
@@ -243,23 +243,6 @@
             "markdownDescription": "요청을 보낼 때 **작업 로그 콘솔**(출력 패널)을 자동으로 표시합니다.",
             "order": 23
           },
-          "localAgent.autoCheck": {
-            "type": "boolean",
-            "default": true,
-            "order": 24,
-            "markdownDescription": "**파일을 고칠 때마다 자동 검사** (IDE 오류 + 문법·타입 검사 + 이미지·사운드 경로 확인). 결과를 에이전트에게 바로 돌려줘 오류를 스스로 고치게 합니다. 고정된 분석 명령만 실행하므로 승인을 묻지 않습니다."
-          },
-          "localAgent.verifyBeforeFinish": {
-            "type": "boolean",
-            "default": false,
-            "order": 25,
-            "markdownDescription": "**끝내기 전에 실행으로 확인**하도록 한 번 요청합니다 (코드를 바꿨는데 RUN/PLAY 를 안 했을 때). 남은 오류·임시 디버그 로그(YANG-DEBUG)는 이 설정과 관계없이 확인합니다."
-          },
-          "localAgent.buildCheck": {
-            "type": "boolean",
-            "default": true,
-            "description": "끝내기 전 빌드 확인: 바꾼 파일이 속한 Gradle·Maven·tsc·Flutter 빌드(분석)를 실제로 돌려 컴파일 오류가 남아 있으면 더 고치게 합니다."
-          },
           "localAgent.pinSystemPrompt": {
             "type": "boolean",
             "default": true,
@@ -278,29 +261,6 @@
             "default": "summary",
             "description": "대화가 컨텍스트 한도를 넘을 때 압축 방법. 같은 파일의 예전 READ 결과 정리는 항상 먼저 합니다. 직접 압축: /compact"
           },
-          "localAgent.autoTest": {
-            "type": "boolean",
-            "default": true,
-            "description": "끝내기 전 관련 테스트 실행: 바꾼 파일의 짝 테스트(test/x_test.dart · x.test.ts · test_x.py · XTest.java)를 실제로 돌려 실패하면 더 고치게 합니다 (실행 승인 필요)."
-          },
-          "localAgent.confirmTarget": {
-            "type": "boolean",
-            "default": true,
-            "order": 19,
-            "markdownDescription": "**수정 대상 확인** (기본 켬). 요청에 이름이 나오지 않은 기존 파일(검색으로 찾은 파일)을 처음 고치기 전에 **이 파일이 맞는지** 물어봅니다. 화면 ID(예: PTW2011)나 파일 이름을 요청에 적었거나 지금 열어 둔 파일이면 묻지 않습니다. 거부하면 다른 후보를 찾거나 어떤 화면인지 되묻습니다."
-          },
-          "localAgent.learnFromMistakes": {
-            "type": "boolean",
-            "default": true,
-            "order": 19,
-            "markdownDescription": "**실수에서 배우기** (기본 켬). 작업 중 자동 검사 오류·영향 범위 경고·완료 관문·사용자 지적(\"잘못 고쳤어\")이 있었으면, 작업이 끝난 뒤 서버의 코딩 모델이 **재발 방지 규칙 한 줄**을 만들어 실수 교훈으로 저장합니다. 다음 작업부터 관련 있는 교훈만 최대 5개 프롬프트에 들어가고, 비슷한 실수가 반복되면 횟수가 올라갑니다. 웹 관리 화면에서 보고 지울 수 있습니다."
-          },
-          "localAgent.thorough": {
-            "type": "boolean",
-            "default": true,
-            "order": 19,
-            "markdownDescription": "**정밀 모드** (기본 켬 · 느려도 안전하게). 코드를 바꾸는 요청에서:\n\n1. 대상 코드와 바꿀 정의의 **사용처를 먼저 모두 찾고** 계획에 '수정할 파일 / 영향받는 파일'을 적게 합니다\n2. 이번 요청에서 **READ 하지 않은 기존 파일은 고치지 못하게** 막습니다 (눈 감고 덮어쓰기 방지)\n3. 끝내기 전에 **프로젝트 전체 오류를 요청 전과 비교**해, 이번 수정으로 다른 파일에 새로 생긴 오류가 있으면 고치게 합니다\n\n끄면 빠르지만 다른 곳이 깨질 수 있습니다."
-          },
           "localAgent.refinePrompt": {
             "type": "string",
             "enum": [
@@ -316,6 +276,34 @@
               "다듬기 버튼 숨김"
             ],
             "markdownDescription": "**요청 다듬기** — 자연어로 쓴 요청을 `[목표] [대상] [바꿀 내용] [지킬 것] [영향 확인] [완료 조건]` 형태로 정리해 입력창에 넣어 줍니다. 빠진 정보는 「」 빈칸으로 남겨 Tab 으로 이동하며 채울 수 있습니다. 채팅에서 `/refine 요청` 으로도 됩니다."
+          },
+          "localAgent.harness.verify": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "off"
+            ],
+            "default": "auto",
+            "order": 19,
+            "enumDescriptions": [
+              "바꾼 파일의 검사(IDE 진단 · tsc/analyze/빌드 · 관련 테스트 · 규칙 검사)를 수정 전·끝내기 전에 실행",
+              "검사하지 않음 (빠르지만 오류가 남을 수 있음)"
+            ],
+            "markdownDescription": "**하네스 검사** (기본 auto). 파일을 처음 바꾸기 직전에 기준 검사를 하고, 끝내기 전에 같은 검사를 다시 돌려 **요청 전에 없던 오류만** `[검사 결과]` 로 돌려줍니다 (최대 3번). 그래도 남으면 숨기지 않고 보고합니다."
+          },
+          "localAgent.harness.ruleReview": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "off"
+            ],
+            "default": "auto",
+            "order": 19,
+            "enumDescriptions": [
+              "guideline 규칙이 있고 파일을 바꿨으면 끝내기 전에 한 번 검토",
+              "검토하지 않음"
+            ],
+            "markdownDescription": "**규칙 검토** (기본 auto). `/rule` 로 추가한 guideline 규칙이 있으면, 끝내기 전에 변경 diff 와 규칙 목록만 보고 위반 여부를 한 번 확인합니다."
           }
         }
       },
@@ -338,14 +326,6 @@
             "order": 31,
             "minimum": 0,
             "maximum": 1
-          },
-          "localAgent.thinkBudget": {
-            "type": "number",
-            "default": 1500,
-            "markdownDescription": "**생각(계획) 길이** (0~6000 토큰, 기본 1500). 요청을 받은 첫 단계와 수정이 실패한 직후에 모델이 먼저 계획을 세웁니다. 0 이면 끔 (빠르지만 자연어 요청을 잘못 이해하기 쉬움). 50 토큰 ≈ 1초.",
-            "order": 32,
-            "minimum": 0,
-            "maximum": 6000
           }
         }
       },
@@ -398,7 +378,7 @@
     ]
   },
   "scripts": {
-    "compile": "tsc -p .",
+    "compile": "node scripts/copy-spec.js && tsc -p .",
     "watch": "tsc -watch -p .",
     "test": "npm run compile && node --test out/test/*.test.js",
     "package": "npm run compile && node scripts/write-server.js && vsce package --no-dependencies --allow-missing-repository"

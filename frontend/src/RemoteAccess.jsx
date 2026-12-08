@@ -1,13 +1,9 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { Terminal } from '@xterm/xterm';
-import { FitAddon } from '@xterm/addon-fit';
-import '@xterm/xterm/css/xterm.css';
+import { useCallback, useEffect, useState } from 'react';
 
-/** 관리 페이지 '원격 접속 · 이 맥': 화면 원격 · SSH · 웹 터미널 버튼 + 재부팅 후 잠금 해제 안내 */
+/** '원격 접속 · 이 맥': 화면 원격 · SSH 버튼 + 재부팅 후 잠금 해제 안내 (웹 터미널은 Phase 2 에서 삭제) */
 export default function RemoteAccess({ apiBase }) {
   const [st, setSt] = useState(null);
   const [err, setErr] = useState('');
-  const [term, setTerm] = useState(false);
   const [copied, setCopied] = useState('');
 
   const load = useCallback(async () => {
@@ -57,16 +53,13 @@ export default function RemoteAccess({ apiBase }) {
           title="맥: 화면 공유 앱이 열립니다 · Windows: VNC 뷰어(예: RealVNC Viewer)에 주소를 넣으세요">🖥 화면 원격</a>
         <a className={`button ra-btn ${st.ssh ? '' : 'disabled'}`} href={`ssh://${st.user}@${host}`}
           title="맥: 터미널 앱이 열립니다 · Windows: 아래 명령을 PowerShell 에 붙여 넣으세요">⌨ SSH 터미널</a>
-        <button type="button" className="ra-btn" onClick={() => setTerm(!term)}>{term ? '웹 터미널 닫기' : '▶ 웹 터미널 (브라우저에서 바로)'}</button>
       </div>
       <div className="ra-help">
         <div>SSH (Windows PowerShell · 맥 터미널): <Cmd text={ssh} /></div>
         <div>화면 원격 주소: <Cmd text={`vnc://${host}`} /> <small>(Windows 는 VNC 뷰어에 <code>{host}</code> 입력)</small></div>
-        {!st.ssh && <p className="ra-warn">SSH 가 꺼져 있습니다 → 맥 터미널에서 <code>~/AI-agent/scripts/remote-setup.sh</code> (관리자 비밀번호 1회). 웹 터미널은 SSH 없이도 됩니다.</p>}
+        {!st.ssh && <p className="ra-warn">SSH 가 꺼져 있습니다 → 맥 터미널에서 <code>~/AI-agent/scripts/remote-setup.sh</code> (관리자 비밀번호 1회).</p>}
         {!st.screen_sharing && <p className="ra-warn">화면 공유가 꺼져 있습니다 → 시스템 설정 → 일반 → 공유 → <b>화면 공유</b> 켜기 (재부팅 후 로그인 화면에서 로그인할 때 필요)</p>}
       </div>
-
-      {term && <WebTerminal apiBase={apiBase} onClose={() => setTerm(false)} />}
 
       {st.filevault === 'on' && (
         <details className="ra-unlock" open={!st.ssh}>
@@ -85,36 +78,5 @@ export default function RemoteAccess({ apiBase }) {
         </details>
       )}
     </section>
-  );
-}
-
-function WebTerminal({ apiBase, onClose }) {
-  const box = useRef(null);
-  const [state, setState] = useState('연결 중…');
-  useEffect(() => {
-    const term = new Terminal({ cursorBlink: true, fontSize: 13, fontFamily: 'Menlo, Consolas, "D2Coding", monospace', theme: { background: '#0b1220' }, scrollback: 5000 });
-    const fit = new FitAddon();
-    term.loadAddon(fit);
-    term.open(box.current);
-    fit.fit();
-    const origin = apiBase || window.location.origin;
-    const ws = new WebSocket(`${origin.replace(/^http/, 'ws')}/api/admin/terminal`);
-    ws.binaryType = 'arraybuffer';
-    const send = (o) => ws.readyState === 1 && ws.send(JSON.stringify(o));
-    ws.onopen = () => { setState('연결됨 · 이 맥의 셸 (exit 로 종료)'); send({ type: 'resize', cols: term.cols, rows: term.rows }); term.focus(); };
-    ws.onmessage = (e) => term.write(typeof e.data === 'string' ? e.data : new Uint8Array(e.data));
-    ws.onclose = (e) => setState(e.code === 4403 ? '권한 없음: 이 맥 또는 허용된 Tailscale 계정에서만 열 수 있습니다'
-      : e.code === 4429 ? '웹 터미널이 너무 많이 열려 있습니다 (최대 4개)' : '연결 종료');
-    const d = term.onData((data) => send({ type: 'input', data }));
-    const onResize = () => { try { fit.fit(); send({ type: 'resize', cols: term.cols, rows: term.rows }); } catch { /* 닫힘 */ } };
-    window.addEventListener('resize', onResize);
-    const ro = new ResizeObserver(onResize); ro.observe(box.current);
-    return () => { d.dispose(); window.removeEventListener('resize', onResize); ro.disconnect(); ws.close(); term.dispose(); };
-  }, [apiBase]);
-  return (
-    <div className="ra-term">
-      <div className="ra-term-bar"><span>{state}</span><button type="button" className="secondary aw-small" onClick={onClose}>닫기</button></div>
-      <div ref={box} className="ra-term-box" />
-    </div>
   );
 }

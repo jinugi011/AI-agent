@@ -1,0 +1,147 @@
+[
+ {
+  "name": "tsc",
+  "parser": "tsc",
+  "dir": "frontend",
+  "root": "/w/proj",
+  "output": "src/a.ts(12,5): error TS2322: Type 'string' is not assignable to type 'number'.\nsrc/b.tsx(3,1): error TS2304: Cannot find name 'Foo'.\nFound 2 errors.",
+  "expect": [
+   {
+    "file": "frontend/src/a.ts",
+    "line": 12,
+    "message": "TS2322: Type 'string' is not assignable to type 'number'."
+   },
+   {
+    "file": "frontend/src/b.tsx",
+    "line": 3,
+    "message": "TS2304: Cannot find name 'Foo'."
+   }
+  ]
+ },
+ {
+  "name": "flutter analyze",
+  "parser": "dart",
+  "dir": "app",
+  "root": "/w/proj",
+  "output": "Analyzing app...\n  error • The method 'foo' isn't defined for the type 'Bar' • lib/main.dart:10:7 • undefined_method\n warning • Unused import • lib/x.dart:1:8 • unused_import\n2 issues found.",
+  "expect": [
+   {
+    "file": "app/lib/main.dart",
+    "line": 10,
+    "message": "The method 'foo' isn't defined for the type 'Bar'"
+   }
+  ]
+ },
+ {
+  "name": "dart analyze",
+  "parser": "dart",
+  "dir": ".",
+  "root": "/w/proj",
+  "output": "  error - lib/a.dart:4:3 - Undefined name 'x'. - undefined_identifier",
+  "expect": [
+   {
+    "file": "lib/a.dart",
+    "line": 4,
+    "message": "Undefined name 'x'."
+   }
+  ]
+ },
+ {
+  "name": "javac 절대 경로 + 기호 설명",
+  "parser": "jvm",
+  "dir": ".",
+  "root": "/w/proj",
+  "output": "/w/proj/modules/a/src/main/java/ehs/A.java:42: error: cannot find symbol\n        foo.bar();\n           ^\n  symbol:   method bar()\n  location: variable foo of type Foo\n1 error",
+  "expect": [
+   {
+    "file": "modules/a/src/main/java/ehs/A.java",
+    "line": 42,
+    "message": "cannot find symbol (symbol:   method bar() · location: variable foo of type Foo)"
+   }
+  ]
+ },
+ {
+  "name": "kotlin",
+  "parser": "jvm",
+  "dir": ".",
+  "root": "/w/proj",
+  "output": "e: file:///w/proj/app/src/main/kotlin/A.kt:7:9 Unresolved reference: foo",
+  "expect": [
+   {
+    "file": "app/src/main/kotlin/A.kt",
+    "line": 7,
+    "message": "Unresolved reference: foo"
+   }
+  ]
+ },
+ {
+  "name": "maven",
+  "parser": "jvm",
+  "dir": "svc",
+  "root": "/w/proj",
+  "output": "[ERROR] /w/proj/svc/src/main/java/B.java:[5,10] ';' expected",
+  "expect": [
+   {
+    "file": "svc/src/main/java/B.java",
+    "line": 5,
+    "message": "';' expected"
+   }
+  ]
+ },
+ {
+  "name": "python",
+  "parser": "python",
+  "dir": ".",
+  "root": "/w/proj",
+  "output": "  File \"app/x.py\", line 3\n    def f(\n         ^\nSyntaxError: '(' was never closed\n",
+  "expect": [
+   {
+    "file": "app/x.py",
+    "line": 3,
+    "message": "SyntaxError: '(' was never closed"
+   }
+  ]
+ },
+ {
+  "name": "go",
+  "parser": "go",
+  "dir": "svc",
+  "root": "/w/proj",
+  "output": "# example.com/svc\n./main.go:9:2: undefined: foo",
+  "expect": [
+   {
+    "file": "svc/main.go",
+    "line": 9,
+    "message": "undefined: foo"
+   }
+  ]
+ },
+ {
+  "name": "rust",
+  "parser": "rust",
+  "dir": ".",
+  "root": "/w/proj",
+  "output": "src/main.rs:3:5: error[E0425]: cannot find value `x` in this scope\nsrc/main.rs:4:1: warning: unused",
+  "expect": [
+   {
+    "file": "src/main.rs",
+    "line": 3,
+    "message": "cannot find value `x` in this scope"
+   }
+  ]
+ },
+ {
+  "name": "Windows 경로",
+  "parser": "tsc",
+  "dir": "web",
+  "root": "C:\\w\\proj",
+  "output": "C:\\w\\proj\\web\\src\\a.ts(1,1): error TS1005: ';' expected.",
+  "expect": [
+   {
+    "file": "web/src/a.ts",
+    "line": 1,
+    "message": "TS1005: ';' expected."
+   }
+  ]
+ }
+]

@@ -33,18 +33,15 @@ import javax.swing.UIManager
 private val HELP = """**사용법** — 자연어로 요청하면 됩니다. 예:
 - "장바구니에 쿠폰 할인 기능 추가하고 테스트 돌려줘"
 - "이 함수 왜 느린지 봐줘" (에디터에서 코드 선택 후)
-- "앞으로 Kotlin 은 ktlint 규칙으로 해줘" → 선호로 영구 저장
-- "30B 모델 다운로드해줘" / "엔진 시작해줘" / "모델 상태"
+- "/rule 마이그레이션 폴더는 고치지 마" → 규칙으로 저장 (승인 후)
+- "엔진 시작해줘" / "모델 상태"
 
 **슬래시 명령**
 - `/new` 새 대화 · `/stop` 중단 · `/undo` 마지막 턴의 파일 변경 되돌리기 · `/log` 작업 로그 콘솔 열기
-- `/model` 모델 목록 · `/model 코딩` 평소 코딩 (Qwen4-35B-A3B) · `/model 고품질` 고품질 코딩 (Qwen3.8-27B · 느림)
-- `/remember <style|preference|constraint> <global|language:x|profile:x|project> 내용`
-- `/task 요구사항` → 하네스(테스트 우선) 자동 구현 · `/connect 경로|URL` · `/reindex`
-- `/langchain 원하는 기능` 서버 LangChain으로 명세 생성 → 이 PC에서 구현 · `/langchain 하네스 목표와 완료 조건` 테스트 우선 구현
-- 입력창 작업 방식에서 **자연어 하네스**를 선택하면 문서 없이 목표·완료 조건을 입력할 수 있습니다.
-- `/arch 분석` 코드·문서 임베딩 + 코딩 스타일 + 아키텍처 분석 (1~3분) · `/arch` 보기 · `/arch 저장` (.yang/architecture.md 를 고친 뒤)
-- `/harness 문서.md` 요구사항 md → 체크리스트(.yang/harness) → 테스트 먼저 → 구현 → 통과까지 · `/harness` 목록·진행률
+- `/model` 엔진 상태 · `/model start` · `/model stop` (모델은 Qwen4-35B-A3B 하나)
+- `/rule 내용` 이 프로젝트 규칙 추가 (승인 후 저장) · `/rule global 내용` 모든 프로젝트 · `/rules` 목록 · `/rule delete id`
+- `/reindex` 서버 색인 다시 만들기
+- `/arch 분석` 코드·문서 색인 + 코딩 스타일 + 아키텍처 분석 (1~3분) · `/arch` 보기 · `/arch 저장` (.yang/architecture.md 를 고친 뒤)
 - 에이전트도 필요하면 스스로 ANALYZE(프로젝트 분석)를 요청합니다 (승인 창)
 
 **디버깅**
@@ -56,16 +53,9 @@ private val HELP = """**사용법** — 자연어로 요청하면 됩니다. 예
   예) `/debug 점프하면 캐릭터가 사라짐` · `/debug` (증상 없이: 실행해서 문제 찾기)
 - `/play [web|python|flutter|godot|unity|cmd] [대상] [초]` → 게임·앱을 실행해 오류·콘솔·리소스 실패·프레임·화면 분석
 - `/check` → 프로젝트 전체 정적 검사 (문법·타입·IDE 오류·리소스 경로)
-- 파일을 고칠 때마다 자동 검사가 돌고, 오류가 남아 있으면 끝내지 않고 고칩니다 (설정에서 끌 수 있음)
+- 파일을 고치면 IDE 진단을 바로 확인하고, 끝내기 전에 검사·관련 테스트를 돌려 새로 생긴 오류만 최대 3번 고치게 합니다 (남으면 그대로 보고)
 
-**그림 (다운로드하지 않고 생성)**
-- `/image 설명` → 맥의 이미지 모델(Z-Image)로 생성해 프로젝트에 저장 · 예) `/image 64x64 투명 배경 픽셀아트 슬라임`
-- `/art` → 프로젝트(문서·코드·기존 그림·벡터 DB)를 분석해 **아트 컨셉** 만들기 → 모든 그림에 자동 적용 · `/art 어두운 판타지 16비트 픽셀아트` (직접 컨셉 지정) · `/art 수정 …` · `/art 보기`
-- `/assets` → 코드가 쓰는데 파일이 없는 그림을 찾아 컨셉에 맞게 생성 (그림 하네스)
-- 대화로도 가능: "주인공 스프라이트 만들어서 assets 에 넣어줘", "이 첨부 그림 스타일로 배경 그려줘", "무료 이미지 참고해서 아이콘 만들어줘"
-- 가공: 배경 제거 · 픽셀아트 · 크기 · 자르기 · 뒤집기 · 색조 · 스프라이트 시트 나누기/합치기 · `/undo` 로 되돌리기
-
-**원격 모드**에서는 모델·LangChain은 서버에서, 파일 수정과 하네스 테스트는 현재 PC의 열린 프로젝트에서 수행합니다. 웹 LangChain 결과를 이 IDE에 전달할 수도 있습니다."""
+**원격 모드**에서는 모델은 서버에서, 파일 수정과 검사·테스트는 현재 PC의 열린 프로젝트에서 수행합니다. 웹에서 보낸 작업도 이 IDE가 받아 실행합니다."""
 
 /** Yang Coding 툴 윈도우: JCEF 로 채팅 UI(VS Code 확장과 동일한 chat.js/css)를 띄우고 세션과 연결한다. */
 class ChatPanel(private val project: Project) : Disposable {
@@ -125,7 +115,7 @@ class ChatPanel(private val project: Project) : Disposable {
         projectRoot(project)?.let { root ->
             remoteInbox = RemoteWorkInbox(root, { session.running || workflowRunning.get() },
                 { text, cancelled -> askCancellableApproval("run", "웹에서 전달한 원격 작업", "$root\n\n$text", cancelled) != "deny" },
-                { text, mode, docRefs -> runWorkflowTask(text, mode, false, docRefs) },
+                { text, mode, docRefs -> runWorkflowTask(text, mode, docRefs) },
                 { if (workflowRunning.get()) { workflowCancelled.set(true); session.stop(); approvals.values.forEach { it.complete("deny") } } }, ::notice)
         }
     }
@@ -142,7 +132,7 @@ class ChatPanel(private val project: Project) : Disposable {
 
     // ---- Kotlin → 웹뷰 -----------------------------------------------------------
     /** 입력창 설정 (요청 다듬기 방식 · 정밀 모드) */
-    private fun postPrefs() = post(mapOf("type" to "prefs", "refine" to AgentSettings.current.refinePrompt, "thorough" to AgentSettings.current.thorough))
+    private fun postPrefs() = post(mapOf("type" to "prefs", "refine" to AgentSettings.current.refinePrompt))
 
     /** 요청 다듬기: 정리한 요청을 입력창에 돌려준다 (사용자가 고친 뒤 보냄) */
     private fun refine(text: String) {
@@ -162,102 +152,37 @@ class ChatPanel(private val project: Project) : Disposable {
         val s = AgentSettings.current
         val data = mutableMapOf<String, Any?>(
             "mode" to st.mode,
-            "isHarness" to st.isHarness,
             "running" to st.running,
             "step" to st.step,
             "maxSteps" to if (st.goal.isBlank()) s.maxSteps else st.maxSteps,
-            "thorough" to if (st.goal.isBlank()) s.thorough else st.thorough,
-            "autoCheck" to if (st.goal.isBlank()) s.autoCheck else st.autoCheck,
+            "verify" to if (st.goal.isBlank()) s.harnessVerify else st.verify,
+            "checkRound" to st.checkRound,
             "goal" to st.goal,
             "recentRequests" to st.recentRequests,
             "repoInfo" to st.repoInfo,
             "gitBranch" to st.gitBranch,
             "architecture" to st.architecture,
-            "preferences" to st.preferences,
+            "rules" to st.rules,
             "methods" to st.methods,
             "filesRead" to st.filesRead,
             "filesEdited" to st.filesEdited,
             "pendingImpact" to st.pendingImpact,
-            "gateErrors" to st.gateErrors,
         )
-        val harnesses = mutableListOf<Map<String, Any>>()
         if (root != null) {
             if ((data["repoInfo"] as? String).isNullOrBlank()) data["repoInfo"] = "${RemoteIndex.projectName(root)} · $root"
 
-            fun parseChecklist(relPath: String, text: String, canResume: Boolean): Map<String, Any> {
-                val lines = text.lines()
-                var title = relPath.substringAfterLast('/').replace(Regex("\\.(md|markdown|txt)$", RegexOption.IGNORE_CASE), "")
-                var testCmd = ""
-                var source = ""
-                for (l in lines.take(20)) {
-                    val t = l.trim()
-                    if (t.startsWith("#")) { title = t.trimStart('#').trim().ifBlank { title }; break }
-                }
-                for (l in lines.take(25)) {
-                    if (testCmd.isEmpty()) Regex("(?:테스트\\s*명령|test\\s*command)\\s*[:：]\\s*`?([^`\\n]+)`?", RegexOption.IGNORE_CASE).find(l)?.let { testCmd = it.groupValues[1].trim() }
-                    if (source.isEmpty()) Regex("(?:원본\\s*문서|참고\\s*문서|source)\\s*[:：]\\s*`?([^`\\n]+)`?", RegexOption.IGNORE_CASE).find(l)?.let { source = it.groupValues[1].trim() }
-                }
-                val items = lines.mapNotNull { l ->
-                    Regex("^\\s*[-*]\\s+\\[([ xX])\\]\\s+(.+)$").find(l)?.let { m ->
-                        mapOf("done" to (m.groupValues[1].lowercase() == "x"), "text" to m.groupValues[2].trim())
-                    }
-                }
-                val done = items.count { it["done"] == true }
-                val total = items.size
-                return mapOf(
-                    "path" to relPath, "title" to title, "testCmd" to testCmd, "source" to source,
-                    "done" to done, "total" to total, "percent" to if (total > 0) (done * 100 / total) else 0,
-                    "items" to items.take(30), "canResume" to canResume,
-                )
-            }
-
-            val hDir = root.resolve(".yang/harness")
-            if (Files.isDirectory(hDir)) {
-                runCatching {
-                    Files.list(hDir).use { stream ->
-                        stream.filter { Files.isRegularFile(it) && it.fileName.toString().endsWith(".md", ignoreCase = true) }
-                            .sorted(Comparator.comparingLong<Path> { Files.getLastModifiedTime(it).toMillis() }.reversed())
-                            .limit(12)
-                            .forEach { f ->
-                                val rel = "${HarnessKit.DIR}/${f.fileName}"
-                                runCatching { Files.readString(f) }.getOrNull()?.let { harnesses += parseChecklist(rel, it, true) }
-                            }
-                    }
-                }
-            }
-            val planFile = root.resolve(".yang/project-plan.md")
-            if (Files.isRegularFile(planFile)) {
-                runCatching { Files.readString(planFile) }.getOrNull()?.let { harnesses += parseChecklist(".yang/project-plan.md", it, false) }
-            }
-            val reqFile = root.resolve(".agent/harness/requirements.json")
-            if (Files.isRegularFile(reqFile)) {
-                runCatching {
-                    val arr = JsonParser.parseString(Files.readString(reqFile)).asJsonArray
-                    if (arr.size() > 0) {
-                        val items = arr.take(30).map { el ->
-                            val o = el.asJsonObject
-                            mapOf("done" to false, "text" to "${o.get("id")?.asString ?: "REQ"}: ${o.get("title")?.asString ?: ""}")
-                        }
-                        harnesses += mapOf(
-                            "path" to ".agent/harness/requirements.json", "title" to "서버 하네스 요구사항 (${arr.size()}개)",
-                            "testCmd" to "", "source" to ".agent/harness/tasks.md", "done" to 0, "total" to arr.size(),
-                            "percent" to 0, "items" to items, "canResume" to false,
-                        )
-                    }
-                }
-            }
             if ((data["architecture"] as? String).isNullOrBlank()) {
                 val localArch = root.resolve(".yang/architecture.md")
                 if (Files.isRegularFile(localArch)) data["architecture"] = runCatching { Files.readString(localArch) }.getOrDefault("")
             }
-            if ((data["architecture"] as? String).isNullOrBlank() || (data["preferences"] as? String).isNullOrBlank() || (data["methods"] as? String).isNullOrBlank()) {
+            if ((data["architecture"] as? String).isNullOrBlank() || (data["rules"] as? String).isNullOrBlank() || (data["methods"] as? String).isNullOrBlank()) {
                 runCatching {
-                    val body = if (Clients.remote) mapOf("query" to "", "project" to RemoteIndex.projectName(root), "attachment_project" to RemoteIndex.projectName(root), "top_k" to 1)
-                    else mapOf("query" to "", "workspace_path" to root.toString(), "attachment_project" to RemoteIndex.projectName(root), "top_k" to 1)
+                    val body = mapOf("query" to "", "project" to RemoteIndex.projectName(root), "attachment_project" to RemoteIndex.projectName(root), "top_k" to 1)
                     val ctx = Clients.post("/api/context", body, 8)
                     fun str(k: String) = ctx.get(k)?.takeIf { !it.isJsonNull }?.asString.orEmpty()
                     if ((data["architecture"] as? String).isNullOrBlank()) data["architecture"] = str("architecture")
-                    if ((data["preferences"] as? String).isNullOrBlank()) data["preferences"] = str("preferences")
+                    if ((data["rules"] as? String).isNullOrBlank()) data["rules"] = ctx.getAsJsonArray("rules")?.map { com.localagent.harness.Rules.fromJson(it.asJsonObject) }
+                        ?.joinToString("\n") { "[${it.id}] ${com.localagent.harness.Rules.summary(it)}" }.orEmpty()
                     if ((data["methods"] as? String).isNullOrBlank()) data["methods"] = str("methods")
                     ctx.getAsJsonObject("repo")?.let { r ->
                         val n = r.get("name")?.takeIf { !it.isJsonNull }?.asString.orEmpty()
@@ -266,7 +191,6 @@ class ChatPanel(private val project: Project) : Disposable {
                 }
             }
         }
-        data["harnesses"] = harnesses
         post(mapOf("type" to "directionData", "data" to data))
     }
 
@@ -436,6 +360,7 @@ class ChatPanel(private val project: Project) : Disposable {
             }
             "interject" -> interject(s("text"))
             "stop" -> { workflowCancelled.set(true); session.stop() }
+            "skipIndex" -> session.skipIndexWait()
             "hello" -> postPrefs()
             "refine" -> { val t = s("text"); pooled { refine(t) } }
             "getDirection" -> pooled { sendDirection() }
@@ -460,6 +385,36 @@ class ChatPanel(private val project: Project) : Disposable {
         val result = session.runDirect(call)
         log.line(result.lines().joinToString("\n") { "    $it" }, if ("오류" in result) "error" else "result")
         return result
+    }
+
+    /** /rule 내용 · /rule global 내용 · /rule delete id — 모델이 초안을 만들고 승인 카드로 확인한 뒤 서버에 저장 */
+    private fun ruleCommand(args: List<String>) {
+        if (args.firstOrNull() == "delete" || args.firstOrNull() == "삭제") {
+            val id = args.getOrNull(1).orEmpty()
+            if (!Regex("^r[0-9a-f]{8}$").matches(id)) return post(mapOf("type" to "notice", "level" to "warn", "text" to "사용법: /rule delete r1234abcd (/rules 로 id 확인)"))
+            return runCatching { Clients.del("/api/rules/$id", 8) }.fold(
+                { post(mapOf("type" to "notice", "level" to "info", "text" to "규칙 $id 를 삭제했습니다.")) },
+                { post(mapOf("type" to "notice", "level" to "error", "text" to "규칙 삭제 실패: ${it.message}")) })
+        }
+        val global = args.firstOrNull() == "global" || args.firstOrNull() == "전역"
+        val text = (if (global) args.drop(1) else args).joinToString(" ")
+        if (text.isBlank()) return post(mapOf("type" to "notice", "level" to "info", "text" to "사용법: `/rule 내용` (이 프로젝트) · `/rule global 내용` (모든 프로젝트) · `/rule delete id` · 목록은 `/rules`"))
+        val r = direct(ToolCall.Rule(if (global) "global" else "project", text))
+        post(mapOf("type" to "notice", "level" to if (r.contains("저장")) "info" else "warn", "text" to r))
+    }
+
+    private fun listRules() {
+        val root = projectRoot(project)
+        val proj = root?.let { session.repoName.ifBlank { RemoteIndex.projectName(it) } }.orEmpty()
+        try {
+            val res = Clients.get("/api/rules?project=${java.net.URLEncoder.encode(proj, Charsets.UTF_8).replace("+", "%20")}", 8)
+            val items = res.getAsJsonArray("items")?.map { com.localagent.harness.Rules.fromJson(it.asJsonObject) }.orEmpty()
+            if (items.isEmpty()) return post(mapOf("type" to "notice", "level" to "info", "text" to "등록된 규칙이 없습니다. `/rule 내용` 으로 추가하세요. (기본 규칙: git clean 금지)"))
+            val lines = items.joinToString("\n") { r -> "- `${r.id}` ${if (r.scope == "global") "(모든 프로젝트) " else ""}${com.localagent.harness.Rules.summary(r)}${if (r.why.isNotEmpty()) " — ${r.why}" else ""}" }
+            post(mapOf("type" to "notice", "level" to "info", "text" to "**규칙 ${items.size}개** (삭제: `/rule delete id`)\n$lines"))
+        } catch (e: Exception) {
+            post(mapOf("type" to "notice", "level" to "error", "text" to "규칙을 불러오지 못했습니다: ${e.message}"))
+        }
     }
 
     /** 원격 접속: 서버 주소는 설치 파일에 고정 → 토큰만 입력하면 바로 접속 (주소가 없으면 설정 화면) */
@@ -586,39 +541,11 @@ class ChatPanel(private val project: Project) : Disposable {
                 "/stop" -> { workflowCancelled.set(true); session.stop() }
                 "/undo" -> pooled { undo() }
                 "/log" -> log.show()
-                "/model" -> pooled {
-                    val action = parts.getOrElse(1) { "" }
-                    val preset = mapOf("코딩" to "qwen4", "qwen4" to "qwen4", "4" to "qwen4", "coder" to "qwen4", "고품질" to "coder-quality", "27b" to "coder-quality", "3.8" to "coder-quality", "coder-quality" to "coder-quality")[action.lowercase()]
-                    if (action.isNotEmpty() && preset == null) return@pooled notice(direct(ToolCall.Model(action, parts.drop(2).joinToString(" "))))
-                    try {
-                        if (preset == null) {
-                            val list = Clients.get("/api/admin/models").getAsJsonArray("presets").joinToString("\n") {
-                                val m = it.asJsonObject
-                                val mark = if (m.get("active").asBoolean) "✅" else if (m.get("available").asBoolean) "⬜" else "⏳"
-                                "- $mark **${m.get("label").asString}** — ${m.get("help").asString}" + if (m.get("available").asBoolean) "" else " (아직 없음)"
-                            }
-                            return@pooled notice("$list\n\n`/model 코딩` · `/model 고품질` 으로 바꿉니다 (엔진 재시작 20~60초).")
-                        }
-                        val r = Clients.post("/api/admin/models", mapOf("preset" to preset))
-                        notice(r.get("message").asString)
-                        for (i in 0 until 60) {
-                            Thread.sleep(3000)
-                            val st = runCatching { Clients.get("/api/engine/status", 3) }.getOrNull()
-                            if (st?.get("online")?.asBoolean == true && i > 1) {
-                                return@pooled notice("모델 준비 완료: ${st.getAsJsonObject("model")?.get("model_name")?.asString ?: ""}")
-                            }
-                        }
-                        notice("엔진이 아직 준비되지 않았습니다. 관리 페이지 → 서버 관리에서 로그를 확인하세요.")
-                    } catch (e: Exception) { notice("모델 변경 실패: ${e.message}") }
+                "/model" -> pooled { // 엔진 상태 · 시작 · 중지 (모델은 Qwen4 하나)
+                    notice(direct(ToolCall.Model(parts.getOrElse(1) { "status" }.lowercase(), parts.drop(2).joinToString(" "))))
                 }
-                "/remember" -> Protocol.parseToolCalls("<<<REMEMBER ${parts.drop(1).take(2).joinToString(" ")}\n${parts.drop(3).joinToString(" ")}\nREMEMBER>>>")
-                    .firstOrNull()?.let { call -> pooled { notice(direct(call)) } }
-                "/connect" -> pooled { notice(direct(ToolCall.Connect(arg))) }
-                "/langchain", "/chain" -> pooled {
-                    val (goal, harness) = Workflow.request(arg)
-                    if (goal.isBlank()) notice("/langchain 원하는 기능 · /langchain 하네스 목표와 완료 조건")
-                    else runCatching { runWorkflowTask(goal, harness, generate = true) }.onFailure { notice("워크플로 오류: ${it.message}") }
-                }
+                "/rule", "/규칙" -> pooled { ruleCommand(parts.drop(1)) }
+                "/rules" -> pooled { listRules() }
                 "/refine", "/다듬기" -> if (arg.isBlank()) notice("/refine 하고 싶은 일 — 예) /refine BIZALERT 등록하면 담당자한테 알림 보내줘 → 정리한 요청을 입력창에 넣어 드립니다")
                     else { post(mapOf("type" to "refining")); pooled { refine(arg) } }
                 "/compact", "/compress", "/압축" -> pooled {
@@ -654,64 +581,8 @@ class ChatPanel(private val project: Project) : Disposable {
                     else { val ctx = editorContext(); pooled { session.send(arg, ctx, atts, ask = true) } }
                 "/debug" -> { val ctx = editorContext(); pooled { session.send(DebugKit.debugPrompt(arg), ctx, atts, debug = true) } }
                 "/check" -> pooled { notice(direct(ToolCall.Check)) }
-                "/art" -> pooled {
-                    val root = projectRoot(project) ?: return@pooled notice("프로젝트 폴더를 먼저 여세요.")
-                    val parts = arg.split(Regex("\\s+"), limit = 2)
-                    try {
-                        post(mapOf("type" to "notice", "level" to "info", "text" to when (parts[0]) { "수정" -> "아트 컨셉 수정 중…"; "보기" -> "아트 컨셉 불러오는 중…"; else -> "프로젝트를 분석해 아트 컨셉을 만드는 중… (문서·코드·기존 그림·벡터 DB, 30초~1분)" }))
-                        val md = when (parts[0]) {
-                            "보기" -> Art.get(root) ?: "아직 아트 컨셉이 없습니다. `/art` 로 분석하세요."
-                            "수정" -> Art.revise(root, parts.getOrElse(1) { "" })
-                            else -> Art.analyze(root, arg.trim())
-                        }
-                        post(mapOf("type" to "notice", "level" to "info", "text" to md + "\n\n(`/art 수정 더 어둡게, 보라색 위주` 로 고치기 · `/art 보기` · `.yang/art-style.md`)"))
-                    } catch (e: Exception) {
-                        post(mapOf("type" to "notice", "level" to "error", "text" to "아트 컨셉 오류: ${e.message}"))
-                    }
-                }
-                "/assets" -> {
-                    val ctx = editorContext()
-                    pooled {
-                        val root = projectRoot(project) ?: return@pooled notice("프로젝트 폴더를 먼저 여세요.")
-                        val missing = Art.missingAssets(root)
-                        if (missing.isEmpty()) return@pooled notice("코드가 쓰는 그림 파일이 모두 있습니다 ✓")
-                        val list = missing.take(20).joinToString("\n") { "- ${it.ref} (${it.file}:${it.line})" }
-                        session.send("[그림 하네스] 코드가 쓰는데 파일이 없는 그림 ${missing.size}개:\n$list\n\n" +
-                            "각 그림이 쓰이는 코드를 READ 로 확인해 용도(kind)와 크기를 정하고, 프로젝트 아트 컨셉에 맞게 IMAGE 로 그 경로에 생성하세요. " +
-                            "한 응답에 최대 4개씩, 모두 만든 뒤 CHECK 로 경로 오류가 없는지 확인하세요.", ctx, atts)
-                    }
-                }
-                "/image" -> { val ctx = editorContext(); pooled { session.send("다음 그림을 IMAGE 도구로 만들어 프로젝트에 추가하고, 필요하면 코드에서 불러오도록 연결해줘 (prompt 는 영어로):\n$arg", ctx, atts) } }
                 "/play" -> pooled { notice(direct(ToolCall.Play(DebugKit.parsePlay(arg)))) }
-                "/task", "/harness" -> pooled {
-                    val root = projectRoot(project) ?: return@pooled notice("프로젝트 폴더를 먼저 여세요.")
-                    val files = WorkspaceInfo.walkFiles(root, 4000).map { root.relativize(it).toString().replace('\\', '/') }
-                    val testCmd = HarnessKit.detectTestCommand(files, Shell.isWindows)
-                    val a = arg.trim()
-                    if (a.isEmpty()) {
-                        val hs = files.filter { it.startsWith(HarnessKit.DIR + "/") && it.endsWith(".md") }.map {
-                            val (d, t) = HarnessKit.progress(java.nio.file.Files.readString(root.resolve(it))); "- `$it` $d/$t 완료"
-                        }
-                        val docs = files.filter { Regex("\\.(md|markdown)$", RegexOption.IGNORE_CASE).containsMatchIn(it) && !it.startsWith(".yang/") && !Regex("node_modules|CHANGELOG|LICENSE", RegexOption.IGNORE_CASE).containsMatchIn(it) }.take(15)
-                        return@pooled notice("**하네스** (요구사항 md → 테스트 우선 구현, 테스트 명령: `${testCmd.ifBlank { "감지 못함" }}`)\n\n" +
-                            (if (hs.isNotEmpty()) "진행 중인 하네스:\n${hs.joinToString("\n")}\n\n" else "") +
-                            "사용법: `/harness docs/기능명세.md` · `/harness .yang/harness/x.md` (이어서) · `/harness 요구사항 문장`" +
-                            (if (docs.isNotEmpty()) "\n\n프로젝트의 md 문서:\n${docs.joinToString("\n") { "- `$it`" }}" else ""))
-                    }
-                    val ctx = editorContext()
-                    if (Regex("\\.(md|markdown|txt)$", RegexOption.IGNORE_CASE).containsMatchIn(a)) {
-                        val rel = a.removePrefix("./")
-                        val text = runCatching { java.nio.file.Files.readString(root.resolve(rel)) }.getOrNull() ?: return@pooled notice("파일이 없습니다: $a")
-                        val own = rel.startsWith(HarnessKit.DIR + "/") || HarnessKit.isChecklist(text)
-                        val tgt = if (own) rel else "${HarnessKit.DIR}/${HarnessKit.name(rel)}.md"
-                        val resume = own || tgt in files
-                        notice("하네스 시작: $a → `$tgt`${if (resume) " (이어서)" else ""} · 테스트 `${testCmd.ifBlank { "감지 못함" }}`")
-                        session.send(HarnessKit.prompt(a, text, tgt, testCmd, resume), ctx, atts, harness = true)
-                    } else {
-                        val tgt = "${HarnessKit.DIR}/${HarnessKit.name(a.split(Regex("\\s+")).take(4).joinToString("-"))}.md"
-                        session.send(HarnessKit.fromRequest(a, tgt, testCmd), ctx, atts, harness = true)
-                    }
-                }
+                "/task", "/harness" -> post(mapOf("type" to "notice", "level" to "info", "text" to "하네스(체크리스트·테스트 우선) 모드는 없어졌습니다. 그냥 요청하면 끝내기 전에 검사가 자동으로 돕니다. 계속 지킬 것은 `/rule 내용` 으로 규칙에 추가하세요."))
                 "/arch" -> pooled {
                     val root = projectRoot(project) ?: return@pooled notice("프로젝트 폴더를 먼저 여세요.")
                     val name = RemoteIndex.projectName(root)
@@ -743,13 +614,9 @@ class ChatPanel(private val project: Project) : Disposable {
                     }
                 }
                 "/reindex" -> pooled {
-                    if (Clients.remote) {
-                        projectRoot(project)?.let { RemoteIndex.ensure(it, log, force = true) }
-                        notice("원격 서버에서 재색인을 시작했습니다.")
-                        return@pooled
-                    }
-                    if (session.repoName.isBlank()) notice("연결된 레포가 없습니다. 먼저 아무 요청이나 보내면 자동 연결됩니다.")
-                    else { Clients.post("/api/repos/${session.repoName}/reindex", emptyMap<String, Any>(), 600); notice("${session.repoName} 재색인 완료") }
+                    // 로컬·원격 모두 이 PC 의 파일을 서버로 올려 색인한다 (로컬 레포 연결은 삭제됨)
+                    projectRoot(project)?.let { RemoteIndex.ensure(it, log, force = true) }
+                    notice("서버에서 재색인을 시작했습니다.")
                 }
                 else -> post(mapOf("type" to "notice", "level" to "warn", "text" to "알 수 없는 명령: ${parts[0]} (/help)"))
             }
@@ -857,32 +724,20 @@ class ChatPanel(private val project: Project) : Disposable {
         )
     }
 
-    private fun runWorkflowTask(text: String, harness: Boolean, generate: Boolean = false): Map<String, Any> =
-        runWorkflowTask(text, if (harness) "harness" else "implementation", generate, emptyList())
-
-    private fun runWorkflowTask(text: String, mode: String, generate: Boolean = false, docRefs: List<String> = emptyList()): Map<String, Any> {
+    private fun runWorkflowTask(text: String, mode: String, docRefs: List<String> = emptyList()): Map<String, Any> {
         if (session.running || !workflowRunning.compareAndSet(false, true)) error("다른 작업이 실행 중입니다")
         workflowCancelled.set(false)
         post(mapOf("type" to "busy", "busy" to true))
         try {
             val root = projectRoot(project) ?: error("프로젝트 폴더를 먼저 여세요")
-            val harness = mode == "harness"
-            val task = if (generate) Workflow.generate(text, RemoteIndex.projectName(root), harness, { workflowCancelled.get() }, ::notice) else text
+            val task = text
             if (workflowCancelled.get()) error("중단됨")
             val (docsSection, docsUsed) = loadLocalDocRefs(root, docRefs)
-            val files = if (harness) WorkspaceInfo.walkFiles(root, 4000).map { root.relativize(it).toString().replace('\\', '/') } else emptyList()
             val prompt = when (mode) {
-                "harness" -> {
-                    val target = "${HarnessKit.DIR}/workflow-${System.currentTimeMillis()}.md"
-                    val testCmd = HarnessKit.detectTestCommand(files, Shell.isWindows)
-                    val combined = if (docsSection.isNotBlank()) "$docsSection\n\n$task" else task
-                    if (docRefs.isNotEmpty()) HarnessKit.prompt("참고 문서 (${docRefs.joinToString(", ")})", combined, target, testCmd, false)
-                    else HarnessKit.fromRequest(combined, target, testCmd)
-                }
                 "change" -> Workflow.changePrompt(task, docsSection)
                 else -> if (docsSection.isNotBlank()) "$docsSection\n\n$task" else task
             }
-            session.send(prompt, editorContext(), harness = harness)
+            session.send(prompt, editorContext())
             if (workflowCancelled.get()) error("사용자가 중단했습니다")
             return collectExecutionReport(root, docsUsed)
         } finally { workflowRunning.set(false); post(mapOf("type" to "busy", "busy" to false)) }

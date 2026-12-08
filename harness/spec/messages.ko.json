@@ -1,0 +1,56 @@
+{
+  "rules.section": "## 지켜야 할 규칙 (사용자가 정함 · 반드시 지킨다)\n{list}",
+  "rules.item": "- [{id}] {text}",
+  "rules.enforced": "(아래 규칙은 도구가 직접 막거나 검사합니다)\n{list}",
+  "rules.enforcedItem.forbid_command": "- [{id}] 금지 명령: /{match}/{why}",
+  "rules.enforcedItem.protect_path": "- [{id}] 보호 파일: {glob} — 수정하려면 사용자 승인이 필요{why}",
+  "rules.enforcedItem.require_check": "- [{id}] {glob} 를 바꾸면 끝내기 전에 `{command}` 실행{why}",
+
+  "block.forbid": "[규칙 {id} 차단] 금지된 명령이라 실행하지 않았습니다: {command}{why}\n같은 결과를 얻는 다른 방법을 쓰거나, 꼭 필요하면 사용자에게 직접 실행해 달라고 하세요.",
+  "block.readFirst": "[먼저 READ] {file} 은 이번 요청에서 아직 읽지 않은 기존 파일이라 수정하지 않았습니다. READ 로 현재 내용을 확인한 뒤 실제 원문으로 EDIT 하세요.",
+  "block.repeatQuery": "[이미 조회함] {call} — 그 뒤로 파일이 바뀌지 않아 결과가 같습니다. 위의 결과를 그대로 쓰고 다음 단계로 진행하세요.",
+  "block.repeatEdit": "[이미 적용함] {call} — 똑같은 수정을 이미 적용했습니다. 다시 보내지 말고 남은 일을 하거나 결과를 보고하세요.",
+
+  "ask.protect.title": "보호된 파일 수정: {file}",
+  "ask.protect.detail": "규칙 [{id}] {glob} 에 해당하는 파일입니다{why}.\n에이전트가 이 파일을 고치려고 합니다. 허용하면 이번 요청 동안 이 파일 수정을 허용합니다.",
+  "denied.protect": "[규칙 {id}] 사용자가 보호 파일 {file} 수정을 거부했습니다. 이 파일은 고치지 말고 다른 방법을 찾거나 사용자에게 물어보세요.",
+  "ask.scope.title": "요청 범위 밖 파일 수정: {file}",
+  "ask.scope.detail": "요청에 나오지 않았고, 요청 대상 파일과 코드로 연결되지도 않은 파일입니다.\n파일: {file}{reason}\n\n맞으면 허용, 아니면 거부 (거부하면 다른 후보를 찾거나 어느 화면인지 묻습니다)",
+  "denied.scope": "[범위 확인] 사용자가 {file} 은 고칠 대상이 아니라고 했습니다. 이 파일은 고치지 마세요. 확실한 후보가 없으면 후보 2~3개를 보여 주고 사용자에게 물어보세요.",
+
+  "locate.said": "[대상 화면] 사용자가 화면 ID {screen} 를 지정했습니다. {screen} 파일부터 찾아 작업하고 다른 화면은 고치지 마세요.",
+  "locate.shown": "[대상 화면] 스크린샷에 화면 ID {screen} 가 보이고 프로젝트에 그 파일이 있습니다. {screen} 파일부터 READ 해서 작업하세요.",
+  "locate.locked": "[대상 화면 — 화면 글자로 프로젝트를 직접 검색함] {screen}\n{candidates}\n{screen} 의 파일(1번)부터 READ 해서 작업하세요.",
+  "locate.confirm.title": "스크린샷 화면 확인: {screen}",
+  "locate.confirm.detail": "스크린샷에 보이는 글자로 프로젝트를 검색한 후보입니다:\n{candidates}\n\n1번({screen})이 맞으면 허용, 아니면 거부 (거부하면 어느 화면인지 묻습니다)",
+  "locate.denied": "[대상 화면 미확정] 스크린샷 글자로 찾은 후보:\n{candidates}\n사용자가 1번은 아니라고 했습니다. 어느 화면인지(번호 또는 화면 ID) 물어보고 멈추세요. 추측해서 고치지 마세요.",
+  "locate.none": "[대상 화면 미확정] 스크린샷의 글자({labels})를 프로젝트에서 찾지 못했습니다. 어느 화면인지(화면 ID·메뉴 경로) 물어보고 멈추세요. 추측해서 고치지 마세요.",
+
+  "links.note": "[연결된 파일] {file} 과 코드로 연결된 파일 (요청 범위에 포함): {files}",
+
+  "feedback.header": "[검사 결과 {round}/{max}] 끝내기 전에 아래를 해결하세요. 이번 수정과 무관하다고 확실하면 그 근거를 한 줄로 말하고 끝내도 됩니다.",
+  "feedback.problem": "- 새 오류 ({check}) {file}:{line} {message}",
+  "feedback.problemMore": "- …새 오류 {n}개 더",
+  "feedback.impact": "- 사용처 미확인: {file} (바뀐 정의: {names}) → READ 해서 맞는지 확인하고, 안 맞으면 함께 고치세요",
+  "feedback.write": "- 저장 확인 실패: {file} — {problem}",
+  "feedback.check": "- 검사 실패 ({label})\n{output}",
+  "feedback.noChange": "- 요청은 코드를 바꾸는 것인데 아직 아무 파일도 바꾸지 않았습니다: \"{request}\" → 이미 읽은 내용으로 지금 EDIT/FILE 로 수정하세요. 정말 수정할 수 없으면 이유와 필요한 정보를 한 줄로 말하고 끝내세요.",
+  "feedback.review": "- 규칙 위반 [{id}] {text} — {reason}",
+
+  "write.empty": "디스크의 파일이 비어 있습니다",
+  "write.mismatch": "디스크 내용이 보낸 내용과 다릅니다",
+  "write.missing": "파일이 만들어지지 않았습니다",
+
+  "final.clean": "검사 통과 ✓ ({checks})",
+  "final.remaining": "⚠️ 해결되지 않은 검사 {n}건이 남은 채로 끝났습니다:\n{list}",
+  "final.changed": "바뀐 파일 {n}개: {files}",
+
+  "review.system": "너는 규칙 준수 검사기다. 사용자 요청, 변경 diff, 규칙 목록만 보고 diff 가 규칙을 어겼는지 판단한다. 규칙과 무관한 의견은 내지 않는다. 어긴 규칙이 없으면 정확히 OK 만 출력한다. 어겼으면 JSON 배열만 출력한다: [{\"id\":\"규칙 id\",\"reason\":\"어긴 부분 한 줄\"}]",
+  "review.user": "## 사용자 요청\n{request}\n\n## 규칙\n{rules}\n\n## 변경 내용 (diff)\n{diff}",
+
+  "ruleDraft.system": "사용자가 말한 규칙을 코딩 에이전트 규칙 JSON 한 개로 바꾼다. 설명 없이 JSON 만 출력한다.\n종류:\n- forbid_command: 실행하면 안 되는 명령. match 에 정규식 (예: \"git\\\\s+clean\")\n- protect_path: 함부로 고치면 안 되는 파일. glob (예: \"db/migration/**\")\n- require_check: 특정 파일을 바꾸면 꼭 돌려야 하는 명령. glob + command (예: \"**/*.dart\", \"flutter analyze\")\n- guideline: 코드로 검사할 수 없는 작성 규칙. text 에 한 문장 (300자 이하)\n형식: {\"type\":\"…\",\"match\":\"\",\"glob\":\"\",\"command\":\"\",\"text\":\"\",\"why\":\"이유 한 줄(있으면)\"}\n명령·파일로 표현할 수 있으면 guideline 보다 그쪽을 고른다.",
+  "ruleDraft.title": "규칙 추가 ({scope}): {summary}",
+  "ruleDraft.detail": "종류: {type}\n{body}\n\n저장하면 {scopeText}의 모든 요청에 적용됩니다.",
+  "rule.saved": "📏 규칙 저장 [{id}] {summary}",
+  "rule.proposeTool": "사용자가 직접 규칙·금지·항상 지킬 것을 말했을 때만 RULE 로 제안한다 (사용자 승인 후 저장). 스스로 판단해 규칙을 만들지 않는다."
+}

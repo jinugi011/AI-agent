@@ -24,7 +24,7 @@ function installedRoot(): string {
 
 /** AI-agent 루트 찾기: 설정 → 설치 기록 → 확장 위치(개발 모드) → 워크스페이스. */
 function findAgentRoot(ctx: vscode.ExtensionContext): string | undefined {
-  const isRoot = (p: string) => fs.existsSync(path.join(p, 'backend', 'app', 'main.py')) && fs.existsSync(path.join(p, 'engine'));
+  const isRoot = (p: string) => fs.existsSync(path.join(p, 'Cargo.toml')) && fs.existsSync(path.join(p, 'server', 'src', 'main.rs'));
   const candidates = [
     vscode.workspace.getConfiguration('localAgent').get<string>('agentRoot', ''),
     installedRoot(),
@@ -36,7 +36,7 @@ function findAgentRoot(ctx: vscode.ExtensionContext): string | undefined {
 
 async function startBackend(ctx: vscode.ExtensionContext, interactive: boolean): Promise<boolean> {
   if (await backend.alive()) {
-    if (interactive) vscode.window.showInformationMessage('Yang Coding 백엔드가 이미 실행 중입니다.');
+    if (interactive) vscode.window.showInformationMessage('Yang Coding 서버가 이미 실행 중입니다.');
     return true;
   }
   let root = findAgentRoot(ctx);
@@ -48,25 +48,29 @@ async function startBackend(ctx: vscode.ExtensionContext, interactive: boolean):
     }
   }
   if (!root) return false;
-  const uvicorn = path.join(root, 'backend', '.venv', 'bin', 'uvicorn');
-  if (!fs.existsSync(uvicorn)) {
-    vscode.window.showErrorMessage(`백엔드 가상환경이 없습니다: ${uvicorn}\n(cd backend && python3 -m venv .venv && .venv/bin/pip install -r requirements.txt)`);
+  const bin = path.join(root, 'target', 'release', 'yang-server');
+  const serviceSh = path.join(root, 'scripts', 'service.sh');
+  if (!fs.existsSync(bin)) {
+    vscode.window.showErrorMessage(`Yang Coding 서버 바이너리가 없습니다: ${bin}\n(cargo build --release -p yang-server)`);
     return false;
   }
   const port = new URL(vscode.workspace.getConfiguration('localAgent').get<string>('backendUrl', 'http://127.0.0.1:8010')).port || '8010';
-  output.appendLine(`[backend] ${uvicorn} app.main:app --port ${port}`);
-  backendProc = spawn(uvicorn, ['app.main:app', '--host', '127.0.0.1', '--port', port], { cwd: path.join(root, 'backend') });
+  const useScript = fs.existsSync(serviceSh);
+  output.appendLine(`[server] ${useScript ? `${serviceSh} engine` : bin} (port ${port})`);
+  backendProc = useScript
+    ? spawn('/bin/sh', [serviceSh, 'engine'], { cwd: root, env: { ...process.env, API_PORT: port } })
+    : spawn(bin, ['--api-port', port], { cwd: root });
   backendProc.stdout?.on('data', (d) => output.append(d.toString()));
   backendProc.stderr?.on('data', (d) => output.append(d.toString()));
   backendProc.on('exit', (code) => {
-    output.appendLine(`[backend] 종료 (code ${code})`);
+    output.appendLine(`[server] 종료 (code ${code})`);
     backendProc = undefined;
   });
   for (let i = 0; i < 60; i++) {
     await new Promise((r) => setTimeout(r, 1000));
     if (await backend.alive()) return true;
   }
-  vscode.window.showErrorMessage('백엔드 시작 실패 — 출력 패널(Yang Coding)을 확인하세요.');
+  vscode.window.showErrorMessage('Yang Coding 서버 시작 실패 — 출력 패널(Yang Coding)을 확인하세요.');
   return false;
 }
 

@@ -27,17 +27,10 @@ class AgentSettings : PersistentStateComponent<AgentSettings.Data> {
         var maxSteps: Int = 30,
         var maxTokens: Int = 8192,
         var temperature: Double = 0.35, // 코드 검색·EDIT 정확도와 반복 방지 균형값 (0.3 미만은 반복 루프 위험)
-        var thinkBudget: Int = 1500,  // 첫 단계·실패 직후의 생각(계획) 토큰 · 0 = 끔
-        var autoCheck: Boolean = true,
-        var verifyBeforeFinish: Boolean = false, // 기본 끔 (매 턴 모델 호출 +1 → 느림). /debug 에서는 항상 켬
-        // 시간 제한 (-1 = 웹 관리 페이지(서버) 값을 따름)
-        var confirmTarget: Boolean = true, // 수정 대상 확인: 요청에 없는 파일을 처음 고치기 전에 묻기
-        var buildCheck: Boolean = true, // 끝내기 전 빌드 확인 (Gradle·Maven·tsc·Flutter 로 컴파일 오류 확인)
-        var autoTest: Boolean = true, // 끝내기 전 관련 테스트 실행 (바꾼 파일의 짝 테스트)
+        var harnessVerify: Boolean = true, // 하네스 ③: 수정 전 기준선 → 끝내기 전 검사·관련 테스트 (새로 생긴 오류만)
+        var harnessRuleReview: Boolean = true, // 하네스 ④: 지침(guideline) 규칙이 있으면 끝날 때 한 번 위반 검토
         var pinSystemPrompt: Boolean = true, // 성능: 같은 대화에서 시스템 프롬프트 유지 + 바뀐 섹션만 이번 메시지에 추가
         var compressMode: String = "summary", // 대화 압축: summary(모델 요약) · trim(잘라내기)
-        var learnFromMistakes: Boolean = true, // 실수에서 배우기: 실패·지적 → 재발 방지 교훈 자동 저장
-        var thorough: Boolean = true, // 정밀 모드: 사용처 먼저 찾기 · READ 안 한 파일 수정 금지 · 마지막 전체 확인
         var refinePrompt: String = "button", // 요청 다듬기: button · always · off
         var timeoutIdle: Int = -1,
         var timeoutGeneration: Int = -1,
@@ -132,12 +125,9 @@ class AgentConfigurable : Configurable {
         Opt("auto", "auto — 승인 없이 바로 실행 (파일은 /undo 로 복구)"),
     )
     private val maxSteps = com.intellij.ui.JBIntSpinner(30, 1, 100)
-    private val autoCheck = javax.swing.JCheckBox("파일을 고칠 때마다 자동 검사 (IDE 오류 + 문법·타입 검사 + 이미지·사운드 경로)")
-    private val verifyBeforeFinish = javax.swing.JCheckBox("끝내기 전에 실행(RUN/PLAY)으로 확인하도록 한 번 요청")
-    private val confirmTarget = javax.swing.JCheckBox("수정 대상 확인 (요청에 이름이 없는 파일을 처음 고치기 전에 '이 파일이 맞나요?' 묻기)")
+    private val harnessVerify = javax.swing.JCheckBox("검증: 수정 전 기준선을 재고 끝내기 전에 검사·관련 테스트 (새로 생긴 오류만 최대 3번 돌려줌)")
+    private val harnessRuleReview = javax.swing.JCheckBox("규칙 검토: 지침 규칙이 있으면 끝날 때 바뀐 부분이 지침을 어기는지 한 번 확인")
     private val pinSystemPrompt = javax.swing.JCheckBox("성능: 같은 대화에서 시스템 프롬프트 유지 (바뀐 폴더 구조·git·코딩 방법만 이번 요청에 추가 · 이어지는 요청이 빨라짐)")
-    private val learnFromMistakes = javax.swing.JCheckBox("실수에서 배우기 (실패·지적 → 재발 방지 교훈을 자동 저장해 다음 작업에 반영)")
-    private val thorough = javax.swing.JCheckBox("정밀 모드 (느려도 전체 확인 · 다른 코드에 영향 없게)")
     private val refinePrompt = combo(
         Opt("button", "button — ✨ 다듬기 버튼을 누를 때만 요청 정리"),
         Opt("always", "always — 보낼 때마다 정리안을 먼저 보여 주고 한 번 더 Enter 로 전송"),
@@ -225,20 +215,14 @@ class AgentConfigurable : Configurable {
             .addLabeledComponent("삭제·이동 승인", approveFileOps)
             .addLabeledComponent("최대 도구 반복", maxSteps)
             .addTooltip("요청 한 번에 파일 읽기·수정·실행 같은 도구를 최대 몇 번까지 쓸지 (1~100, 기본 16). 크면 큰 작업도 끝까지 하지만 오래 걸립니다.")
-            .addComponentToRightColumn(autoCheck)
-            .addTooltip("자동 검사 결과를 에이전트에게 바로 돌려줘 오류를 스스로 고치게 합니다. 고정된 분석 명령만 실행하므로 승인을 묻지 않습니다.")
-            .addComponentToRightColumn(thorough)
-            .addTooltip("코드를 바꾸는 요청에서 바꿀 정의의 사용처를 먼저 모두 찾게 하고, 이번 요청에서 READ 하지 않은 기존 파일은 고치지 못하게 하며, 끝내기 전에 바꾼 파일과 사용처를 다시 검사합니다.")
-            .addComponentToRightColumn(confirmTarget)
-            .addTooltip("검색으로 찾은 파일을 고치기 전에 확인합니다. 화면 ID(예: PTW2011)나 파일 이름을 요청에 적었거나 지금 열어 둔 파일이면 묻지 않습니다. 거부하면 다른 후보를 찾거나 어떤 화면인지 되묻습니다.")
-            .addComponentToRightColumn(learnFromMistakes)
-            .addTooltip("작업 중 자동 검사 오류·영향 범위 경고·완료 관문·사용자 지적(\"잘못 고쳤어\")이 있었으면, 끝난 뒤 서버의 코딩 모델이 재발 방지 규칙 한 줄을 실수 교훈으로 저장합니다. 다음 작업부터 관련 있는 교훈만 최대 5개 들어가고, 반복되면 횟수가 올라갑니다. 웹 관리 화면에서 보고 지울 수 있습니다.")
+            .addComponentToRightColumn(harnessVerify)
+            .addTooltip("바꾼 파일에 해당하는 검사(tsc·Gradle·dart analyze 등)·require_check 규칙·짝 테스트를 첫 수정 직전과 끝내기 전에 돌려, 원래 있던 오류는 빼고 새로 생긴 것만 에이전트에게 돌려줍니다.")
+            .addComponentToRightColumn(harnessRuleReview)
+            .addTooltip("/rule 로 추가한 지침(guideline)이 있을 때만 동작합니다. 모델 호출이 한 번 늘어납니다.")
             .addComponentToRightColumn(pinSystemPrompt)
             .addTooltip("켜면 이어지는 요청에서 엔진이 대화 앞부분을 재사용해 빨라집니다. 끄면(기본) 매 요청마다 최신 폴더 구조·git 정보로 다시 만듭니다 (이전 방식).")
             .addLabeledComponent("요청 다듬기", refinePrompt)
             .addTooltip("자연어 요청을 [목표] [대상] [바꿀 내용] [지킬 것] [영향 확인] [완료 조건] [확인 필요] 로 정리해 입력창에 넣어 줍니다. 「」 빈칸은 Tab 으로 이동하며 채웁니다. 채팅에서 /refine 요청 으로도 됩니다.")
-            .addComponentToRightColumn(verifyBeforeFinish)
-            .addTooltip("코드를 바꿨는데 실행해 보지 않았으면 한 번 더 확인을 요청합니다. 남은 오류·임시 디버그 로그(YANG-DEBUG)는 항상 확인합니다.")
 
             .addComponent(section("생성 옵션"))
             .addLabeledComponent("응답 최대 토큰", maxTokens)
@@ -274,10 +258,10 @@ class AgentConfigurable : Configurable {
             backendUrl.text != s.backendUrl || engineUrl.text != s.engineUrl || agentRoot.text != s.agentRoot ||
             autoStartBackend.isSelected != s.autoStartBackend ||
             approveEdits.value() != s.approveEdits || approveCommands.value() != s.approveCommands || approveFileOps.value() != s.approveFileOps ||
-            maxSteps.number != s.maxSteps || autoCheck.isSelected != s.autoCheck || verifyBeforeFinish.isSelected != s.verifyBeforeFinish || maxTokens.number != s.maxTokens || temp() != s.temperature ||
+            maxSteps.number != s.maxSteps || harnessVerify.isSelected != s.harnessVerify || harnessRuleReview.isSelected != s.harnessRuleReview || maxTokens.number != s.maxTokens || temp() != s.temperature ||
             tIdle.number != s.timeoutIdle || tGen.number != s.timeoutGeneration || tTurn.number != s.timeoutTurnMinutes ||
             tRetries.number != s.timeoutRetries || tRequest.number != s.timeoutRequest ||
-            thorough.isSelected != s.thorough || learnFromMistakes.isSelected != s.learnFromMistakes || pinSystemPrompt.isSelected != s.pinSystemPrompt || confirmTarget.isSelected != s.confirmTarget || refinePrompt.value() != s.refinePrompt
+            pinSystemPrompt.isSelected != s.pinSystemPrompt || refinePrompt.value() != s.refinePrompt
     }
 
     override fun apply() {
@@ -295,14 +279,11 @@ class AgentConfigurable : Configurable {
         s.approveCommands = approveCommands.value()
         s.approveFileOps = approveFileOps.value()
         s.maxSteps = maxSteps.number
-        s.autoCheck = autoCheck.isSelected
-        s.verifyBeforeFinish = verifyBeforeFinish.isSelected
+        s.harnessVerify = harnessVerify.isSelected
+        s.harnessRuleReview = harnessRuleReview.isSelected
         s.maxTokens = maxTokens.number
         s.temperature = temp()
-        s.thorough = thorough.isSelected
-        s.learnFromMistakes = learnFromMistakes.isSelected
         s.pinSystemPrompt = pinSystemPrompt.isSelected
-        s.confirmTarget = confirmTarget.isSelected
         s.refinePrompt = refinePrompt.value()
         s.timeoutIdle = tIdle.number.let { if (it in 0..19) 20 else it }
         s.timeoutGeneration = tGen.number
@@ -326,14 +307,11 @@ class AgentConfigurable : Configurable {
         approveCommands.select(s.approveCommands)
         approveFileOps.select(s.approveFileOps)
         maxSteps.number = s.maxSteps.coerceIn(1, 100)
-        autoCheck.isSelected = s.autoCheck
-        verifyBeforeFinish.isSelected = s.verifyBeforeFinish
+        harnessVerify.isSelected = s.harnessVerify
+        harnessRuleReview.isSelected = s.harnessRuleReview
         maxTokens.number = s.maxTokens.coerceIn(256, 32768)
         temperature.text = s.temperature.toString()
-        thorough.isSelected = s.thorough
-        learnFromMistakes.isSelected = s.learnFromMistakes
         pinSystemPrompt.isSelected = s.pinSystemPrompt
-        confirmTarget.isSelected = s.confirmTarget
         refinePrompt.select(s.refinePrompt)
         tIdle.number = s.timeoutIdle; tGen.number = s.timeoutGeneration; tTurn.number = s.timeoutTurnMinutes
         tRetries.number = s.timeoutRetries; tRequest.number = s.timeoutRequest

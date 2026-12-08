@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # 맥북 클램쉘(덮개 닫음) 서버 모드
-#   server-mode.sh on      잠자기 방지 + 엔진·백엔드를 launchd 로 자동 실행/자동 재시작 (sudo 비밀번호 필요)
+#   server-mode.sh on      잠자기 방지 + Yang 서버(yang-server·llama-server)를 launchd 로 자동 실행/자동 재시작 (sudo 비밀번호 필요)
 #   server-mode.sh off     원래 전원 설정 복원 + 자동 실행 해제
 #   server-mode.sh reload  서비스(launchd)만 다시 등록 (전원 설정은 그대로, 비밀번호 불필요)
-#   server-mode.sh watchdog 감시 서비스(1분마다 점검·복구)와 로그인 항목(Tailscale·Docker)만 등록
+#   server-mode.sh watchdog 감시 서비스(1분마다 점검·복구)와 로그인 항목(Tailscale)만 등록
 #   server-mode.sh status  현재 상태
 #
 # 주의
@@ -14,7 +14,7 @@ set -euo pipefail
 
 SELF="$(readlink "$0" 2>/dev/null || echo "$0")"
 ROOT="$(cd "$(dirname "$SELF")/.." && pwd)"
-STATE="$ROOT/backend/data/agent_state"
+STATE="${AGENT_STATE_DIR:-$ROOT/data}"
 LA="$HOME/Library/LaunchAgents"
 UIDN="$(id -u)"
 ENGINE_PORT="${ENGINE_PORT:-18091}"
@@ -24,10 +24,10 @@ mkdir -p "$STATE" "$LA"
 ok()  { printf '  \033[32m✓\033[0m %s\n' "$*"; }
 bad() { printf '  \033[31m✗\033[0m %s\n' "$*"; }
 
-pick_model() {
-  for f in Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf Qwen3.6-35B-A3B-UD-Q4_K_M.gguf Qwen2.5-Coder-14B-Instruct-Q5_K_M.gguf Qwen2.5-Coder-7B-Instruct-Q5_K_M.gguf; do
-    [[ -f "$ROOT/models/$f" ]] && { echo "$ROOT/models/$f"; return; }
-  done
+pick_model() { # 모델은 하나 (agent.env 의 ENGINE_MODEL_PATH · 없으면 models/ 아래 첫 gguf)
+  local m; m="$(grep '^ENGINE_MODEL_PATH=' "$STATE/agent.env" 2>/dev/null | cut -d= -f2- | tr -d '"')"
+  [[ -n "$m" && -f "$m" ]] && { echo "$m"; return; }
+  find "$ROOT/models" -name '*.gguf' ! -name 'mmproj-*' 2>/dev/null | sort | head -1
 }
 
 write_plist() { # write_plist <label> <workdir> <log> <args...>
@@ -57,17 +57,19 @@ write_plist() { # write_plist <label> <workdir> <log> <args...>
 
 load() { launchctl bootout "gui/$UIDN/$1" 2>/dev/null || true; launchctl bootstrap "gui/$UIDN" "$LA/$1.plist"; }
 
-# 엔진·백엔드를 launchd 서비스로 등록.
+# Rust 서버(yang-server)를 launchd 서비스로 등록 (com.localagent.engine 이름은 기존 호환을 위해 유지).
 # 주의: launchd 는 ~/Desktop·~/Documents 같은 보호 폴더를 작업 폴더로 쓰거나 그 안의 실행 파일을 직접 띄우지 못한다(종료 코드 78).
-#       그래서 작업 폴더는 홈으로 두고 /bin/sh 를 거쳐 실행하며, 백엔드 코드 위치는 uvicorn --app-dir 로 지정한다.
+#       그래서 작업 폴더는 홈으로 두고 /bin/sh 를 거쳐 실행한다.
 install_services() {
   echo "▶ 서비스 자동 실행 (launchd)"
   "$ROOT/scripts/agent.sh" stop >/dev/null 2>&1 || true   # nohup 으로 띄운 것은 정리
-  MODEL="$(pick_model)"; [[ -n "$MODEL" ]] || { bad "모델 없음: ./install.sh --model 30b"; exit 1; }
-  # 실제 실행 인자는 scripts/service.sh 가 agent.env(관리 페이지 '서버 관리' 설정)를 읽어 정한다
+  MODEL="$(pick_model)"; [[ -n "$MODEL" ]] || { bad "모델 없음: models/ 에 Qwen4 GGUF 를 받으세요"; exit 1; }
+  # 이전 Python 백엔드 launchd 항목이 남아 있으면 정리
+  launchctl bootout "gui/$UIDN/com.localagent.backend" 2>/dev/null || true
+  rm -f "$LA/com.localagent.backend.plist" "$LA/com.localagent.backend.plist.disabled"
+  # 실제 실행 인자는 scripts/service.sh 가 data/agent.env 를 읽어 정한다
   write_plist com.localagent.engine "$HOME" "$STATE/engine.log" /bin/sh "$ROOT/scripts/service.sh" engine
-  write_plist com.localagent.backend "$HOME" "$STATE/backend.log" /bin/sh "$ROOT/scripts/service.sh" backend
-  load com.localagent.engine; load com.localagent.backend
+  load com.localagent.engine
   printf '  서비스 시작 확인 중'
   for _ in $(seq 1 120); do
     curl -s -m 2 "http://127.0.0.1:$ENGINE_PORT/health" 2>/dev/null | grep -q model_name \
@@ -77,12 +79,12 @@ install_services() {
   echo
   local fail=0
   curl -s -m 2 "http://127.0.0.1:$ENGINE_PORT/health" 2>/dev/null | grep -q model_name && ok "엔진 :$ENGINE_PORT (launchd)" || { bad "엔진 시작 실패 — $STATE/engine.log"; fail=1; }
-  curl -s -m 2 "http://127.0.0.1:$API_PORT/api/health" >/dev/null 2>&1 && ok "백엔드 :$API_PORT (launchd)" || { bad "백엔드 시작 실패 — $STATE/backend.log"; fail=1; }
-  if [[ $fail == 0 ]]; then ok "엔진·백엔드: 로그인 시 자동 실행, 죽으면 자동 재시작"; else
-    echo "    상태: launchctl print gui/$UIDN/com.localagent.backend | grep 'last exit'"; return 1; fi
+  curl -s -m 2 "http://127.0.0.1:$API_PORT/api/health" >/dev/null 2>&1 && ok "서버 :$API_PORT (launchd)" || { bad "서버 시작 실패 — $STATE/engine.log"; fail=1; }
+  if [[ $fail == 0 ]]; then ok "Yang 서버: 로그인 시 자동 실행, 죽으면 자동 재시작"; else
+    echo "    상태: launchctl print gui/$UIDN/com.localagent.engine | grep 'last exit'"; return 1; fi
 }
 
-# 감시 서비스: 1분마다 Tailscale · Docker/Qdrant · 엔진 · 백엔드 · 원격 경로를 점검하고 꺼져 있으면 다시 켠다 (scripts/watchdog.sh)
+# 감시 서비스: 1분마다 Tailscale · Yang 서버 · 원격 경로를 점검하고 꺼져 있으면 다시 켠다 (scripts/watchdog.sh)
 install_watchdog() {
   local label=com.localagent.watchdog
   cat > "$LA/$label.plist" <<PL
@@ -99,22 +101,16 @@ install_watchdog() {
 </dict></plist>
 PL
   load "$label"
-  ok "감시 서비스: 1분마다 Tailscale·Qdrant·엔진·백엔드·원격 경로 점검 (기록: $STATE/watchdog.log)"
+  ok "감시 서비스: 1분마다 Tailscale·서버·원격 경로 점검 (기록: $STATE/watchdog.log)"
 }
 
-# 로그인하면 자동으로 켜질 앱 (Tailscale · Docker Desktop)
+# 로그인하면 자동으로 켜질 앱 (Tailscale)
 login_items() {
   defaults write io.tailscale.ipn.macsys TailscaleStartOnLogin -bool true 2>/dev/null || true
-  for app in Tailscale Docker; do
-    [[ -d "/Applications/$app.app" ]] || continue
-    osascript -e "tell application \"System Events\" to if not (exists login item \"$app\") then make login item at end with properties {path:\"/Applications/$app.app\", hidden:true}" >/dev/null 2>&1 \
-      && ok "로그인 시 자동 실행: $app" || echo "  · $app 로그인 항목 등록 실패 (시스템 설정 → 일반 → 로그인 항목에서 추가)"
-  done
-  local f="$HOME/Library/Group Containers/group.com.docker/settings-store.json"
-  [[ -f "$f" ]] && python3 - "$f" <<'PY' && ok "Docker Desktop: 로그인 시 자동 시작 · 창 숨김"
-import json,sys
-p=sys.argv[1]; d=json.load(open(p)); d['AutoStart']=True; d['OpenUIOnStartupDisabled']=True; json.dump(d,open(p,'w'),indent=2)
-PY
+  if [[ -d "/Applications/Tailscale.app" ]]; then
+    osascript -e 'tell application "System Events" to if not (exists login item "Tailscale") then make login item at end with properties {path:"/Applications/Tailscale.app", hidden:true}' >/dev/null 2>&1 \
+      && ok "로그인 시 자동 실행: Tailscale" || echo "  · Tailscale 로그인 항목 등록 실패 (시스템 설정 → 일반 → 로그인 항목에서 추가)"
+  fi
 }
 
 case "${1:-status}" in
@@ -133,14 +129,10 @@ case "${1:-status}" in
     install_services
     install_watchdog
     login_items
-    if command -v docker >/dev/null && docker info >/dev/null 2>&1; then
-      docker update --restart unless-stopped coding-agent-qdrant >/dev/null 2>&1 && ok "Qdrant 자동 재시작 설정" || true
-    fi
-    echo "  · Docker Desktop: Settings → General → 'Start Docker Desktop when you sign in' 를 켜 두세요."
     echo "  · 터널 자동 실행: scripts/tunnel.sh service on"
     ;;
 
-  watchdog)   # 감시 서비스 + 로그인 항목만 (엔진·백엔드는 그대로)
+  watchdog)   # 감시 서비스 + 로그인 항목만 (서버는 그대로)
     install_watchdog
     login_items
     ;;
@@ -166,7 +158,7 @@ case "${1:-status}" in
   status)
     pmset -g | grep -qE "SleepDisabled\s+1" && ok "덮개 닫아도 잠들지 않음 (disablesleep 1)" || echo "  · 잠자기 방지 꺼짐 (덮개를 닫으면 잠듦)"
     pmset -g batt | grep -q "AC Power" && ok "전원 어댑터 연결" || bad "배터리 사용 중 — 서버 모드는 전원 연결 필요"
-    for l in com.localagent.engine com.localagent.backend com.localagent.watchdog com.localagent.cloudflared; do
+    for l in com.localagent.engine com.localagent.watchdog com.localagent.cloudflared; do
       launchctl print "gui/$UIDN/$l" >/dev/null 2>&1 && ok "$l (launchd)" || echo "  · $l 미등록"
     done
     fdesetup status 2>/dev/null | grep -q "On" && echo "  · FileVault 켜짐: 재부팅 후에는 직접 로그인해야 서비스가 시작됩니다."

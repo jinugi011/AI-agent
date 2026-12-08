@@ -1,24 +1,7 @@
 import { randomBytes } from 'crypto';
 import { hostname } from 'os';
 import { backend, timeouts } from './clients';
-import { ExecutionReport, WorkflowMode, workflowTask } from './workflow';
-
-export async function generateWorkflow(goal: string, project: string, mode: WorkflowMode, signal: AbortSignal, notice: (s: string) => void): Promise<string> {
-  const run = await backend.post('/api/langchain/runs', { goal, project, mode, review: true, retrieval: !!project });
-  notice('서버에서 LangChain으로 요구사항을 구성합니다…');
-  const deadline = Date.now() + 1800_000;
-  while (Date.now() < deadline) {
-    if (signal.aborted) throw new Error('중단됨 (서버의 명세 생성은 계속될 수 있습니다)');
-    const job = await backend.get(`/api/langchain/runs/${run.id}`);
-    if (job.status === 'error') throw new Error(job.error);
-    if (job.status === 'done') {
-      for (const warning of job.result.warnings ?? []) notice(warning);
-      return workflowTask(goal, job.result.output);
-    }
-    await new Promise((r) => setTimeout(r, 1500));
-  }
-  throw new Error('LangChain 응답 대기 시간이 초과되었습니다');
-}
+import { ExecutionReport, WorkflowMode } from './workflow';
 
 /** Session-scoped identity prevents another open project from claiming this IDE's task. */
 export class RemoteInbox {
@@ -79,7 +62,7 @@ export class RemoteInbox {
     if (this.disposed) return;
     if (!target) { this.requestStop(); await this.maintainActive(); return; }
     try {
-      await backend.post('/api/remote/work/agents', { id: this.id, key: this.key, ...target, label: `VS Code · ${hostname()}`, protocol_version: 2, capabilities: ['install-approval', 'project-create', 'auto-error-fix'] }, 5000);
+      await backend.post('/api/remote/work/agents', { id: this.id, key: this.key, ...target, label: `VS Code · ${hostname()}`, protocol_version: 2, capabilities: ['install-approval', 'auto-error-fix'] }, 5000);
     } catch { /* Still renew or stop the active execution when registration fails. */ }
     await this.maintainActive();
     try {

@@ -13,25 +13,6 @@ object Workflow {
         return (match?.groupValues?.get(1) ?: text).trim() to (match != null)
     }
 
-    fun generate(goal: String, project: String, harness: Boolean, cancelled: () -> Boolean, notice: (String) -> Unit): String {
-        val run = Clients.post("/api/langchain/runs", mapOf("goal" to goal, "project" to project,
-            "mode" to if (harness) "harness" else "implementation", "review" to true, "retrieval" to project.isNotBlank()))
-        notice("서버에서 LangChain으로 요구사항을 구성합니다…")
-        val deadline = System.currentTimeMillis() + 1800_000
-        while (System.currentTimeMillis() < deadline) {
-            if (cancelled()) error("중단됨 (서버의 명세 생성은 계속될 수 있습니다)")
-            val job = Clients.get("/api/langchain/runs/${run.get("id").asString}")
-            when (job.get("status").asString) {
-                "error" -> error(job.get("error").asString)
-                "done" -> {
-                    job.getAsJsonObject("result").getAsJsonArray("warnings")?.forEach { notice(it.asString) }
-                    return "사용자 요구사항:\n$goal\n\n아래 명세에 따라 현재 열린 프로젝트에서 구현하고 검증하세요.\n${job.getAsJsonObject("result").get("output").asString}"
-                }
-            }
-            Thread.sleep(1500)
-        }
-        error("LangChain 응답 대기 시간이 초과되었습니다")
-    }
     fun changePrompt(task: String, docsSection: String = ""): String =
         "[기존 코드 수정 모드] 아래 변경 명세와 영향 분석을 바탕으로 기존 코드를 최소 범위로 안전하게 수정하고 검증하세요.\n" +
             "- 수정 대상 파일과 영향 범위 파일은 반드시 READ/GREP 로 실제 코드를 확인한 뒤 EDIT 로 수정하세요.\n" +
@@ -171,7 +152,7 @@ class RemoteWorkInbox(
         runCatching { Clients.post("/api/remote/work/agents", mapOf("id" to id, "key" to key,
             "project" to RemoteIndex.projectName(root), "workspace" to root.toString(),
             "protocol_version" to 2,
-            "capabilities" to listOf("install-approval", "project-create", "auto-error-fix"),
+            "capabilities" to listOf("install-approval", "auto-error-fix"),
             "label" to "JetBrains · ${runCatching { InetAddress.getLocalHost().hostName }.getOrDefault("PC")}"), 5) }
         maintainActive()
         if (active != null || busy() || !receiving.compareAndSet(false, true)) return

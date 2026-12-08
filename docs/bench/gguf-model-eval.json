@@ -1,0 +1,78 @@
+[
+  {
+    "id": "repair-zero-division",
+    "passed": true,
+    "tests": true,
+    "changed": [
+      "metrics.py"
+    ],
+    "outside": [],
+    "missing": [],
+    "seconds": 2.5,
+    "completion_tokens": 62,
+    "tok_per_s": 37.3,
+    "log": "",
+    "reply_head": ""
+  },
+  {
+    "id": "change-screen-label",
+    "passed": true,
+    "tests": true,
+    "changed": [
+      "order_view.py"
+    ],
+    "outside": [],
+    "missing": [],
+    "seconds": 2.9,
+    "completion_tokens": 80,
+    "tok_per_s": 33.5,
+    "log": "",
+    "reply_head": ""
+  },
+  {
+    "id": "migrate-caller",
+    "passed": true,
+    "tests": true,
+    "changed": [
+      "pricing.py",
+      "receipt.py"
+    ],
+    "outside": [],
+    "missing": [],
+    "seconds": 4.6,
+    "completion_tokens": 149,
+    "tok_per_s": 37.2,
+    "log": "",
+    "reply_head": ""
+  },
+  {
+    "id": "prevent-repeat-restock",
+    "passed": true,
+    "tests": true,
+    "changed": [
+      "orders.py"
+    ],
+    "outside": [],
+    "missing": [],
+    "seconds": 3.5,
+    "completion_tokens": 109,
+    "tok_per_s": 37.4,
+    "log": "",
+    "reply_head": ""
+  },
+  {
+    "id": "validate-page-limit",
+    "passed": true,
+    "tests": true,
+    "changed": [
+      "pagination.py"
+    ],
+    "outside": [],
+    "missing": [],
+    "seconds": 1.8,
+    "completion_tokens": 98,
+    "tok_per_s": 74.2,
+    "log": "",
+    "reply_head": ""
+  }
+]

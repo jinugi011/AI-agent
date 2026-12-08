@@ -1,0 +1,19 @@
+{
+  "name": "React prop 을 지웠는데 사용처를 안 고침 (0.9.15) → 영향 범위가 실패로 남고 고치게 함",
+  "request": "UserCard 에서 showAvatar prop 지워줘",
+  "changeRequest": true,
+  "rules": [],
+  "files": ["src/UserCard.tsx", "src/pages/Profile.tsx"],
+  "ops": [
+    { "op": "after", "step": { "kind": "read", "paths": ["src/UserCard.tsx"], "key": "READ src/UserCard.tsx" }, "ok": true },
+    { "op": "before", "step": { "kind": "edit", "paths": ["src/UserCard.tsx"], "key": "EDIT UserCard 1" }, "expect": { "action": "run" } },
+    { "op": "after", "step": { "kind": "edit", "paths": ["src/UserCard.tsx"], "key": "EDIT UserCard 1" }, "ok": true, "existed": [true] },
+    { "op": "impact", "file": "src/UserCard.tsx", "usages": { "src/pages/Profile.tsx": ["showAvatar"] } },
+    { "op": "finish", "expect": { "kind": "feedback", "contains": ["사용처 미확인: src/pages/Profile.tsx", "showAvatar"] } },
+    { "op": "before", "step": { "kind": "edit", "paths": ["src/pages/Profile.tsx"], "key": "EDIT Profile 1" }, "expect": { "action": "block", "contains": "[먼저 READ]" } },
+    { "op": "after", "step": { "kind": "read", "paths": ["src/pages/Profile.tsx"], "key": "READ src/pages/Profile.tsx" }, "ok": true },
+    { "op": "before", "step": { "kind": "edit", "paths": ["src/pages/Profile.tsx"], "key": "EDIT Profile 1" }, "expect": { "action": "run" } },
+    { "op": "after", "step": { "kind": "edit", "paths": ["src/pages/Profile.tsx"], "key": "EDIT Profile 1" }, "ok": true, "existed": [true] },
+    { "op": "finish", "expect": { "kind": "done", "remaining": 0 } }
+  ]
+}

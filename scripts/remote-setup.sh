@@ -11,7 +11,7 @@
 # 1) SSH(원격 로그인) 켜기 — 관리자(root) 로그인 금지 · 이 계정만 허용
 #    비밀번호 로그인은 Tailscale 사설망(100.x)과 이 맥에서만, 그 밖(공유기 내부망 등)은 SSH 키로만
 # 2) 정전·강제 종료 후 전원이 돌아오면 자동으로 켜지기 (pmset autorestart)
-# 3) 잠자기 방지 + 엔진·백엔드·감시 서비스·로그인 항목(Tailscale·Docker) 등록 (server-mode.sh on)
+# 3) 잠자기 방지 + Yang 서버·감시 서비스·로그인 항목(Tailscale) 등록 (server-mode.sh on)
 # 4) 상태 확인
 set -euo pipefail
 SELF="$(readlink "$0" 2>/dev/null || echo "$0")"
@@ -20,7 +20,9 @@ ME="$(id -un)"
 CONF=/etc/ssh/sshd_config.d/000-yang-remote.conf
 ok()  { printf '  \033[32m✓\033[0m %s\n' "$*"; }
 bad() { printf '  \033[31m✗\033[0m %s\n' "$*"; }
-ts_name() { /usr/local/bin/tailscale status --json 2>/dev/null | python3 -c "import json,sys; print((json.load(sys.stdin).get('Self') or {}).get('DNSName','').rstrip('.'))" 2>/dev/null || true; }
+# JSON 값 하나 꺼내기 (macOS 기본 plutil, 키 경로는 점으로)
+jget() { plutil -extract "$1" raw -o - - 2>/dev/null; }
+ts_name() { local n; n="$(/usr/local/bin/tailscale status --json 2>/dev/null | jget Self.DNSName)" || true; echo "${n%.}"; }
 
 ssh_on() {
   echo "▶ SSH (원격 로그인)"
@@ -104,7 +106,7 @@ case "${1:-all}" in
      ('호스트 키가 다르다' 경고가 나오면: ssh-keygen -R $lan 후 다시)
   2) 로그인:     화면 공유로 vnc://$lan 접속 → 로그인 화면에서 비밀번호
                  (Windows 는 VNC 뷰어에 $lan 입력)
-  3) 2~3분 뒤 Tailscale·엔진·백엔드가 켜지면 평소 주소로 접속 · 웹 관리 페이지 '서버 관리 → 원격 접속'에서 상태 확인
+  3) 2~3분 뒤 Tailscale·Yang 서버가 켜지면 평소 주소로 접속 · 웹 관리 페이지 '서버 관리 → 원격 접속'에서 상태 확인
 
   주의
   - 이 맥은 지금 macOS $(sw_vers -productVersion) · $port 연결입니다.
@@ -115,7 +117,7 @@ TXT
     ;;
 
   autologin)
-    # 재부팅·정전 뒤 사람 없이 로그인 → 엔진·백엔드·Tailscale·Docker·감시 서비스가 모두 자동으로 뜨게 한다.
+    # 재부팅·정전 뒤 사람 없이 로그인 → Yang 서버·Tailscale·감시 서비스가 모두 자동으로 뜨게 한다.
     # FileVault 가 켜져 있으면 macOS 가 자동 로그인을 막으므로 먼저 끈다 (해제는 백그라운드로 진행 · 맥은 계속 사용 가능).
     st="$(fdesetup status 2>/dev/null)"
     if echo "$st" | grep -q "FileVault is On"; then

@@ -48,16 +48,6 @@ class DebugKitTest {
         assertEquals(0, Protocol.parseToolCalls("<<<READ>>>").size)
     }
 
-    @Test fun `IMAGE 블록 여러 줄 prompt`() {
-        val calls = Protocol.parseToolCalls("그림\n<<<IMAGE assets/slime.png\nprompt: cute green slime,\n  big eyes\nsize: 64x64\nref: search:pixel art\nIMAGE>>>\n<<<CHECK>>>")
-        assertEquals(2, calls.size)
-        val c = calls[0] as ToolCall.Image
-        assertEquals("assets/slime.png", c.path)
-        assertEquals("cute green slime, big eyes", c.fields["prompt"])
-        assertEquals("64x64", c.fields["size"])
-        assertEquals("search:pixel art", c.fields["ref"])
-    }
-
     @Test fun `DELETE MOVE MKDIR 파싱`() {
         val calls = Protocol.parseToolCalls("<<<DELETE assets/old.png>>>\n<<<MOVE src/a.js -> src/game/a.js>>>\n<<<MKDIR src/game>>>\n<<<DELETE>>>")
         assertEquals(listOf(ToolCall.Delete("assets/old.png"), ToolCall.Move("src/a.js", "src/game/a.js"), ToolCall.Mkdir("src/game")), calls)

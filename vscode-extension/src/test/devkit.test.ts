@@ -119,28 +119,7 @@ test('진행 상황 한 줄: 프롬프트 · 생각 · 답(쓰는 파일)', () =
   assert.ok(!pg.progressText(s, t0 + 53_000).includes('작성 중'));
 });
 
-import { RecoveryLedger, errorSignature, failureLine } from '../recovery';
 import * as cp from '../compress';
-
-test('막힘 대응: 같은 실패 2번째 → 원인·대안 · 3번째 → WEB · 4번째 → 보고 · 성공하면 해결', () => {
-  const L = new RecoveryLedger();
-  const fail = (n: number) => `[RUN flutter build ios] exit code 1\nError (Xcode): Undefined symbol: _sqlite3_open at line ${n}\n`;
-  assert.equal(L.observe('run', 'flutter build ios', fail(10), 1), '');
-  const p2 = L.observe('run', 'flutter build ios', fail(22), 2);
-  assert.ok(p2.includes('같은 실패 2번째') && p2.includes('원인 파악') && p2.includes('flutter clean'), p2);
-  assert.ok(L.observe('run', 'flutter build ios', fail(30), 3).includes('WEB 으로 검색'));
-  assert.ok(L.observe('run', 'flutter build ios', fail(40), 4).includes('멈추고 보고'));
-  assert.equal(L.unresolved().length, 1);
-  assert.equal(L.observe('run', 'flutter build ios', '[RUN flutter build ios] exit code 0\nBuilt', 5), '');
-  assert.equal(L.unresolved().length, 0);
-  assert.equal(errorSignature("Error at 'lib/a.dart' line 12"), errorSignature("Error at 'lib/b.dart' line 99"));
-  assert.equal(failureLine('run', '[RUN ls] exit code 0\nok'), null);
-  assert.ok(failureLine('test', '[TEST flutter test] ✗ 실패 — 통과 1 · 실패 1\n1) adds  (test/a_test.dart:7)\n   Expected: <7>'));
-  // 다른 명령의 실패는 따로 센다
-  const L2 = new RecoveryLedger();
-  L2.observe('run', 'npm run build', '[RUN npm run build] exit code 1\nerror TS2304', 1);
-  assert.equal(L2.observe('test', 'src/a.test.ts', '[TEST vitest] ✗ 실패 — 통과 0 · 실패 1\nboom', 2), '');
-});
 
 test('대화 압축: 예전 READ 지우기 · 요약으로 재구성', () => {
   const big = 'x\n'.repeat(400);
@@ -167,7 +146,7 @@ test('대화 압축: 예전 READ 지우기 · 요약으로 재구성', () => {
 });
 
 test('findRepetition: 같은 문장 반복을 끊고 코드 블록은 건드리지 않음', async () => {
-  const { findRepetition } = await import('../recovery');
+  const { findRepetition } = await import('../repetition');
   const unit = '(작업 계획)\nI need to check the actual provider types. Let me read the providers file.\n';
   const t = '파일을 확인합니다.\n' + unit.repeat(4);
   const cut = findRepetition(t);

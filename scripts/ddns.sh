@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# 공유기 포트포워딩 + DDNS(예: ipTIME ipdisk) 주소로 에이전트 백엔드(127.0.0.1:8010)를 HTTPS 로 공개
+# 공유기 포트포워딩 + DDNS(예: ipTIME ipdisk) 주소로 Yang 서버(yang-server 127.0.0.1:8010)를 HTTPS 로 공개
 #   Caddy 가 인증서(Let's Encrypt/ZeroSSL)를 자동으로 받고 갱신한다.
-#   원격 요청은 API 토큰이 반드시 필요 (backend/app/security.py) — 토큰은 scripts/tunnel.sh token 으로 확인.
+#   원격 요청은 API 토큰이 반드시 필요 (server/src/auth.rs) — 토큰은 scripts/tailscale.sh token 으로 확인.
 #
 #   ddns.sh on <도메인> [맥 포트]  켜기 (맥 포트 기본 8443 — 443 은 Tailscale serve 가 씀) · 로그인 시 자동 실행
 #   ddns.sh off                  끄기
@@ -11,7 +11,7 @@
 #   (인증서는 외부 443 으로 오는 TLS-ALPN 확인으로 받는다)
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-STATE="$ROOT/backend/data/agent_state"
+STATE="${AGENT_STATE_DIR:-$ROOT/data}"
 CADDYFILE="$STATE/Caddyfile"
 CADDY_DATA="$STATE/caddy"
 LABEL="com.localagent.caddy"

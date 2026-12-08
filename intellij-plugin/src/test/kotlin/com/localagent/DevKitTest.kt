@@ -93,19 +93,6 @@ class DevKitTest {
     }
 
     @Test
-    fun recoveryLadder() {
-        val l = RecoveryLedger()
-        fun fail(n: Int) = "[RUN flutter build ios] exit code 1\nError (Xcode): Undefined symbol: _sqlite3_open at line $n\n"
-        assertEquals("", l.observe("run", "flutter build ios", fail(10), 1))
-        assertTrue(l.observe("run", "flutter build ios", fail(22), 2).contains("원인 파악"))
-        assertTrue(l.observe("run", "flutter build ios", fail(30), 3).contains("WEB 으로 검색"))
-        assertTrue(l.observe("run", "flutter build ios", fail(40), 4).contains("멈추고 보고"))
-        assertEquals(1, l.unresolved().size)
-        l.observe("run", "flutter build ios", "[RUN flutter build ios] exit code 0\nBuilt", 5)
-        assertEquals(0, l.unresolved().size)
-    }
-
-    @Test
     fun compressStaleReads() {
         val big = "x\n".repeat(400)
         val h = mutableListOf(
@@ -128,9 +115,9 @@ class DevKitTest {
     fun repetitionCut() {
         val unit = "(작업 계획)\nI need to check the actual provider types. Let me read the providers file.\n"
         val t = "파일을 확인합니다.\n" + unit.repeat(4)
-        val cut = RecoveryLedger.findRepetition(t)
+        val cut = Repetition.find(t)
         assertEquals("파일을 확인합니다.\n" + unit.trimEnd(), t.substring(0, cut))
-        assertEquals(-1, RecoveryLedger.findRepetition("짧음.\n".repeat(4)))
-        assertEquals(-1, RecoveryLedger.findRepetition("<<<FILE a.txt\n" + "same long line of code goes here ok\n".repeat(5)))
+        assertEquals(-1, Repetition.find("짧음.\n".repeat(4)))
+        assertEquals(-1, Repetition.find("<<<FILE a.txt\n" + "same long line of code goes here ok\n".repeat(5)))
     }
 }

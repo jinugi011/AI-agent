@@ -28,7 +28,6 @@ class AgentWorkflowTest {
         assertEquals(false, AgentWorkflow.verificationOutcome("node --test", "[RUN node --test] exit code 0\n# tests 0"))
         assertEquals("test", AgentWorkflow.runVerificationKind("./gradlew :app:testDebugUnitTest"))
         assertEquals("build", AgentWorkflow.runVerificationKind("npm run build"))
-        assertFalse(AgentWorkflow.autoFixRequest("[새 프로젝트 생성]\nTypeError: 표시 화면 만들기"))
     }
 
     @Test fun verificationTracksCurrentFilesAndRetainsHistory() {
@@ -45,18 +44,5 @@ class AgentWorkflowTest {
         verification.changed("src/app.ts")
         assertEquals("not_run", verification.status)
         assertEquals(4, verification.history.size)
-    }
-
-    @Test fun projectCreationPreservesSelectionsAndRejectsUnsafeTargets() {
-        val prompt = ProjectCreation.prompt("my-app", "Spring Boot 서버", "Kotlin", "사용자 가입\n주문 조회", true)
-        assertTrue(prompt.contains("[새 프로젝트 생성]"))
-        assertTrue(prompt.contains("사용 언어: Kotlin"))
-        assertTrue(prompt.contains("my-app/"))
-        assertTrue(prompt.contains("사용자 가입\n주문 조회"))
-        listOf("../app", "a/b", "a; rm -rf", "").forEach { name ->
-            assertThrows(IllegalArgumentException::class.java) { ProjectCreation.prompt(name, "React 웹", "TypeScript", "기획", false) }
-        }
-        assertThrows(IllegalArgumentException::class.java) { ProjectCreation.prompt("app", "Flutter 앱", "Java", "기획", false) }
-        assertThrows(IllegalArgumentException::class.java) { ProjectCreation.prompt("app", "React 웹", "TypeScript", " ", false) }
     }
 }

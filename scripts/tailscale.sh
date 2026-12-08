@@ -7,13 +7,13 @@
 #   tailscale.sh token [--rotate]   API 토큰 보기/재발급 (외부 PC 플러그인에 입력)
 #   tailscale.sh status       상태 + 접속 주소 + 실제 접속/차단 확인 + 최근 원격 접속 기록
 #
-# 구조: 외부 PC(Tailscale) ─암호화 사설망─ 맥(Tailscale) → tailscale serve → 127.0.0.1:8010 (백엔드)
+# 구조: 외부 PC(Tailscale) ─암호화 사설망─ 맥(Tailscale) → tailscale serve → 127.0.0.1:8010 (yang-server)
 #       Funnel(공개 인터넷 노출)은 사용하지 않습니다. 같은 Tailscale 계정의 기기만 접근할 수 있고, API 토큰도 필요합니다.
 set -euo pipefail
 
 SELF="$(readlink "$0" 2>/dev/null || echo "$0")"
 ROOT="$(cd "$(dirname "$SELF")/.." && pwd)"
-STATE="$ROOT/backend/data/agent_state"
+STATE="${AGENT_STATE_DIR:-$ROOT/data}"
 API_PORT="${API_PORT:-8010}"
 HTTP_PORT="${TS_HTTP_PORT:-18010}"   # HTTPS 가 안 될 때 쓰는 사설망 HTTP 경로 (Tailscale 이 WireGuard 로 암호화)
 mkdir -p "$STATE"
@@ -47,25 +47,31 @@ tsc() {
   return $rc
 }
 
+# JSON 값 하나 꺼내기 (macOS 기본 plutil, 키 경로는 점으로: Self.DNSName · 0.id). 없으면 빈 출력 + 실패 코드
+jget() { local v; v="$(plutil -extract "$1" raw -o - - 2>/dev/null)" || return 1; printf '%s\n' "$v"; }
+
 token() {
-  (cd "$ROOT/backend" && .venv/bin/python -c "
-from app import security
-import sys
-print(security.rotate_token() if '--rotate' in sys.argv else security.get_token())" "$@")
+  if [[ "${1:-}" == "--rotate" ]]; then
+    curl -sf -X POST "http://127.0.0.1:$API_PORT/api/admin/tokens/default/rotate" | jget token
+    return
+  fi
+  if [[ -f "$STATE/remote_token" ]]; then
+    tr -d '\r\n' < "$STATE/remote_token"
+    echo
+  else
+    curl -sf "http://127.0.0.1:$API_PORT/api/admin/tokens/default" | jget token
+  fi
 }
 
 url() { # https://<맥이름>.<tailnet>.ts.net
-  tsc status --json 2>/dev/null | python3 -c "
-import json,sys
-d=json.load(sys.stdin); n=(d.get('Self') or {}).get('DNSName','').rstrip('.')
-print('https://'+n if n else '')"
+  local n; n="$(tsc status --json 2>/dev/null | jget Self.DNSName)"; n="${n%.}"
+  [[ -n "$n" ]] && echo "https://$n" || echo ""
 }
 
 owner_login() { # 이 맥에 로그인된 Tailscale 계정
-  tsc status --json 2>/dev/null | python3 -c "
-import json,sys
-d=json.load(sys.stdin); uid=str((d.get('Self') or {}).get('UserID',''))
-print(((d.get('User') or {}).get(uid) or {}).get('LoginName',''))" 2>/dev/null
+  local j uid; j="$(tsc status --json 2>/dev/null)"
+  uid="$(jget Self.UserID <<<"$j")" || return 0
+  jget "User.$uid.LoginName" <<<"$j" || true
 }
 
 allow_owner() { # 소유자 계정은 토큰 없이 접속 (관리 페이지 포함)
@@ -76,7 +82,7 @@ allow_owner() { # 소유자 계정은 토큰 없이 접속 (관리 페이지 포
   ok "토큰 없이 접속 허용 계정: $(grep -v '^#' "$f" | paste -sd, -)  (목록: $f)"
 }
 
-logged_in() { tsc status --json 2>/dev/null | python3 -c "import json,sys; sys.exit(0 if json.load(sys.stdin).get('BackendState')=='Running' else 1)" 2>/dev/null; }
+logged_in() { [[ "$(tsc status --json 2>/dev/null | jget BackendState)" == "Running" ]]; }
 
 case "${1:-status}" in
   install)
@@ -90,7 +96,7 @@ case "${1:-status}" in
   on)
     need_ts on
     logged_in || { bad "Tailscale 에 로그인되어 있지 않습니다 (메뉴 막대 아이콘 → Log in)"; exit 1; }
-    curl -s -m 3 "http://127.0.0.1:$API_PORT/api/health" >/dev/null || { bad "백엔드가 꺼져 있습니다: local-agent start (또는 scripts/server-mode.sh on)"; exit 1; }
+    curl -s -m 3 "http://127.0.0.1:$API_PORT/api/health" >/dev/null || { bad "서버가 꺼져 있습니다: local-agent start (또는 scripts/server-mode.sh on)"; exit 1; }
     # 공개 인터넷 노출(Funnel)은 반드시 끔
     tsc funnel --https=443 off >/dev/null 2>&1 || true
     TS_TIMEOUT=30 tsc serve --bg --http="$HTTP_PORT" "http://127.0.0.1:$API_PORT" >/dev/null 2>&1 || true
@@ -128,7 +134,7 @@ case "${1:-status}" in
     need_ts status
     logged_in && ok "Tailscale 연결됨 ($(tsc version | head -1))" || bad "Tailscale 로그인 필요 (메뉴 막대 아이콘 → Log in)"
     tsc funnel status 2>/dev/null | grep -qi "funnel on" && bad "Funnel 켜짐 — 공개 인터넷에 노출됨! ($TS funnel --https=443 off)" || ok "Funnel 꺼짐 (공개 인터넷 노출 없음)"
-    curl -s -m 3 "http://127.0.0.1:$API_PORT/api/health" >/dev/null && ok "백엔드 :$API_PORT" || bad "백엔드 꺼짐"
+    curl -s -m 3 "http://127.0.0.1:$API_PORT/api/health" >/dev/null && ok "서버 :$API_PORT" || bad "서버 꺼짐"
     U="$(url)"
     if [[ -n "$U" ]] && tsc serve status 2>/dev/null | grep -q "127.0.0.1:$API_PORT"; then
       T="$(token)"
@@ -140,7 +146,10 @@ case "${1:-status}" in
       c1=$(curl -s -o /dev/null -w '%{http_code}' -m 15 -H "Authorization: Bearer $T" "$U/api/health" || true)
       c2=$(curl -s -o /dev/null -w '%{http_code}' -m 15 "$U/api/health" || true)
       [[ "$c1" == 200 ]] && ok "토큰으로 접속 → 200" || bad "토큰으로 접속 실패 → $c1"
-      [[ "$c2" == 401 ]] && ok "토큰 없는 접속 차단 → 401" || bad "토큰 없는 접속이 차단되지 않음 → $c2"
+      if [[ "$c2" == 401 ]]; then ok "토큰 없는 접속 차단 → 401"
+      elif [[ "$c2" == 200 ]] && grep -qixF "$(owner_login)" "$STATE/tailscale_users.txt" 2>/dev/null; then
+        ok "토큰 없는 접속 → 200: 이 맥의 Tailscale 계정(본인)은 허용 목록이라 토큰 불필요 (다른 계정은 401)"
+      else bad "토큰 없는 접속이 차단되지 않음 → $c2"; fi
     else
       echo "  · 접속 경로 닫힘 ($0 on 으로 열기)"
     fi

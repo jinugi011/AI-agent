@@ -150,6 +150,9 @@ a { color: var(--vscode-textLink-foreground); }
 
 .turn-end { font-size: 11px; color: var(--muted); display: flex; gap: 8px; align-items: center; }
 .notice { font-size: 12px; padding: 6px 8px; border-radius: var(--radius); background: var(--vscode-editorWidget-background); }
+.notice.index-progress { display: flex; align-items: center; justify-content: space-between; gap: 8px; border-left: 2px solid var(--vscode-focusBorder); }
+.notice.index-progress .idx-text { flex: 1; min-width: 0; }
+.notice.index-progress .idx-skip { flex-shrink: 0; font-size: 11px; padding: 2px 8px; }
 .notice.warn { border-left: 2px solid var(--warn); }
 .notice.error { border-left: 2px solid var(--err); color: var(--err); }
 .welcome { color: var(--muted); font-size: 12px; }
@@ -251,13 +254,6 @@ body.dragging #composer { outline: 2px dashed var(--vscode-focusBorder); outline
   outline-offset: -1px;
 }
 /* Project creation form shared by VS Code and IntelliJ JCEF. */
-.project-wizard { margin: 8px 10px; padding: 9px 10px; border: 1px solid var(--vscode-panel-border, #3b4b65); border-radius: 8px; }
-.project-wizard summary { cursor: pointer; font-weight: 600; }
-.project-wizard[open] { max-height: 65vh; overflow-y: auto; flex-shrink: 0; }
-.project-wizard-form { display: grid; gap: 9px; margin-top: 12px; }
-.project-wizard-form label { display: grid; gap: 4px; }
-.project-wizard-form input, .project-wizard-form select, .project-wizard-form textarea { width: 100%; box-sizing: border-box; font: inherit; color: inherit; background: var(--vscode-input-background, #182336); border: 1px solid var(--vscode-input-border, #52627a); border-radius: 5px; padding: 7px; }
-.project-wizard-form small { opacity: .75; line-height: 1.5; }
 
 /* 예시 · 다듬기: 안내 문구는 버튼 위 한 줄 전체를 쓴다 (좁은 사이드바에서 세로로 찌그러지지 않게) */
 #composer .row .hint:not(:empty) { flex: 1 1 100%; order: -1; }

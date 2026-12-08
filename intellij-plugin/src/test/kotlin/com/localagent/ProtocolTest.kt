@@ -20,16 +20,16 @@ a = 2
 >>>>>>> REPLACE
 EDIT>>>
 <<<RUN npm test>>>
-<<<REMEMBER constraint language:python
+<<<RULE project
 pydantic v2 만 사용
-REMEMBER>>>
+RULE>>>
 <<<MODEL download 30b>>>"""
         val calls = Protocol.parseToolCalls(text)
-        assertEquals(listOf("read", "grep", "write", "edit", "run", "remember", "model"), calls.map { it.kind })
+        assertEquals(listOf("read", "grep", "write", "edit", "run", "rule", "model"), calls.map { it.kind })
         assertEquals(ToolCall.Read("src/app.py", 10, 20), calls[0])
         assertEquals(1, calls.count { it is ToolCall.Run })
         assertEquals(ToolCall.Edit("src/app.py", listOf(SearchReplace("a = 1", "a = 2"))), calls[3])
-        assertEquals(ToolCall.Remember("constraint", "language", "python", "pydantic v2 만 사용"), calls[5])
+        assertEquals(ToolCall.Rule("project", "pydantic v2 만 사용"), calls[5])
         assertEquals(ToolCall.Model("download", "30b"), calls[6])
     }
 

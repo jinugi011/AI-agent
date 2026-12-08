@@ -1,0 +1,60 @@
+[
+ {
+  "name": "내장 git clean 차단",
+  "rules": [],
+  "command": "git clean -fdx",
+  "blockedBy": "builtin-git-clean"
+ },
+ {
+  "name": "내장 — bash -c 로 감싸도 막는다",
+  "rules": [],
+  "command": "bash -c 'git  clean -fd'",
+  "blockedBy": "builtin-git-clean"
+ },
+ {
+  "name": "사용자 금지 명령",
+  "rules": [
+   {
+    "id": "r1",
+    "scope": "global",
+    "type": "forbid_command",
+    "match": "npm\\s+publish",
+    "why": "배포는 사람이"
+   }
+  ],
+  "command": "cd web && npm publish",
+  "blockedBy": "r1"
+ },
+ {
+  "name": "대소문자 무시",
+  "rules": [
+   {
+    "id": "r1",
+    "scope": "global",
+    "type": "forbid_command",
+    "match": "DROP\\s+TABLE"
+   }
+  ],
+  "command": "psql -c 'drop table users'",
+  "blockedBy": "r1"
+ },
+ {
+  "name": "상관없는 명령",
+  "rules": [
+   {
+    "id": "r1",
+    "scope": "global",
+    "type": "forbid_command",
+    "match": "npm\\s+publish"
+   }
+  ],
+  "command": "npm test",
+  "blockedBy": null
+ },
+ {
+  "name": "git clean -n (미리보기)도 막는다 — 사용자가 금지함",
+  "rules": [],
+  "command": "git clean -n",
+  "blockedBy": "builtin-git-clean"
+ }
+]

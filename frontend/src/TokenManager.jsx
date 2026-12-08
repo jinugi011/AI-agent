@@ -18,6 +18,7 @@ export default function TokenManager({ apiBase }) {
   const [shownDefault, setShownDefault] = useState('');
   const [error, setError] = useState('');
   const [copied, setCopied] = useState('');
+  const [mcpTab, setMcpTab] = useState('claude-code');
 
   const refresh = useCallback(async () => {
     try {
@@ -141,6 +142,77 @@ export default function TokenManager({ apiBase }) {
             </div>
           </div>
         ) : <p className="aw-empty">기본 토큰이 없습니다. 기기별 토큰을 발급해 쓰세요.</p>}
+      </section>
+
+      <section className="panel aw-card aw-wide">
+        <div className="panel-header">
+          <h3>MCP 서브 에이전트 설정</h3>
+          <span>Claude Code · Claude Desktop · Gemini CLI · ChatGPT</span>
+        </div>
+        <p className="tm-help">
+          다른 AI 에이전트가 이 맥의 로컬 모델(Qwen4)과 코드 색인을 MCP 도구(<code>search_code</code> · <code>code_task</code> · <code>ide_task</code>)로 호출할 수 있습니다.
+          {issued?.token || shownDefault ? ' 아래 문구에 현재 표시 중인 토큰을 자동으로 채웠습니다.' : ' 위에서 토큰을 발급하거나 기본 토큰 보기를 누르면 토큰이 자동으로 채워집니다.'}
+        </p>
+        {(() => {
+          const origin = (apiBase || window.location.origin).replace(/\/$/, '');
+          const mcpUrl = `${origin}/mcp`;
+          const tok = issued?.token || shownDefault || '<접속 토큰>';
+          const configs = {
+            'claude-code': {
+              label: 'Claude Code',
+              note: '터미널에서 한 번 실행해 Streamable HTTP 로 등록합니다.',
+              code: `claude mcp add --transport http yang ${mcpUrl} \\\n  --header "Authorization: Bearer ${tok}"`,
+            },
+            'claude-desktop': {
+              label: 'Claude Desktop',
+              note: '이 맥의 ~/Library/Application Support/Claude/claude_desktop_config.json 에 추가합니다 (stdio · 로컬 서버 :8010 연결).',
+              code: JSON.stringify({
+                mcpServers: {
+                  yang: {
+                    command: '/Users/jinugi/AI-agent/target/release/yang-server',
+                    args: ['mcp'],
+                  },
+                },
+              }, null, 2),
+            },
+            'gemini-cli': {
+              label: 'Gemini CLI',
+              note: '~/.gemini/settings.json 의 mcpServers 항목에 추가합니다.',
+              code: JSON.stringify({
+                mcpServers: {
+                  yang: {
+                    httpUrl: mcpUrl,
+                    headers: { Authorization: `Bearer ${tok}` },
+                  },
+                },
+              }, null, 2),
+            },
+            chatgpt: {
+              label: 'ChatGPT 커넥터',
+              note: '공개 HTTPS 주소(Tailscale Funnel 또는 Cloudflare 터널)가 필요합니다. 커넥터 설정에서 아래 URL 과 Bearer 토큰을 입력하세요.',
+              code: `URL: ${mcpUrl.replace(/^http:\/\//, 'https://')}\nHeader: Authorization: Bearer ${tok}`,
+            },
+          };
+          const cur = configs[mcpTab] || configs['claude-code'];
+          return (
+            <div className="tm-mcp">
+              <div className="tm-actions" style={{ marginBottom: 8, flexWrap: 'wrap', gap: 6 }}>
+                {Object.entries(configs).map(([k, v]) => (
+                  <button key={k} type="button" className={mcpTab === k ? '' : 'secondary'} onClick={() => setMcpTab(k)}>
+                    {v.label}
+                  </button>
+                ))}
+              </div>
+              <p className="tm-help" style={{ marginBottom: 6 }}>{cur.note}</p>
+              <pre style={{ margin: '0 0 8px', padding: 10, borderRadius: 6, overflowX: 'auto', fontSize: 12 }}><code>{cur.code}</code></pre>
+              <div className="tm-actions">
+                <button type="button" onClick={() => copy(cur.code, `mcp-${mcpTab}`)}>
+                  {copied === `mcp-${mcpTab}` ? '복사됨' : `${cur.label} 설정 복사`}
+                </button>
+              </div>
+            </div>
+          );
+        })()}
       </section>
     </div>
   );

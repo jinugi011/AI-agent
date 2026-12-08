@@ -1,0 +1,29 @@
+{
+  "short": {
+    "ttft_s": 0.44,
+    "total_s": 8.13,
+    "prompt_tokens": 69,
+    "prompt_s": 0.37,
+    "completion_tokens": 315,
+    "tok_per_s": 41.0,
+    "error": null
+  },
+  "long": {
+    "ttft_s": 20.45,
+    "total_s": 25.34,
+    "prompt_tokens": 12675,
+    "prompt_s": 20.33,
+    "completion_tokens": 258,
+    "tok_per_s": 52.8,
+    "error": null
+  },
+  "long-repeat": {
+    "ttft_s": 1.99,
+    "total_s": 7.74,
+    "prompt_tokens": 1024,
+    "prompt_s": 1.94,
+    "completion_tokens": 287,
+    "tok_per_s": 50.0,
+    "error": null
+  }
+}

@@ -1,6 +1,6 @@
 import type { VerificationKind, VerificationStatus } from './agentWorkflow';
 
-export type WorkflowMode = 'implementation' | 'harness' | 'change';
+export type WorkflowMode = 'implementation' | 'change';
 
 export interface FileChangeReport {
   path: string;
@@ -32,8 +32,6 @@ export interface ExecutionReport {
 
 export function workflowRequest(text: string): { goal: string; mode: WorkflowMode } {
   const trimmed = text.trim();
-  const harness = trimmed.match(/^(?:하네스|harness)(?:\s+|$)([\s\S]*)/i);
-  if (harness) return { goal: harness[1].trim(), mode: 'harness' };
   const change = trimmed.match(/^(?:수정|변경|change)(?:\s+|$)([\s\S]*)/i);
   if (change) return { goal: change[1].trim(), mode: 'change' };
   return { goal: trimmed, mode: 'implementation' };

@@ -1,0 +1,16 @@
+{
+  "name": "파일을 만들었다고 했는데 빈 파일 (0.9.6) → 디스크 내용을 확인해 실패 처리",
+  "request": "utils/date.ts 파일 만들어서 formatDate 함수 추가해줘",
+  "changeRequest": true,
+  "rules": [],
+  "files": [],
+  "ops": [
+    { "op": "before", "step": { "kind": "write", "paths": ["utils/date.ts"], "key": "FILE utils/date.ts 1" }, "expect": { "action": "run" } },
+    { "op": "after", "step": { "kind": "write", "paths": ["utils/date.ts"], "key": "FILE utils/date.ts 1" }, "ok": true, "existed": [false] },
+    { "op": "write", "file": "utils/date.ts", "intended": "export function formatDate(d: Date) { return d.toISOString(); }\n", "disk": "" },
+    { "op": "finish", "expect": { "kind": "feedback", "contains": ["저장 확인 실패: utils/date.ts", "비어 있습니다"] } },
+    { "op": "after", "step": { "kind": "write", "paths": ["utils/date.ts"], "key": "FILE utils/date.ts 2" }, "ok": true, "existed": [true] },
+    { "op": "write", "file": "utils/date.ts", "intended": "export function formatDate(d: Date) { return d.toISOString(); }\n", "disk": "export function formatDate(d: Date) { return d.toISOString(); }\r\n" },
+    { "op": "finish", "expect": { "kind": "done", "remaining": 0 } }
+  ]
+}

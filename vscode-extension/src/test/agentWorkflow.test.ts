@@ -87,15 +87,7 @@ test('잘린 FILE 블록과 마크다운으로만 보여 준 코드 감지', asy
   assert.deepEqual(markdownOnlyFiles('예시:\n```\na\n```'), []);
 });
 
-import { newProblems, cleanRefined, refineUserMessage, blindEditMessage } from '../agentWorkflow';
-
-test('정밀 모드: 요청 전부터 있던 오류는 빼고 새 오류만 (줄 번호 이동 무시)', () => {
-  const before = ['a.ts:10: Cannot find name x', 'b.java:3: missing ;'];
-  const after = ['a.ts:12: Cannot find name x', 'c.tsx:5: Property userName does not exist', 'b.java:3: missing ;'];
-  assert.deepEqual(newProblems(before, after), ['c.tsx:5: Property userName does not exist']);
-  assert.deepEqual(newProblems([], []), []);
-  assert.match(blindEditMessage('write', 'src/a.ts'), /READ/);
-});
+import { cleanRefined, refineUserMessage } from '../agentWorkflow';
 
 test('요청 다듬기: 군말·생각 태그 제거, 자료 포함', () => {
   assert.equal(cleanRefined('<think>음</think>정리했습니다.\n[목표] 알림 추가\n[대상] BIZALERT'), '[목표] 알림 추가\n[대상] BIZALERT');
@@ -104,7 +96,7 @@ test('요청 다듬기: 군말·생각 태그 제거, 자료 포함', () => {
   assert.match(msg, /gehs[\s\S]*BizAlert\.tsx[\s\S]*알림 넣어줘/);
 });
 
-test('pasted Flutter/Gradle build logs are not saved as rules, and error locations are found', async () => {
+test('error locations are found in pasted Flutter/Gradle build logs', async () => {
   const wf = await import('../agentWorkflow');
   const log = `Launching lib/main.dart on SM S911N in debug mode...
 WARNING: Your app uses the following plugins that apply Kotlin Gradle Plugin (KGP): firebase_core
@@ -112,7 +104,5 @@ Future versions of Flutter will fail to build. guide: https://docs.flutter.dev/r
 lib/features/main_dashboard/presentation/screens/main_dashboard_layout.dart:196:21: Error: The method '_DashboardCarousel' isn't defined
 * What went wrong:
 Execution failed for task ':app:compileFlutterBuildDebug'.`;
-  assert.equal(wf.detectFeedbackRule(log, 'gehs_mobile'), null);
-  assert.ok(wf.detectFeedbackRule('또 틀렸어 main.dart 건드리지 마', 'gehs_mobile'));
   assert.deepEqual(wf.errorLocations(log), ['lib/features/main_dashboard/presentation/screens/main_dashboard_layout.dart:196']);
 });

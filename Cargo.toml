@@ -1,0 +1,8 @@
+# Yang Coding 서버 (docs/REFACTOR-PLAN.md 3-1). 추론은 Homebrew llama-server 가 하고 server/ 가 감독한다.
+[workspace]
+resolver = "2"
+members = ["server"]
+
+[profile.release]
+opt-level = 3
+lto = "thin"

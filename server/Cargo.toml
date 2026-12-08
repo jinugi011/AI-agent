@@ -1,0 +1,37 @@
+[package]
+name = "yang-server"
+version = "0.1.0"
+edition = "2021"
+description = "Yang Coding server: llama-server supervisor + engine API + remote-access API"
+
+[dependencies]
+axum = "0.8"
+tokio = { version = "1", features = ["full"] }
+tokio-stream = "0.1"
+tower-http = { version = "0.6", features = ["cors", "decompression-gzip", "limit", "fs"] }
+tower = { version = "0.5", features = ["util"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+futures-util = "0.3"
+bytes = "1"
+regex = "1"
+sha2 = "0.10"
+subtle = "2"
+libc = "0.2"
+shlex = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+clap = { version = "4", features = ["derive", "env"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+blake3 = "1"
+rayon = "1"
+fancy-regex = "0.16"
+getrandom = "0.3"
+base64 = "0.22"
+similar = "2"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+
+[dev-dependencies]
+http-body-util = "0.1"

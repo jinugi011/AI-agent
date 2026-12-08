@@ -4,6 +4,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import com.localagent.harness.Impact
 
 class NativeCallTest {
     @Test
@@ -28,21 +29,17 @@ class NativeCallTest {
     }
 }
 
-class InternetToolParseTest {
+class RemovedToolParseTest {
     @Test
-    fun `인터넷·MCP 도구 파싱`() {
-        val text = "<<<WEB flutter riverpod 사용법>>>\n<<<WEB image: pixel art cat>>>\n<<<FETCH https://docs.flutter.dev/x>>>\n" +
+    fun `삭제된 도구(WEB·FETCH·DOWNLOAD·MCP·IMAGE·CONNECT)는 도구 호출로 해석하지 않는다`() {
+        val text = "<<<WEB flutter riverpod 사용법>>>\n<<<FETCH https://docs.flutter.dev/x>>>\n" +
             "<<<DOWNLOAD https://upload.wikimedia.org/a.png -> assets/cat.png>>>\n" +
-            "<<<MCP context7/query-docs\n{\"libraryId\": \"/rrousselgit/riverpod\", \"query\": \"provider\"}\nMCP>>>\n" +
-            "<<<MCP deepwiki/read_wiki_structure {\"repoName\": \"fastapi/fastapi\"}>>>"
-        val c = Protocol.parseToolCalls(text)
-        assertEquals(listOf("web", "web", "fetch", "download", "mcp", "mcp"), c.map { it.kind })
-        assertEquals(ToolCall.Web("pixel art cat", true), c[1])
-        assertEquals(ToolCall.Download("https://upload.wikimedia.org/a.png", "assets/cat.png"), c[3])
-        assertEquals("context7", (c[4] as ToolCall.Mcp).server)
-        assertTrue((c[4] as ToolCall.Mcp).args.contains("provider"))
-        assertTrue((c[5] as ToolCall.Mcp).args.contains("fastapi/fastapi"))
-        assertEquals("", Protocol.stripToolBlocks(text))
+            "<<<MCP context7/query-docs\n{\"query\": \"provider\"}\nMCP>>>\n<<<CONNECT ../other>>>\n" +
+            "<<<IMAGE assets/slime.png\nprompt: slime\nIMAGE>>>\n<<<READ lib/main.dart>>>"
+        assertEquals(listOf("read"), Protocol.parseToolCalls(text).map { it.kind })
+        val docs = Protocol.toolDocs()
+        listOf("<<<IMAGE", "<<<CONNECT", "<<<MCP", "<<<WEB", "<<<FETCH", "<<<DOWNLOAD").forEach { assertFalse(it, docs.contains(it)) }
+        assertTrue(docs.contains("<<<PLAY") && !Protocol.toolDocs(includePlay = false).contains("<<<PLAY"))
     }
 }
 
@@ -128,79 +125,9 @@ class RefineTest {
     }
 }
 
-class NoteFailureTest {
-    @org.junit.Test
-    fun summarizesDedupesAndCaps() {
-        val list = mutableListOf<String>()
-        org.junit.Assert.assertTrue(AgentWorkflow.noteFailure(list, "CHECK 오류", "[자동 검사] 오류 1개\nsrc/Page.jsx:12 onClose is not defined\n\n"))
-        org.junit.Assert.assertEquals("CHECK 오류: [자동 검사] 오류 1개 / src/Page.jsx:12 onClose is not defined", list[0])
-        org.junit.Assert.assertFalse(AgentWorkflow.noteFailure(list, "CHECK 오류", "[자동 검사] 오류 1개\nsrc/Page.jsx:12 onClose is not defined"))
-        org.junit.Assert.assertFalse(AgentWorkflow.noteFailure(list, "x", "   "))
-        repeat(20) { AgentWorkflow.noteFailure(list, "r", "e$it") }
-        org.junit.Assert.assertEquals(12, list.size)
-    }
-}
-
 class RunKitTest {
     @org.junit.Test
-    fun detectsServersReadyFailAndInterjection() {
-        for (c in listOf("cd backend && ./gradlew bootRun", "mvn spring-boot:run", "npm run dev", "uvicorn app.main:app --reload", "python manage.py runserver", "docker compose up", "java -jar build/libs/app.jar", "gradlew.bat bootRun"))
-            org.junit.Assert.assertTrue(c, RunKit.isLongRunning(c))
-        for (c in listOf("./gradlew build", "./gradlew test", "npm run build", "npm test", "npm install", "docker compose up -d", "npm run dev &"))
-            org.junit.Assert.assertFalse(c, RunKit.isLongRunning(c))
-        org.junit.Assert.assertEquals("ready", RunKit.serverState("Started ShopApplication in 4.512 seconds (process running for 5.1)"))
-        org.junit.Assert.assertEquals("failed", RunKit.serverState("APPLICATION FAILED TO START"))
-        org.junit.Assert.assertEquals("starting", RunKit.serverState("> Task :compileJava"))
-        org.junit.Assert.assertEquals("http://localhost:8080", RunKit.serverUrl("Tomcat started on port 8080 (http)"))
-        org.junit.Assert.assertTrue(RunKit.interjectionMessage(listOf("포트를 8081 로 바꿔"), "도구 실행 중").startsWith("[사용자 끼어들기 — 최우선] (도구 실행 중)\n포트를 8081 로 바꿔"))
-    }
-
-    @org.junit.Test
-    fun serverReturnsWhenReadyAndKeepsRunning() {
-        if (System.getProperty("os.name").lowercase().contains("win")) return
-        val dir = java.nio.file.Files.createTempDirectory("runkit")
-        val cmd = "node -e \"setTimeout(()=>console.log('Tomcat started on port 18998 (http)'),500); setInterval(()=>{},1000)\""
-        val t0 = System.currentTimeMillis()
-        val (ok, text) = RunKit.runServer(cmd, Shell.command(cmd), dir, { false }, {}, 20)
-        org.junit.Assert.assertTrue(text, ok && text.contains("서버 시작됨") && text.contains("http://localhost:18998"))
-        org.junit.Assert.assertTrue(System.currentTimeMillis() - t0 < 6000)
-        org.junit.Assert.assertEquals(1, RunKit.runningServers().size)
-        RunKit.stopAllServers()
-        var interrupted = false
-        Thread { Thread.sleep(700); interrupted = true }.start()
-        val (_, waiting) = RunKit.runServer("node -e \"setInterval(()=>console.log('compiling...'),200)\"", Shell.command("node -e \"setInterval(()=>console.log('compiling...'),200)\""), dir, { interrupted }, {}, 20)
-        org.junit.Assert.assertTrue(waiting.contains("기다림을 멈춤"))
-        RunKit.stopAllServers()
-    }
-}
-
-class BareCallTest {
-    @org.junit.Test
-    fun parsesBareReadLines() {
-        val calls = Protocol.parseToolCalls("\n\nREAD `frontend/src/styles/safety/PTW2011.ts`\nREAD `frontend/src/views/safety/PTW2010/component/Ptw2011StatusFlow.tsx`")
-        org.junit.Assert.assertEquals(listOf("frontend/src/styles/safety/PTW2011.ts", "frontend/src/views/safety/PTW2010/component/Ptw2011StatusFlow.tsx"), calls.map { (it as ToolCall.Read).path })
-        org.junit.Assert.assertEquals(1, Protocol.parseToolCalls("- GREP `barCard`").size)
-        org.junit.Assert.assertTrue(Protocol.parseToolCalls("READ the file first and then change it").isEmpty())
-        org.junit.Assert.assertEquals(listOf("a.ts"), Protocol.parseToolCalls("먼저 확인합니다\n<<<READ a.ts>>>\nREAD b.ts").map { (it as ToolCall.Read).path })
-    }
-}
-
-class StyleGuideTest {
-    @org.junit.Test
-    fun styleRequestsGetTracingGuide() {
-        org.junit.Assert.assertTrue(AgentWorkflow.guidance("Ptw2011StatusFlow 의 배경색상을 FFFFD2 로 변경해줘").contains("화면 스타일 변경"))
-        org.junit.Assert.assertEquals("", AgentWorkflow.guidance("이 색상은 어디서 정의돼?"))
-    }
-}
-
-class TargetConfirmTest {
-    @org.junit.Test
-    fun asksOnlyForFilesNotNamed() {
-        org.junit.Assert.assertTrue(AgentWorkflow.needsTargetConfirm("frontend/src/styles/safety/SCJ1040.ts", "PTW2011 의 배경색을 밑에 섹션이랑 같게 해줘"))
-        org.junit.Assert.assertFalse(AgentWorkflow.needsTargetConfirm("frontend/src/views/safety/PTW2010/component/Ptw2011StatusFlow.tsx", "ptw2011 상태바"))
-        org.junit.Assert.assertTrue(AgentWorkflow.needsTargetConfirm("frontend/src/styles/ehscommon/common-wizard.ts", "PTW2011 의 Progress Status 배경색"))
-        org.junit.Assert.assertFalse(AgentWorkflow.needsTargetConfirm("frontend/src/styles/ehscommon/common-wizard.ts", "common-wizard.ts 파일의 barCard 배경색"))
-        org.junit.Assert.assertFalse(AgentWorkflow.needsTargetConfirm("a/b/common-wizard.ts", "이거 파랑으로", "a/b/common-wizard.ts"))
+    fun longRunning() {
         org.junit.Assert.assertTrue(RunKit.isLongRunning("cd frontend && npm restart"))
     }
 }

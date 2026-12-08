@@ -1,0 +1,21 @@
+// gEHS_Mobile (Flutter) 검색 평가: 실제 기능별 자연어 요청 20문항
+{"q": "PTW 목록 카드 상단에 작업 허가서 번호 표시", "expect": ["ptw_list_screen.dart", "ptw_list_layout.dart", "ptw_list_partner_screen.dart"]}
+{"q": "작업허가서 현장 승인 모달에서 승인 버튼 색상 변경", "expect": ["onsite_approval_modal.dart"]}
+{"q": "작업허가서 작업 완료 모달에 서명 확인 문구 추가", "expect": ["workComplate_Modal.dart"]}
+{"q": "긴급 사고 발생 알림 다이얼로그 배경 스타일 수정", "expect": ["urgent_accident_alert_dialog.dart", "accident_alert_style.dart"]}
+{"q": "사고 등록 화면 태블릿 레이아웃 첨부파일 영역", "expect": ["accident_register_screen_tablet.dart", "accident_attachment_section.dart"]}
+{"q": "보호구 지급 관리 직원 지급 화면에서 수량 입력", "expect": ["ppe_employee_issue_screen.dart", "ppe_menu_screen.dart"]}
+{"q": "화학물질 바코드 스캔 화면 이동 모드 패널", "expect": ["scan_cemical_screen.dart", "chemical_move_mode.dart", "chemical_scan_panel.dart"]}
+{"q": "SDS 물질안전보건자료 PDF 뷰어 화면 유해성 다이얼로그", "expect": ["sds_pdf_screen.dart", "sds_hazard_info_dialog.dart"]}
+{"q": "아차사고 등록 폼 화면에 사진 첨부 기능", "expect": ["nearmiss_form_screen.dart", "nearmiss_list_screen.dart"]}
+{"q": "안전 교육 퀴즈 풀기 위젯과 서명 제출", "expect": ["train_quiz.dart", "train_sign.dart", "train_signature_submit_mixin.dart"]}
+{"q": "CAPA 시정조치 상세 화면에서 개선 결과 목록", "expect": ["capa_detail_screen.dart", "capa_result_list_screen.dart"]}
+{"q": "안전점검 설비 점검 체크리스트 탭 필터 패널", "expect": ["inspection_checklist_tab.dart", "inspection_fac_filter_Panel.dart", "inspectionfac_check_list.dart"]}
+{"q": "현장 작업 중지 긴급 대피 알림 배너", "expect": ["work_stop_alert.dart", "evacuate_alert.dart"]}
+{"q": "영상통화 수신 화면과 관리자 실시간 연결 버튼", "expect": ["incoming_call_screen.dart", "live_connect_button.dart", "video_call_screen.dart"]}
+{"q": "폐기물 반출 요청 폼과 기록 카드 스타일", "expect": ["waste_request_form.dart", "waste_record_card.dart", "waste_screen.dart"]}
+{"q": "출입 신청 화면과 경비원 QR 스캔 화면", "expect": ["access_request_screen.dart", "access_guard_scan_screen.dart", "access_scan_screen.dart"]}
+{"q": "오프라인 대기열 동기화 화면에서 재전송 처리", "expect": ["offline_queue_screen.dart", "queue_interceptor.dart"]}
+{"q": "비밀번호 변경 화면 모바일 레이아웃", "expect": ["change_password_screen_mobile.dart", "change_password_screen.dart"]}
+{"q": "메인 대시보드 무재해 카드와 퀵 메뉴 위젯", "expect": ["accident_free_card.dart", "dashboard_quick_menu.dart", "main_dashboard_layout.dart"]}
+{"q": "업무 알림 작성 화면과 채팅방 화면", "expect": ["bizalert_compose_screen.dart", "bizchat_room_screen.dart", "bizalert_screen.dart"]}

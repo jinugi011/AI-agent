@@ -82,11 +82,12 @@ class SwingChatView(private val send: (String) -> Unit) {
     private val sendLabel = "보내기"
     private val sendBtn = JButton(sendLabel)
     @Volatile private var busy = false
-    private val workMode = javax.swing.JComboBox(arrayOf("일반 코딩", "코드·프로젝트 질문", "자연어 하네스", "LangChain 구현", "LangChain 하네스", "오류 메시지 수정")).apply { toolTipText = "작업 방식" }
+    private val workMode = javax.swing.JComboBox(arrayOf("일반 코딩", "코드·프로젝트 질문", "오류 메시지 수정")).apply { toolTipText = "작업 방식" }
     private val stopBtn = JButton("중단").apply { isEnabled = false }
     private val assistants = HashMap<String, Pair<JEditorPane, StringBuilder>>()
     private val progressLine = HashMap<String, String>()
     private val tools = HashMap<String, JEditorPane>()
+    private val indexCards = HashMap<String, Pair<JEditorPane, JButton>>()
     private val gson = Clients.gson
     private val pendingAtts = mutableListOf<String>()
 
@@ -101,7 +102,6 @@ class SwingChatView(private val send: (String) -> Unit) {
                 add(JButton("하네스·방향성").apply { toolTipText = "현재 적용 중인 하네스 · 코딩 방향성 · 규칙 확인"; addActionListener { msg("getDirection") } })
                 add(JButton("첨부").apply { toolTipText = "이미지 · PDF · MD 파일 첨부"; addActionListener { msg("pickFiles") } })
                 add(JButton("새 대화").apply { addActionListener { msg("new") } })
-                add(JButton("새 프로젝트").apply { addActionListener { newProject() } })
                 add(stopBtn); add(sendBtn)
             }, BorderLayout.SOUTH)
         }
@@ -122,37 +122,6 @@ class SwingChatView(private val send: (String) -> Unit) {
 
     private fun msg(type: String, vararg kv: Pair<String, Any?>) = send(gson.toJson(mapOf("type" to type) + kv.toMap()))
 
-    private fun newProject() {
-        if (!sendBtn.isEnabled) return
-        val name = javax.swing.JTextField("my-project")
-        val type = javax.swing.JComboBox(ProjectCreation.types.keys.toTypedArray())
-        val language = javax.swing.JComboBox(ProjectCreation.types.values.first().toTypedArray())
-        val destination = javax.swing.JComboBox(arrayOf("현재 열린 빈 폴더", "프로젝트 이름으로 새 하위 폴더"))
-        val plan = JBTextArea(7, 36).apply { lineWrap = true; wrapStyleWord = true }
-        type.addActionListener {
-            language.removeAllItems()
-            ProjectCreation.types[type.selectedItem.toString()]?.forEach { language.addItem(it) }
-        }
-        val fields = JPanel().apply {
-            layout = javax.swing.BoxLayout(this, javax.swing.BoxLayout.Y_AXIS)
-            add(JLabel("프로젝트 이름")); add(name)
-            add(JLabel("프로젝트 유형")); add(type)
-            add(JLabel("사용 언어")); add(language)
-            add(JLabel("생성 위치")); add(destination)
-            add(JLabel("기획·필요한 기능")); add(JBScrollPane(plan))
-            add(JLabel("기존 파일은 먼저 확인하며 필요한 설치는 개별 승인받습니다."))
-        }
-        while (javax.swing.JOptionPane.showConfirmDialog(component, fields, "새 프로젝트 생성", javax.swing.JOptionPane.OK_CANCEL_OPTION, javax.swing.JOptionPane.PLAIN_MESSAGE) == javax.swing.JOptionPane.OK_OPTION) {
-            try {
-                val prompt = ProjectCreation.prompt(name.text.trim(), type.selectedItem.toString(), language.selectedItem.toString(), plan.text, destination.selectedIndex == 1)
-                msg("send", "text" to prompt, "attachments" to emptyList<String>())
-                return
-            } catch (e: IllegalArgumentException) {
-                javax.swing.JOptionPane.showMessageDialog(component, e.message, "입력 확인", javax.swing.JOptionPane.WARNING_MESSAGE)
-            }
-        }
-    }
-
     private fun submit() {
         val text = input.text.trim()
         if (busy) { // 작업 중: 끼어들기 (지금 단계를 끊고 최우선 지시로 반영)
@@ -163,7 +132,7 @@ class SwingChatView(private val send: (String) -> Unit) {
         }
         if (text.isEmpty() && pendingAtts.isEmpty()) return
         input.text = ""
-        val prefix = if (text.startsWith("/")) "" else listOf("", "/ask ", "/harness ", "/langchain ", "/langchain 하네스 ", "[오류 수정 요청]\n오류 메시지:\n")[workMode.selectedIndex]
+        val prefix = if (text.startsWith("/")) "" else listOf("", "/ask ", "[오류 수정 요청]\n오류 메시지:\n")[workMode.selectedIndex]
         msg("send", "text" to prefix + text.ifEmpty { "첨부한 파일을 분석해서 무엇을 만들 수 있는지 정리해 주세요." }, "attachments" to pendingAtts.toList())
         pendingAtts.clear()
     }
@@ -229,6 +198,33 @@ class SwingChatView(private val send: (String) -> Unit) {
                 val color = when (s("level")) { "error" -> "#d32f2f"; "warn" -> "#ef6c00"; else -> "gray" }
                 add(html("<div style='border-left:3px solid $color;padding-left:6px'>${md(s("text"))}</div>"))
             }
+            "index-progress" -> {
+                val id = s("id").ifBlank { "idx" }
+                val active = m["active"] == true
+                val pair = indexCards.getOrPut(id) {
+                    val pane = html(esc(s("text")))
+                    val btn = JButton("색인 없이 시작").apply {
+                        addActionListener {
+                            isEnabled = false
+                            text = "건너뛰는 중…"
+                            msg("skipIndex")
+                        }
+                    }
+                    val card = object : JPanel(BorderLayout(6, 0)) {
+                        override fun getMaximumSize(): Dimension = Dimension(Int.MAX_VALUE, preferredSize.height)
+                    }.apply {
+                        border = JBUI.Borders.compound(JBUI.Borders.customLine(JBColor.BLUE, 1), JBUI.Borders.empty(4, 6))
+                        alignmentX = 0f
+                        add(pane, BorderLayout.CENTER)
+                        add(btn, BorderLayout.EAST)
+                    }
+                    add(card)
+                    pane to btn
+                }
+                pair.first.text = wrap(esc(s("text")))
+                pair.second.isVisible = active
+                scrollDown()
+            }
             "busy" -> {
                 val b = m["busy"] == true
                 busy = b
@@ -237,7 +233,7 @@ class SwingChatView(private val send: (String) -> Unit) {
                 sendBtn.toolTipText = if (b) "지금 하던 일(모델 응답·실행 중인 명령)을 끊고 이 지시를 최우선으로 반영한 뒤 이어서 진행" else null
             }
             "directionData" -> showDirectionModal(m["data"] as? Map<*, *>)
-            "cleared" -> { list.removeAll(); assistants.clear(); tools.clear(); list.revalidate(); list.repaint() }
+            "cleared" -> { list.removeAll(); assistants.clear(); tools.clear(); indexCards.clear(); list.revalidate(); list.repaint() }
         }
     }
 
@@ -252,22 +248,15 @@ class SwingChatView(private val send: (String) -> Unit) {
         sb.append("<p><b>작업 모드:</b> ${esc(mode)} · <b>상태:</b> ${if (running) "실행 중 ($step/${maxSteps}단계)" else "대기 중"}</p>")
         data["repoInfo"]?.toString()?.takeIf { it.isNotBlank() }?.let { sb.append("<p><b>프로젝트:</b> <code>${esc(it)}</code></p>") }
         data["goal"]?.toString()?.takeIf { it.isNotBlank() }?.let { sb.append("<p><b>현재 목표:</b><br>${esc(it).replace("\n", "<br>")}</p>") }
-        val harnesses = data["harnesses"] as? List<*> ?: emptyList<Any>()
-        sb.append("<h4>프로젝트 하네스 (${harnesses.size}개)</h4>")
-        if (harnesses.isEmpty()) {
-            sb.append("<p style='color:gray'>활성 하네스 체크리스트가 없습니다. 일반 코딩 방향성(확인 → 최소 수정 → 영향 추적 → 자동 검사)과 프로젝트 규칙을 따릅니다.</p>")
-        } else {
-            for (h in harnesses) {
-                val hm = h as? Map<*, *> ?: continue
-                sb.append("<p><b>${esc(hm["title"]?.toString() ?: "")}</b> (${hm["done"]}/${hm["total"]}, ${hm["percent"]}%)<br><small>${esc(hm["path"]?.toString() ?: "")}</small></p>")
-            }
-        }
+        sb.append("<h4>하네스</h4><p>① 찾기 → ② 수정(금지 명령·보호 파일·범위 확인) → ③ 검증(새로 생긴 오류만) → ④ 완료(최대 3번) · 검증 ${if (data["verify"] == false) "꺼짐" else "켜짐"}" +
+            ((data["checkRound"] as? Number)?.toInt()?.takeIf { it > 0 }?.let { " · 검사 $it/3회째" } ?: "") + "</p>")
+        (data["pendingImpact"] as? List<*>)?.takeIf { it.isNotEmpty() }?.let { sb.append("<p><b>사용처 미확인:</b> ${esc(it.joinToString(", "))}</p>") }
         data["architecture"]?.toString()?.takeIf { it.isNotBlank() }?.let {
             sb.append("<h4>아키텍처 · 코딩 규칙</h4><pre>${esc(it.take(3000))}</pre>")
         }
-        data["preferences"]?.toString()?.takeIf { it.isNotBlank() }?.let {
-            sb.append("<h4>사용자 선호 · 제약</h4><pre>${esc(it.take(1500))}</pre>")
-        }
+        sb.append("<h4>규칙 (/rule 로 추가 · /rules 목록)</h4>")
+        data["rules"]?.toString()?.takeIf { it.isNotBlank() }?.let { sb.append("<pre>${esc(it.take(1500))}</pre>") }
+            ?: sb.append("<p style='color:gray'>등록된 규칙이 없습니다 (기본: git clean 금지).</p>")
         val pane = html(sb.toString())
         val dlg = javax.swing.JDialog(SwingUtilities.getWindowAncestor(component), "현재 하네스 · 코딩 방향성", java.awt.Dialog.ModalityType.MODELESS)
         dlg.contentPane.add(JBScrollPane(pane).apply { preferredSize = Dimension(JBUI.scale(520), JBUI.scale(480)) })
@@ -277,7 +266,7 @@ class SwingChatView(private val send: (String) -> Unit) {
     }
 
     private fun approvalCard(reqId: String, kind: String, title: String, detail: String): JComponent {
-        val head = when (kind) { "danger" -> "⚠️ 되돌릴 수 없는 명령 — 정말 실행할까요?"; "target" -> "🎯 수정 대상 확인 — 요청과 관련된 파일이 맞나요?"; "install" -> "패키지·프로그램 설치 승인 (이 PC 전체)"; "deps" -> "📦 프로젝트 의존성 받기 승인 (이 프로젝트 안에만)"; "run" -> "명령 실행 승인"; "files" -> "파일·폴더 삭제/이동 승인"; "index" -> "프로젝트 분석·임베딩 승인"; else -> "파일 수정 승인" }
+        val head = when (kind) { "danger" -> "⚠️ 되돌릴 수 없는 명령 — 정말 실행할까요?"; "target" -> "🎯 수정 대상 확인 — 요청과 관련된 파일이 맞나요?"; "protect" -> "🔒 보호된 파일 수정 — 규칙으로 보호한 파일입니다"; "rule" -> "📏 규칙 저장 — 이 규칙을 저장할까요?"; "install" -> "패키지·프로그램 설치 승인 (이 PC 전체)"; "deps" -> "📦 프로젝트 의존성 받기 승인 (이 프로젝트 안에만)"; "run" -> "명령 실행 승인"; "files" -> "파일·폴더 삭제/이동 승인"; "index" -> "프로젝트 분석·임베딩 승인"; else -> "파일 수정 승인" }
         val card = object : JPanel(BorderLayout()) {
             override fun getMaximumSize(): Dimension = Dimension(Int.MAX_VALUE, preferredSize.height)
         }.apply {
@@ -295,7 +284,7 @@ class SwingChatView(private val send: (String) -> Unit) {
                 buttons.revalidate()
             }
         }
-        buttons.add(answer("allow", "허용")); if (kind != "install" && kind != "danger") buttons.add(answer("always", if (kind == "target" || kind == "deps") "이번 요청에선 묻지 않기" else "항상 허용")); buttons.add(answer("deny", "거부"))
+        buttons.add(answer("allow", "허용")); if (kind !in setOf("install", "danger", "protect", "rule")) buttons.add(answer("always", if (kind == "target" || kind == "deps") "이번 요청에선 묻지 않기" else "항상 허용")); buttons.add(answer("deny", "거부"))
         card.add(buttons, BorderLayout.SOUTH)
         return card
     }

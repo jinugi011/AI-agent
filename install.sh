@@ -11,13 +11,10 @@
 #    --dir <경로>        설치 위치 (기본: ~/AI-agent, 레포 안에서 실행하면 그 레포)
 #    --repo <URL>        git 레포 주소 (기본: https://github.com/jinugi011/AI-agent.git)
 #    --branch <이름>     브랜치 (기본: main)
-#    --model <키>        auto | 30b | 14b | 7b | none   (기본: auto = 메모리에 맞게 선택)
-#    --imagegen <값>     auto | yes | no  그림 생성 Z-Image-Turbo 4bit(~5.9GB, Apple Silicon) + 배경 제거 (기본: auto = 메모리 32GB 이상)
-#    --flux              FLUX.1-schnell 4bit(~9.6GB)도 받기 (IMAGEGEN_FAMILY=flux 로 전환 가능)
-#    --vision <값>       auto | yes | no  이미지 분석용 비전 모델(Qwen2.5-VL 7B, ~5.5GB) (기본: auto = 메모리 24GB 이상이면 받음)
+#    --model <키>        auto | qwen4 | none   (기본: auto = qwen4, 메모리 32GB 미만이면 경고)
+#                        Qwen4-35B-A3B GGUF UD-Q4_K_XL + 비전(mmproj) + n-gram 표(engram Q8_0), 약 56GB
 #    --skip-vscode       VS Code 확장 설치 생략
 #    --skip-intellij     IntelliJ 플러그인 설치 생략
-#    --skip-docker       Qdrant(Docker) 생략 → 벡터 DB 는 메모리 모드(재시작 시 초기화)
 #    -y, --yes           모든 질문에 '예'
 #
 #  여러 번 실행해도 안전합니다 (이미 설치된 단계는 건너뜀).
@@ -28,12 +25,8 @@ REPO_URL="https://github.com/jinugi011/AI-agent.git"
 BRANCH="main"
 INSTALL_DIR=""
 MODEL="auto"
-VISION="auto"
-IMAGEGEN="auto"
-FLUX=0
 SKIP_VSCODE=0
 SKIP_INTELLIJ=0
-SKIP_DOCKER=0
 ASSUME_YES=0
 
 while [[ $# -gt 0 ]]; do
@@ -42,14 +35,12 @@ while [[ $# -gt 0 ]]; do
     --repo) REPO_URL="$2"; shift 2 ;;
     --branch) BRANCH="$2"; shift 2 ;;
     --model) MODEL="$2"; shift 2 ;;
-    --vision) VISION="$2"; shift 2 ;;
-    --imagegen) IMAGEGEN="$2"; shift 2 ;;
-    --flux) FLUX=1; shift ;;
+    --vision|--imagegen) shift 2 ;;      # 예전 옵션 (비전은 모델에 포함, 이미지 생성은 삭제됨)
     --skip-vscode) SKIP_VSCODE=1; shift ;;
     --skip-intellij) SKIP_INTELLIJ=1; shift ;;
-    --skip-docker) SKIP_DOCKER=1; shift ;;
+    --skip-docker) shift ;;              # 예전 옵션 (Qdrant 삭제됨)
     -y|--yes) ASSUME_YES=1; shift ;;
-    -h|--help) sed -n '2,24p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,22p' "$0"; exit 0 ;;
     *) echo "알 수 없는 옵션: $1 (--help 참고)"; exit 1 ;;
   esac
 done
@@ -80,7 +71,7 @@ step "환경 확인"
 ARCH="$(uname -m)"
 MEM_GB=$(( $(sysctl -n hw.memsize) / 1024 / 1024 / 1024 ))
 ok "macOS $(sw_vers -productVersion) · $ARCH · 메모리 ${MEM_GB}GB"
-[[ "$ARCH" == "arm64" ]] || warn "Intel Mac 은 GPU 가속이 없어 매우 느립니다. 7B 모델을 권장합니다."
+[[ "$ARCH" == "arm64" ]] || warn "Intel Mac 은 GPU 가속이 없어 매우 느립니다 (Apple Silicon 권장)."
 FREE_GB=$(df -g "$HOME" | awk 'NR==2{print $4}')
 ok "디스크 여유 ${FREE_GB}GB"
 
@@ -105,22 +96,19 @@ ok "Homebrew $(brew --version | head -1 | awk '{print $2}')"
 
 NEED=()
 command -v git >/dev/null || NEED+=(git)
-brew list python@3.13 >/dev/null 2>&1 || NEED+=(python@3.13)
 command -v node >/dev/null || NEED+=(node)
 command -v cargo >/dev/null || NEED+=(rust)
-command -v cmake >/dev/null || NEED+=(cmake)
+command -v llama-server >/dev/null || NEED+=(llama.cpp)  # yang-server 가 자식 프로세스로 띄운다
 if (( ${#NEED[@]} )); then
   echo "  설치: ${NEED[*]}"
   brew install "${NEED[@]}"
 fi
-PY="$(brew --prefix python@3.13)/bin/python3.13"
-[[ -x "$PY" ]] || die "python3.13 을 찾을 수 없습니다: $PY"
-ok "git · python3.13 · node $(node --version) · $(cargo --version | awk '{print $1, $2}') · cmake"
+ok "git · node $(node --version) · $(cargo --version | awk '{print $1, $2}') · llama-server"
 
 # ---- 2. 레포 받기 ----------------------------------------------------------------
 step "에이전트 소스"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || echo "")"
-if [[ -z "$INSTALL_DIR" && -n "$SCRIPT_DIR" && -f "$SCRIPT_DIR/backend/app/main.py" ]]; then
+if [[ -z "$INSTALL_DIR" && -n "$SCRIPT_DIR" && -f "$SCRIPT_DIR/server/Cargo.toml" ]]; then
   INSTALL_DIR="$SCRIPT_DIR"   # 레포 안에서 실행한 경우
 fi
 INSTALL_DIR="${INSTALL_DIR:-$HOME/AI-agent}"
@@ -138,134 +126,57 @@ else
 fi
 cd "$INSTALL_DIR"
 
-# ---- 3. 백엔드 (Python) -----------------------------------------------------------
-step "백엔드 (FastAPI · 임베딩 · 벡터 DB 클라이언트)"
-if [[ ! -x backend/.venv/bin/python ]]; then
-  "$PY" -m venv backend/.venv
+# ---- 3. Rust 서버 (yang-server) ---------------------------------------------------
+step "Rust 서버 빌드 (API · n-gram 색인 · MCP · llama-server 감독)"
+cargo build --release --quiet -p yang-server || die "서버 빌드 실패"
+ok "target/release/yang-server"
+STATE="${AGENT_STATE_DIR:-$INSTALL_DIR/data}"
+mkdir -p "$STATE"
+# 예전 위치(backend/data/agent_state)에 상태가 있으면 옮긴다 (원격 프로젝트·토큰·색인·규칙)
+if [[ -d backend/data/agent_state && ! -e "$STATE/agent.env" && -z "$(ls -A "$STATE" 2>/dev/null)" ]]; then
+  rmdir "$STATE" && mv backend/data/agent_state "$STATE" && ok "상태 폴더 이전: backend/data/agent_state → ${STATE#$INSTALL_DIR/}"
 fi
-backend/.venv/bin/pip install --quiet --upgrade pip
-REQ=backend/requirements.lock.txt; [[ -f $REQ ]] || REQ=backend/requirements.txt
-echo "  패키지 설치 중 ($REQ, 처음엔 수 분 걸림)…"
-backend/.venv/bin/pip install --quiet -r "$REQ"
-ok "Python 패키지"
-echo "  임베딩 모델 미리 받기…"
-backend/.venv/bin/python -c "from sentence_transformers import SentenceTransformer; SentenceTransformer('sentence-transformers/all-MiniLM-L6-v2')" >/dev/null 2>&1 \
-  && ok "임베딩 모델 (all-MiniLM-L6-v2)" || warn "임베딩 모델 다운로드 실패 — 첫 사용 때 다시 시도됩니다."
 
-# ---- 4. Rust 추론 엔진 --------------------------------------------------------------
-step "Rust 추론 엔진 빌드 (llama.cpp + Metal, 처음엔 수 분)"
-(cd engine && cargo build --release --quiet) || die "엔진 빌드 실패"
-ok "engine/target/release/agent-engine"
-
-# ---- 5. 코딩 모델 -------------------------------------------------------------------
+# ---- 4. 코딩 모델 (Qwen4-35B-A3B GGUF · 비전 포함) ------------------------------------------
 step "코딩 모델"
-if [[ "$MODEL" == "auto" ]]; then
-  if (( MEM_GB >= 32 )); then MODEL=30b; elif (( MEM_GB >= 16 )); then MODEL=14b; else MODEL=7b; fi
-  echo "  메모리 ${MEM_GB}GB → ${MODEL} 모델 선택"
-fi
+[[ "$MODEL" == "auto" ]] && MODEL=qwen4
+M_REPO="unsloth/Qwen4-35B-A3B-GGUF"
+M_DIR="models/Qwen4-35B-A3B-GGUF"
+M_PATH="$INSTALL_DIR/$M_DIR/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"
 case "$MODEL" in
-  30b) M_REPO="unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF"; M_FILE="Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf"; M_GB=19 ;;
-  14b) M_REPO="bartowski/Qwen2.5-Coder-14B-Instruct-GGUF"; M_FILE="Qwen2.5-Coder-14B-Instruct-Q5_K_M.gguf"; M_GB=11 ;;
-  7b)  M_REPO="bartowski/Qwen2.5-Coder-7B-Instruct-GGUF";  M_FILE="Qwen2.5-Coder-7B-Instruct-Q5_K_M.gguf";  M_GB=6 ;;
-  none) M_FILE="" ;;
-  *) die "--model 은 auto|30b|14b|7b|none 중 하나여야 합니다" ;;
-esac
-if [[ -n "$M_FILE" ]]; then
-  mkdir -p models
-  if [[ -f "models/$M_FILE" ]]; then
-    ok "이미 있음: models/$M_FILE"
-  else
-    (( FREE_GB > M_GB + 5 )) || die "디스크 공간 부족: ${M_GB}GB 모델에 여유 $((M_GB + 5))GB 이상 필요 (현재 ${FREE_GB}GB)"
-    echo "  다운로드: $M_REPO/$M_FILE (~${M_GB}GB, 중단돼도 다시 실행하면 이어받음)"
-    backend/.venv/bin/hf download "$M_REPO" "$M_FILE" --local-dir models || die "모델 다운로드 실패 — 다시 실행하면 이어받습니다."
-    ok "models/$M_FILE"
-  fi
-else
-  warn "모델을 받지 않았습니다. 나중에 채팅에서 \"30B 모델 받아줘\" 또는 ./install.sh --model 30b"
-fi
-
-# ---- 5-1. 비전 모델 (첨부 이미지·스캔 PDF 분석) -------------------------------------------
-# 엔진이 models/ 의 *-VL-*.gguf + mmproj*.gguf 를 자동으로 찾아 첫 이미지 요청 때 띄우고, 분석이 끝나면 내린다.
-step "비전 모델 (이미지 분석)"
-if [[ "$VISION" == "auto" ]]; then
-  if (( MEM_GB >= 24 )); then VISION=yes; else VISION=no; echo "  메모리 ${MEM_GB}GB → 비전 모델 생략 (--vision yes 로 강제 설치 가능)"; fi
-fi
-case "$VISION" in
-  yes)
-    V_REPO="ggml-org/Qwen2.5-VL-7B-Instruct-GGUF"
-    mkdir -p models
-    for V_FILE in "mmproj-Qwen2.5-VL-7B-Instruct-Q8_0.gguf" "Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf"; do
-      if [[ -f "models/$V_FILE" ]]; then ok "이미 있음: models/$V_FILE"; continue; fi
-      (( FREE_GB > 10 )) || die "디스크 공간 부족: 비전 모델에 여유 10GB 이상 필요 (현재 ${FREE_GB}GB)"
-      echo "  다운로드: $V_REPO/$V_FILE"
-      backend/.venv/bin/hf download "$V_REPO" "$V_FILE" --local-dir models || die "비전 모델 다운로드 실패 — 다시 실행하면 이어받습니다."
-      ok "models/$V_FILE"
-    done ;;
-  no) warn "비전 모델 없음 — 이미지·스캔 PDF 첨부는 분석되지 않습니다 (MD·텍스트 PDF 는 가능). 나중에: ./install.sh --vision yes" ;;
-  *) die "--vision 은 auto|yes|no 중 하나여야 합니다" ;;
-esac
-
-# ---- 5-2. 이미지 생성 (FLUX.1-schnell 4bit · Apache-2.0) ------------------------------------
-# 프로젝트용 그림을 다운로드하지 않고 생성. 생성할 때만 작업 프로세스가 뜨고, 그동안 엔진이 코딩 모델을 잠시 내린다.
-step "이미지 생성 (FLUX.1-schnell)"
-if [[ "$IMAGEGEN" == "auto" ]]; then
-  if [[ "$(uname -m)" == "arm64" ]] && (( MEM_GB >= 32 )); then IMAGEGEN=yes; else IMAGEGEN=no; echo "  메모리 ${MEM_GB}GB / $(uname -m) → 이미지 생성 생략 (--imagegen yes 로 강제 설치)"; fi
-fi
-case "$IMAGEGEN" in
-  yes)
-    [[ "$(uname -m)" == "arm64" ]] || die "이미지 생성(MLX)은 Apple Silicon 맥에서만 동작합니다"
-    if [[ ! -x imagegen/.venv/bin/python ]]; then "$PY" -m venv imagegen/.venv || die "imagegen 가상환경 생성 실패"; fi
-    imagegen/.venv/bin/pip install -q --upgrade pip && imagegen/.venv/bin/pip install -q -r imagegen/requirements.txt || die "이미지 생성 패키지 설치 실패"
-    ok "mflux · rembg 설치"
-    # 기본: Z-Image-Turbo (지시를 더 잘 따름 · 비교 시험 결과). FLUX 는 --flux 로 추가
-    if [[ -d models/z-image-turbo-q4/transformer ]]; then ok "이미 있음: models/z-image-turbo-q4"
+  qwen4)
+    (( MEM_GB >= 32 )) || warn "메모리 ${MEM_GB}GB — Qwen4-35B-A3B 는 32GB 이상을 권장합니다 (부족하면 agent.env 에서 ENGINE_CTX 를 줄이세요)."
+    if [[ -f "$M_PATH" && -f "$M_DIR/mmproj-F16.gguf" ]] && ls "$M_DIR"/engram/*engram-Q8_0.gguf_file >/dev/null 2>&1; then
+      ok "이미 있음: $M_DIR"
     else
-      (( FREE_GB > 10 )) || die "디스크 공간 부족: 이미지 모델에 여유 10GB 이상 필요 (현재 ${FREE_GB}GB)"
-      echo "  다운로드: mflux-community/z-image-turbo-mflux-q4 (~5.9GB, Apache-2.0)"
-      backend/.venv/bin/hf download mflux-community/z-image-turbo-mflux-q4 --local-dir models/z-image-turbo-q4 || die "이미지 모델 다운로드 실패 — 다시 실행하면 이어받습니다."
-      ok "models/z-image-turbo-q4"
+      (( FREE_GB > 62 )) || die "디스크 공간 부족: 모델(~56GB)에 여유 62GB 이상 필요 (현재 ${FREE_GB}GB)"
+      if ! command -v hf >/dev/null 2>&1; then
+        brew install huggingface-cli >/dev/null 2>&1 || true
+      fi
+      command -v hf >/dev/null 2>&1 || die "hf 명령(Hugging Face CLI)을 설치하지 못했습니다: brew install huggingface-cli"
+      echo "  다운로드: $M_REPO (UD-Q4_K_XL · mmproj-F16 · engram Q8_0, ~56GB, 중단돼도 다시 실행하면 이어받음)"
+      hf download "$M_REPO" --include "UD-Q4_K_XL/*" "mmproj-F16.gguf" "engram/*Q8_0*" "engram/README.md" --local-dir "$M_DIR" \
+        || die "모델 다운로드 실패 — 다시 실행하면 이어받습니다."
+      ok "$M_DIR"
     fi
-    if [[ $FLUX == 1 && ! -d models/flux-schnell-4bit/transformer ]]; then
-      echo "  다운로드: dhairyashil/FLUX.1-schnell-mflux-4bit (~9.6GB, Apache-2.0)"
-      backend/.venv/bin/hf download dhairyashil/FLUX.1-schnell-mflux-4bit --local-dir models/flux-schnell-4bit || warn "FLUX 다운로드 실패 (Z-Image 로 계속 사용)"
-    fi
-    # 배경 제거 모델(~180MB)을 미리 받아 첫 사용 때 기다리지 않게
-    imagegen/.venv/bin/python -c "from rembg import new_session; new_session('isnet-general-use')" >/dev/null 2>&1 && ok "배경 제거 모델 준비" || warn "배경 제거 모델을 미리 받지 못함 (첫 사용 때 자동으로 받음)" ;;
-  no) warn "이미지 생성 없음 — IMAGE 도구는 가공(크기·자르기 등)도 쓸 수 없습니다. 나중에: ./install.sh --imagegen yes" ;;
-  *) die "--imagegen 은 auto|yes|no 중 하나여야 합니다" ;;
+    # 서버 설정에 모델 경로가 없으면 기록
+    if ! grep -q '^ENGINE_MODEL_PATH=' "$STATE/agent.env" 2>/dev/null; then
+      {
+        [[ -f "$STATE/agent.env" ]] || echo "# Yang Coding 서버 설정 (scripts/service.sh · local-agent 가 읽음, 바꾼 뒤 재시작)"
+        echo "ENGINE_MODEL_PATH=\"$M_PATH\""
+      } >> "$STATE/agent.env"
+      ok "${STATE#$INSTALL_DIR/}/agent.env 에 모델 경로 기록"
+    fi ;;
+  none) warn "모델을 받지 않았습니다. 나중에: ./install.sh --model qwen4" ;;
+  *) die "--model 은 auto|qwen4|none 중 하나여야 합니다" ;;
 esac
 
-# ---- 6. 벡터 DB (Qdrant) ------------------------------------------------------------
-step "벡터 DB (Qdrant)"
-if [[ $SKIP_DOCKER == 1 ]]; then
-  warn "Qdrant 생략 — 벡터 DB 는 메모리 모드로 동작합니다 (백엔드 재시작 시 색인 초기화)."
-else
-  if ! command -v docker >/dev/null 2>&1; then
-    if ask "Docker 가 없습니다. Docker Desktop 을 설치할까요? (회사 규모에 따라 유료 라이선스 대상)"; then
-      brew install --cask docker
-    fi
-  fi
-  if command -v docker >/dev/null 2>&1; then
-    if ! docker info >/dev/null 2>&1; then
-      echo "  Docker 실행 중…"
-      open -a Docker || true
-      for _ in $(seq 1 60); do docker info >/dev/null 2>&1 && break; sleep 2; done
-    fi
-    if docker info >/dev/null 2>&1; then
-      docker compose -f docker-compose.vector.yml up -d qdrant >/dev/null && ok "Qdrant (localhost:6333)"
-    else
-      warn "Docker 가 실행되지 않았습니다. Docker 를 켠 뒤: docker compose -f docker-compose.vector.yml up -d qdrant"
-    fi
-  else
-    warn "Docker 없음 — 벡터 DB 는 메모리 모드로 동작합니다 (재시작 시 색인 초기화)."
-  fi
-fi
+# ---- 5. 웹 관리 화면 (yang-server 가 frontend/dist 를 :8010 에서 제공) ----------------------------
+step "웹 관리 화면"
+(cd frontend && npm ci --silent --no-audit --no-fund >/dev/null 2>&1 && npm run build --silent >/dev/null 2>&1) \
+  && ok "frontend/dist" || warn "웹 관리 화면 빌드 실패 (웹 화면만 영향): cd frontend && npm ci && npm run build"
 
-# ---- 7. 웹 대시보드 (선택) -------------------------------------------------------------
-step "웹 대시보드 의존성"
-(cd frontend && npm ci --silent --no-audit --no-fund >/dev/null 2>&1) && ok "frontend" || warn "frontend npm 설치 실패 (웹 화면만 영향)"
-
-# ---- 8. VS Code 확장 ----------------------------------------------------------------
+# ---- 6. VS Code 확장 ----------------------------------------------------------------
 step "VS Code 확장"
 CODE_BIN="$(command -v code || true)"
 [[ -z "$CODE_BIN" && -x "/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code" ]] && CODE_BIN="/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code"
@@ -283,7 +194,7 @@ else
   ) && ok "VS Code 확장 설치 (VS Code 에서 Developer: Reload Window)" || warn "VS Code 확장 설치 실패 — 로그 확인"
 fi
 
-# ---- 9. IntelliJ 플러그인 -------------------------------------------------------------
+# ---- 7. IntelliJ 플러그인 -------------------------------------------------------------
 step "IntelliJ 플러그인"
 IDE_APP=""
 for app in "/Applications/IntelliJ IDEA.app" "/Applications/IntelliJ IDEA Ultimate.app" "/Applications/IntelliJ IDEA CE.app" \
@@ -321,12 +232,12 @@ else
   fi
 fi
 
-# ---- 10. 설치 위치 기록 (IDE 플러그인이 자동으로 찾음) ------------------------------------
+# ---- 8. 설치 위치 기록 (IDE 플러그인이 자동으로 찾음) ------------------------------------
 step "설정 기록"
 cat > "$CONFIG_DIR/config.json" <<EOF
 {
   "agentRoot": "$INSTALL_DIR",
-  "model": "${M_FILE:-}",
+  "model": "$( [[ "$MODEL" == qwen4 ]] && echo "$M_PATH" )",
   "installedAt": "$(date '+%Y-%m-%dT%H:%M:%S')"
 }
 EOF
@@ -344,20 +255,21 @@ if [[ ":$PATH:" != *":$HOME/.local/bin:"* ]] && ! grep -q '.local/bin' "$HOME/.z
   fi
 fi
 
-# ---- 11. 확인 ------------------------------------------------------------------------
+# ---- 9. 확인 ------------------------------------------------------------------------
 step "설치 확인"
-(cd backend && .venv/bin/python -c "import app.main" >/dev/null 2>&1) && ok "백엔드 로드" || warn "백엔드 로드 실패 — cd backend && .venv/bin/python -c 'import app.main'"
-[[ -x engine/target/release/agent-engine ]] && ok "엔진 바이너리" || warn "엔진 바이너리 없음"
+[[ -x target/release/yang-server ]] && ok "서버 바이너리" || warn "서버 바이너리 없음"
+command -v llama-server >/dev/null && ok "llama-server $(llama-server --version 2>&1 | grep -m1 -oE 'version: [0-9]+' || true)" || warn "llama-server 없음: brew install llama.cpp"
 
 echo
 echo "================================================================"
 echo " 설치 완료: $INSTALL_DIR"
 echo "================================================================"
 echo " 시작하기"
-echo "  1) local-agent start        # Qdrant + 엔진 + 백엔드 실행 (새 터미널에서)"
+echo "  1) local-agent start        # yang-server + llama-server 실행 (상시 실행: scripts/server-mode.sh on)"
 echo "  2) VS Code: Cmd+Shift+P → 'Yang Coding: 채팅 열기' (오른쪽 사이드바)"
 echo "     IntelliJ: 재시작 후 오른쪽 사이드바 'Yang Coding'"
-echo "  3) 프로젝트 폴더를 열고 자연어로 요청"
+echo "  3) 프로젝트 폴더를 열면 n-gram 색인을 만든 뒤 자연어로 요청"
+echo "  4) (선택) Claude Code 등의 서브 에이전트: claude mcp add --transport http yang http://127.0.0.1:8010/mcp"
 echo
 echo " 매뉴얼: $INSTALL_DIR/docs/MANUAL.md   설치 로그: $LOG"
 if (( ${#WARNINGS[@]} )); then

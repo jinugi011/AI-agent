@@ -83,30 +83,6 @@ test('parseToolCalls: CHECK / PLAY (인자 없이도)', () => {
   assert.equal(parseToolCalls('<<<READ>>>').length, 0); // 인자 필요한 도구는 빈 인자 무시
 });
 
-test('parseToolCalls: IMAGE 블록 (여러 줄 prompt · 본문 안 태그 무시)', () => {
-  const calls = parseToolCalls(`그림을 만듭니다.
-<<<IMAGE assets/slime.png
-prompt: cute green slime monster,
-  big eyes, game sprite
-size: 64x64
-transparent: yes
-pixel: 32
-ref: search:pixel art monster
-ops: flip-x; tint #ff8800 0.3
-IMAGE>>>
-<<<CHECK>>>`);
-  assert.equal(calls.length, 2);
-  const c = calls[0];
-  assert.ok(c.kind === 'image');
-  if (c.kind === 'image') {
-    assert.equal(c.path, 'assets/slime.png');
-    assert.equal(c.fields.prompt, 'cute green slime monster, big eyes, game sprite');
-    assert.equal(c.fields.size, '64x64');
-    assert.equal(c.fields.ref, 'search:pixel art monster');
-    assert.equal(c.fields.ops, 'flip-x; tint #ff8800 0.3');
-  }
-});
-
 test('parseToolCalls: DELETE · MOVE · MKDIR (Windows 경로 포함)', () => {
   const calls = parseToolCalls('<<<DELETE assets/old.png>>>\n<<<MOVE src/a.js -> src/game/a.js>>>\n<<<MOVE "img\\\\x.png" → "img\\\\y.png">>>\n<<<MKDIR src/game>>>\n<<<DELETE>>>');
   assert.deepEqual(calls, [

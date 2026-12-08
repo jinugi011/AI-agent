@@ -185,22 +185,6 @@ object DebugKit {
         return files.any { it == base || it.endsWith("/$base") }
     }
 
-    val IMAGE_DOC = """<<<IMAGE 저장경로.png
-prompt: 영어로 '무엇을' 그릴지 구체적으로 (대상·자세·방향·특징·색 등). 화풍은 프로젝트 아트 컨셉이 자동으로 붙음
-kind: character                    종류: character|enemy|item|icon|tile|background|ui|effect|portrait (종류별 구도·투명 배경·기본 크기 자동)
-size: 64x64                        최종 크기 (비우면 아트 컨셉의 종류별 크기)
-transparent: yes                   배경 제거 (비우면 종류에 따라 자동)
-verify: no                         생성 후 비전 모델이 컨셉과 대조해 낮으면 한 번 다시 그림 (기본 켬, 끄면 빠름)
-pixel: 32                          픽셀아트로 변환 (가로 32칸, colors: 16 으로 색 수 제한)
-ref: assets/concept.png            참고 이미지의 '스타일'을 따라 그림 (프로젝트 파일 | attachment:첨부이름 | search:무료 이미지 검색어)
-strength: 0.4                      참고 이미지를 밑그림으로도 쓰는 정도 0~0.9 (기본 0 = 스타일만)
-from: assets/old.png               기존 이미지를 고쳐 그리기 (prompt 와 함께) 또는 가공만 (prompt 없이)
-join: a.png, b.png, c.png          여러 이미지를 스프라이트 시트로 합치기 (cols: 3)
-ops: flip-x; rotate 90; tint #ff8800 0.3; crop x,y,w,h; resize WxH; remove-bg; trim; pixelate 32; grayscale; sheet-split 4x1
-overwrite: yes                     같은 경로에 그림이 이미 있으면 기본은 다시 만들지 않음 (새로 그릴 때만 yes)
-IMAGE>>>                           프로젝트용 그림을 맥의 이미지 모델(FLUX)로 생성·가공해 저장. 한 장에 15~40초.
-                                   sheet-split 은 경로_0.png, 경로_1.png … 로 저장. 웹 참고 이미지는 CC0·퍼블릭 도메인만 쓰고 ASSET_CREDITS.md 에 기록."""
-
     val DEBUG_RULES = """## 디버깅 원칙 (오류가 있거나 동작이 이상할 때)
 - 추측으로 고치지 않는다. 먼저 PLAY(게임·앱 실행) 또는 RUN(테스트)으로 재현해 실제 오류·로그·화면을 본다.
 - 오류 메시지와 스택 트레이스의 파일:줄을 READ 로 열어 원인 코드를 확인한 뒤 고친다.
@@ -318,7 +302,7 @@ object DebugRunner {
 
     // ---- CHECK ----------------------------------------------------------------------------
     /** IntelliJ 가 이미 분석한 오류·경고 (에디터에 열린 파일 기준 → 변경 파일을 열고 분석을 잠깐 기다린다) */
-    private fun ideProblems(project: Project, root: Path, rels: List<String>): List<Problem> {
+    internal fun ideProblems(project: Project, root: Path, rels: List<String>): List<Problem> {
         val vfs = rels.mapNotNull { LocalFileSystem.getInstance().refreshAndFindFileByNioFile(root.resolve(it))?.let { vf -> it to vf } }
         if (vfs.isEmpty()) return emptyList()
         ApplicationManager.getApplication().invokeAndWait {
@@ -1107,7 +1091,7 @@ object DevRunner {
             val sum = if (dart) DevKit.parseDartJson(r.out, root.toString()) else DevKit.parseTestText(p.kind, r.out, r.code)
             if (dart) { if (!sum.parsed) sum.ok = r.code == 0 else if (r.code != 0 && sum.failed.isEmpty()) sum.ok = false }
             if (sum.passed == 0 && AgentWorkflow.emptyTestRun(r.out)) sum.ok = false
-            val tail = BuildCheck.failureTail(r.out.lines().filter { !it.trim().startsWith("{") }.joinToString("\n"), 12)
+            val tail = com.localagent.harness.Checks.failureTail(r.out.lines().filter { !it.trim().startsWith("{") }.joinToString("\n"), 12)
             var text = DevKit.formatTestSummary(p.label, sum, tail) + " (${(System.currentTimeMillis() - t0) / 1000}초)"
             if (!sum.ok) text += DevKit.installFailureHint(tail)
             out += text

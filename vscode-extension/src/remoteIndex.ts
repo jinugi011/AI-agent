@@ -60,6 +60,98 @@ export function remoteProjectName(root: vscode.Uri): string {
   return path.basename(root.fsPath);
 }
 
+export interface IndexStatus {
+  state: 'ready' | 'indexing' | 'missing' | 'stale' | 'error' | string;
+  phase?: string;
+  done?: number;
+  total?: number;
+  files?: number;
+  chunks?: number;
+  registered?: boolean;
+  error?: string | null;
+}
+
+export async function fetchIndexStatus(project: string): Promise<IndexStatus | null> {
+  try {
+    return await backend.get(`/api/index/status?project=${encodeURIComponent(project)}`, 5000);
+  } catch {
+    return null;
+  }
+}
+
+export function formatIndexProgress(st: IndexStatus | null, elapsedSec = 0): string {
+  if (!st || st.state === 'missing' || st.state === 'stale') {
+    return `🔎 프로젝트 색인 준비 중… (${elapsedSec}초)`;
+  }
+  if (st.state === 'indexing') {
+    const done = Number(st.done ?? 0);
+    const total = Number(st.total ?? 0);
+    if (total > 0) return `🔎 프로젝트 색인 중 ${done.toLocaleString()}/${total.toLocaleString()} 파일 (n-gram)`;
+    const phase = st.phase === 'queued' ? '대기 중' : st.phase === 'tokenize' ? '토큰화' : '업로드/준비';
+    return `🔎 프로젝트 색인 중 (${phase} · ${elapsedSec}초)`;
+  }
+  if (st.state === 'ready') {
+    const n = Number(st.files ?? 0);
+    return n > 0 ? `✅ 프로젝트 색인 완료 (${n.toLocaleString()}개 파일)` : '✅ 프로젝트 색인 완료';
+  }
+  return `⚠️ 색인 오류: ${st.error || '알 수 없음'} (색인 없이 진행)`;
+}
+
+/** 색인이 끝날 때까지 1초마다 /api/index/status 로 진행률을 묻는다. 사용자가 '색인 없이 시작'을 누르면 즉시 반환. */
+export async function waitForIndexReady(
+  project: string,
+  opts: {
+    onProgress: (text: string, active: boolean) => void;
+    isSkipped: () => boolean;
+    signal?: AbortSignal;
+    log?: AgentLog;
+    pollMs?: number;
+    maxWaitMs?: number;
+    fetchStatus?: (p: string) => Promise<IndexStatus | null>;
+  },
+): Promise<'ready' | 'skipped' | 'error' | 'cancelled'> {
+  const pollMs = opts.pollMs ?? 1000;
+  const maxWaitMs = opts.maxWaitMs ?? 300_000;
+  const fetchStatus = opts.fetchStatus ?? fetchIndexStatus;
+  const t0 = Date.now();
+  while (Date.now() - t0 < maxWaitMs) {
+    if (opts.signal?.aborted) {
+      opts.onProgress('색인 대기를 중단했습니다.', false);
+      return 'cancelled';
+    }
+    if (opts.isSkipped()) {
+      opts.onProgress('⏭️ 색인 없이 시작함 (백그라운드에서 색인 계속 진행)', false);
+      opts.log?.line(`[원격 색인] ${project}: 사용자가 '색인 없이 시작' 선택`, 'info');
+      return 'skipped';
+    }
+    const st = await fetchStatus(project);
+    const sec = Math.max(0, Math.round((Date.now() - t0) / 1000));
+    if (st?.state === 'ready') {
+      opts.onProgress(formatIndexProgress(st, sec), false);
+      opts.log?.line(`[원격 색인] ${project}: 완료 (${st.files ?? 0}개 파일 · ${sec}s)`, 'info');
+      return 'ready';
+    }
+    if (st?.state === 'error' || st?.error) {
+      opts.onProgress(formatIndexProgress({ ...st, state: 'error' }, sec), false);
+      return 'error';
+    }
+    opts.onProgress(formatIndexProgress(st, sec), true);
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, pollMs);
+      const check = setInterval(() => {
+        if (opts.isSkipped() || opts.signal?.aborted) {
+          clearTimeout(timer);
+          clearInterval(check);
+          resolve();
+        }
+      }, 100);
+      setTimeout(() => clearInterval(check), pollMs + 20);
+    });
+  }
+  opts.onProgress('⏱️ 색인 대기 시간 초과 — 백그라운드에서 계속 진행하며 먼저 시작합니다.', false);
+  return 'skipped';
+}
+
 export async function ensureRemoteIndex(root: vscode.Uri, log: AgentLog, force = false, arch: 'auto' | 'force' | 'off' = 'auto', name = ''): Promise<void> {
   const project = name || remoteProjectName(root);
   const last = indexedAt.get(project) ?? 0;

@@ -4,34 +4,28 @@ import * as path from 'path';
 import * as vscode from 'vscode';
 import { AgentEvent, AgentLog, AgentSession, Attachment, EditorContext } from './agent';
 import { backend, engine, isRemote, lastBackendError, serverUrl, getDefaultServer, refreshServerTimeouts, timeouts } from './clients';
-import { listFiles } from './debugRunner';
 import { analyzeProject, ensureRemoteIndex, remoteProjectName } from './remoteIndex';
-import { checklistProgress, detectTestCommand, harnessFromRequestPrompt, harnessName, harnessPrompt, HARNESS_DIR, isChecklist } from './harnesskit';
-import { describeCall, lineDiffStats, parseToolCalls, ToolCall } from './protocol';
+import { describeCall, lineDiffStats, ToolCall } from './protocol';
 import { debugPrompt, parsePlay } from './debugkit';
-import * as art from './art';
-import { generateWorkflow, RemoteInbox } from './remoteWork';
+import { RemoteInbox } from './remoteWork';
 import { buildUnifiedDiff, changeTaskPrompt, ExecutionReport, FileChangeReport, workflowRequest, WorkflowMode } from './workflow';
-import { Checkpoint, deleteLocalRule, executeTool, loadLocalRules, OriginalContentProvider, readText, saveLocalRule } from './tools';
-import { LocalRule, mergePreferencesText } from './agentWorkflow';
+import { Checkpoint, executeTool, OriginalContentProvider, readText } from './tools';
+import { proposeRule } from './harness/ruleflow';
+import { Rule, ruleSummary } from './harness/rules';
 
 const HELP = `**사용법** — 자연어로 요청하면 됩니다. 예:
 - "장바구니에 쿠폰 할인 기능 추가하고 테스트 돌려줘"
 - "이 함수 왜 느린지 봐줘" (에디터에서 코드 선택 후)
-- "앞으로 Python 은 ruff 규칙, 줄 길이 100 으로 해줘" → 선호로 영구 저장
-- "30B 모델 다운로드해줘" / "엔진 시작해줘" / "모델 상태"
+- \`/rule git push --force 는 쓰지 마\` → 규칙 초안을 보여 주고, 승인하면 이 프로젝트 규칙으로 저장 (\`/rule global …\` 모든 프로젝트)
+- "엔진 시작해줘" / "모델 상태"
 
 **슬래시 명령**
 - \`/new\` 새 대화 · \`/stop\` 중단 · \`/undo\` 마지막 턴의 파일 변경 되돌리기
-- \`/model\` 모델 목록 · \`/model 코딩\` 평소 코딩 (Qwen4-35B-A3B) · \`/model 고품질\` 고품질 코딩 (Qwen3.8-27B · 느림)
-- \`/remember <style|preference|constraint> <global|language:x|profile:x|project> 내용\`
-- \`/task 요구사항\` → 하네스(테스트 우선) 자동 구현 · \`/connect 경로|URL\` · \`/reindex\`
+- \`/model\` 엔진 상태 · \`/model start\` · \`/model stop\` (모델은 Qwen4-35B-A3B 하나)
+- \`/rules\` 규칙 목록 · \`/rule 내용\` 규칙 추가 · \`/rule delete r1234abcd\` 삭제 · \`/reindex\` 서버 색인 다시 만들기
 
 **프로젝트 분석 · 같은 스타일로 코딩**
-- \`/langchain 원하는 기능\` 서버 LangChain으로 명세 생성 → 이 PC에서 구현 · \`/langchain 하네스 목표와 완료 조건\` 테스트 우선 구현
-- 입력창 작업 방식에서 **자연어 하네스**를 선택하면 문서 없이 목표·완료 조건을 입력할 수 있습니다.
-- \`/arch 분석\` 코드·문서 임베딩 + 코딩 스타일 + 아키텍처 분석 (1~3분) · \`/arch\` 보기 · \`/arch 저장\` (.yang/architecture.md 를 고친 뒤)
-- \`/harness 문서.md\` 요구사항 md → 체크리스트(.yang/harness) → 테스트 먼저 → 구현 → 통과까지 · \`/harness\` 목록·진행률
+- \`/arch 분석\` 코드·문서 색인 + 코딩 스타일 + 아키텍처 분석 (1~3분) · \`/arch\` 보기 · \`/arch 저장\` (.yang/architecture.md 를 고친 뒤)
 - 에이전트도 필요하면 스스로 ANALYZE(프로젝트 분석)를 요청합니다 (승인 창)
 
 **디버깅**
@@ -43,14 +37,7 @@ const HELP = `**사용법** — 자연어로 요청하면 됩니다. 예:
   예) \`/debug 점프하면 캐릭터가 사라짐\` · \`/debug\` (증상 없이: 실행해서 문제 찾기)
 - \`/play [web|python|flutter|godot|unity|cmd] [대상] [초]\` → 게임·앱을 실행해 오류·콘솔·리소스 실패·프레임·화면 분석
 - \`/check\` → 프로젝트 전체 정적 검사 (문법·타입·IDE 오류·리소스 경로)
-- 파일을 고칠 때마다 자동 검사가 돌고, 오류가 남아 있으면 끝내지 않고 고칩니다 (설정에서 끌 수 있음)
-
-**그림 (다운로드하지 않고 생성)**
-- \`/image 설명\` → 맥의 이미지 모델(Z-Image)로 생성해 프로젝트에 저장 · 예) \`/image 64x64 투명 배경 픽셀아트 슬라임\`
-- \`/art\` → 프로젝트(문서·코드·기존 그림·벡터 DB)를 분석해 **아트 컨셉** 만들기 → 모든 그림에 자동 적용 · \`/art 어두운 판타지 16비트 픽셀아트\` (직접 컨셉 지정) · \`/art 수정 …\` · \`/art 보기\`
-- \`/assets\` → 코드가 쓰는데 파일이 없는 그림을 찾아 컨셉에 맞게 생성 (그림 하네스)
-- 대화로도 가능: "주인공 스프라이트 만들어서 assets 에 넣어줘", "이 첨부 그림 스타일로 배경 그려줘", "무료 이미지 참고해서 아이콘 만들어줘"
-- 가공: 배경 제거 · 픽셀아트 · 크기 · 자르기 · 뒤집기 · 색조 · 스프라이트 시트 나누기/합치기 · \`/undo\` 로 되돌리기`;
+- 끝내기 전에 바꾼 파일의 검사(IDE·tsc·analyze·빌드·관련 테스트·규칙 검사)를 돌려, 요청 전에 없던 오류만 최대 3번 고치게 합니다. 그래도 남으면 숨기지 않고 보고합니다 (설정 localAgent.harness.verify)`;
 
 export class ChatViewProvider implements vscode.WebviewViewProvider {
   static readonly id = 'localAgent.chat';
@@ -82,7 +69,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         await vscode.commands.executeCommand('localAgent.chat.focus');
         return (await this.askApproval('run', '웹에서 전달한 원격 작업', `${root.fsPath}\n\n${text}`, signal)) !== 'deny';
       },
-      run: (text, mode, docRefs) => this.runWorkflowTask(text, mode, false, docRefs ?? []),
+      run: (text, mode, docRefs) => this.runWorkflowTask(text, mode, docRefs ?? []),
       cancel: () => {
         if (this.workflowAbort) {
           this.workflowAbort.abort();
@@ -106,14 +93,14 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     this.startStatus();
     for (const ev of this.pending.splice(0)) this.post(ev);
     this.ctx.subscriptions.push(vscode.workspace.onDidChangeConfiguration((e) => {
-      if (e.affectsConfiguration('localAgent.refinePrompt') || e.affectsConfiguration('localAgent.thorough')) this.postPrefs();
+      if (e.affectsConfiguration('localAgent.refinePrompt')) this.postPrefs();
     }));
   }
 
   /** 입력창 설정 (요청 다듬기 방식 · 정밀 모드) */
   private postPrefs() {
     const c = vscode.workspace.getConfiguration('localAgent');
-    this.post({ type: 'prefs', refine: c.get<string>('refinePrompt', 'button'), thorough: c.get<boolean>('thorough', true) });
+    this.post({ type: 'prefs', refine: c.get<string>('refinePrompt', 'button') });
   }
 
   /** 요청 다듬기: 정리한 요청을 입력창에 돌려준다 (사용자가 고친 뒤 보냄) */
@@ -136,107 +123,27 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     const base = { ...this.session.directionState };
     const cfg = vscode.workspace.getConfiguration('localAgent');
     if (!base.goal) {
-      base.thorough = cfg.get<boolean>('thorough', true);
-      base.autoCheck = cfg.get<boolean>('autoCheck', true);
+      base.verify = cfg.get<string>('harness.verify', 'auto') !== 'off';
       base.maxSteps = cfg.get<number>('maxSteps', 30);
     }
-    const harnesses: any[] = [];
     if (root) {
       if (!base.repoInfo) base.repoInfo = `${remoteProjectName(root)} · ${root.fsPath}`;
-      const parseChecklistDoc = (relPath: string, text: string, canResume: boolean) => {
-        const lines = text.split(/\r?\n/);
-        let title = path.basename(relPath).replace(/\.(md|markdown|txt)$/i, '');
-        let testCmd = '';
-        let source = '';
-        for (const l of lines.slice(0, 20)) {
-          const t = l.trim();
-          if (t.startsWith('#')) { title = t.replace(/^#+\s*/, '') || title; break; }
-        }
-        for (const l of lines.slice(0, 25)) {
-          if (!testCmd) {
-            const tm = /(?:테스트\s*명령|test\s*command)\s*[:：]\s*`?([^`\n]+)`?/i.exec(l);
-            if (tm) testCmd = tm[1].trim();
-          }
-          if (!source) {
-            const sm = /(?:원본\s*문서|참고\s*문서|source)\s*[:：]\s*`?([^`\n]+)`?/i.exec(l);
-            if (sm) source = sm[1].trim();
-          }
-        }
-        const items: { done: boolean; text: string }[] = [];
-        for (const l of lines) {
-          const m = /^\s*[-*]\s+\[([ xX])\]\s+(.+)$/.exec(l);
-          if (m) items.push({ done: m[1].toLowerCase() === 'x', text: m[2].trim() });
-        }
-        const done = items.filter((it) => it.done).length;
-        const total = items.length;
-        return {
-          path: relPath,
-          title,
-          testCmd,
-          source,
-          done,
-          total,
-          percent: total ? Math.round((done / total) * 100) : 0,
-          items,
-          canResume,
-        };
-      };
-
-      // 1) .yang/harness/*.md
-      try {
-        const hDir = vscode.Uri.joinPath(root, '.yang', 'harness');
-        const entries = await vscode.workspace.fs.readDirectory(hDir);
-        const mdFiles = entries.filter(([n, t]) => (t & vscode.FileType.File) && /\.md$/i.test(n)).map(([n]) => n).sort().reverse();
-        for (const name of mdFiles.slice(0, 12)) {
-          const rel = `${HARNESS_DIR}/${name}`;
-          const text = await readText(vscode.Uri.joinPath(hDir, name)).catch(() => null);
-          if (text) harnesses.push(parseChecklistDoc(rel, text, true));
-        }
-      } catch { /* no .yang/harness */ }
-
-      // 2) .yang/project-plan.md
-      const planText = await readText(vscode.Uri.joinPath(root, '.yang', 'project-plan.md')).catch(() => null);
-      if (planText) harnesses.push(parseChecklistDoc('.yang/project-plan.md', planText, false));
-
-      // 3) .agent/harness/requirements.json
-      const reqText = await readText(vscode.Uri.joinPath(root, '.agent', 'harness', 'requirements.json')).catch(() => null);
-      if (reqText) {
-        try {
-          const reqs = JSON.parse(reqText);
-          if (Array.isArray(reqs) && reqs.length) {
-            harnesses.push({
-              path: '.agent/harness/requirements.json',
-              title: `서버 하네스 요구사항 (${reqs.length}개)`,
-              testCmd: '',
-              source: '.agent/harness/tasks.md',
-              done: 0,
-              total: reqs.length,
-              percent: 0,
-              items: reqs.slice(0, 30).map((r: any) => ({ done: false, text: `${r.id ?? 'REQ'}: ${r.title ?? ''}` })),
-              canResume: false,
-            });
-          }
-        } catch { /* ignore */ }
-      }
-
-      // 4) 아직 첫 요청 전이라 아키텍처/선호가 비어 있으면 로컬 .yang/architecture.md 와 백엔드에서 조회
+      // 아직 첫 요청 전이라 아키텍처·규칙이 비어 있으면 로컬 .yang/architecture.md 와 백엔드에서 조회
       if (!base.architecture) {
         base.architecture = (await readText(vscode.Uri.joinPath(root, '.yang', 'architecture.md')).catch(() => null)) ?? '';
       }
-      if (!base.architecture || !base.preferences || !base.methods) {
+      if (!base.architecture || !base.rules || !base.methods) {
         try {
-          const body = isRemote()
-            ? { query: '', project: remoteProjectName(root), attachment_project: remoteProjectName(root), top_k: 1 }
-            : { query: '', workspace_path: root.fsPath, attachment_project: remoteProjectName(root), top_k: 1 };
+          const body = { query: '', project: remoteProjectName(root), attachment_project: remoteProjectName(root), top_k: 1 };
           const ctx: any = await backend.post('/api/context', body, 8000);
           if (!base.architecture && ctx?.architecture) base.architecture = String(ctx.architecture);
-          if (!base.preferences && ctx?.preferences) base.preferences = String(ctx.preferences);
+          if (!base.rules && Array.isArray(ctx?.rules)) base.rules = (ctx.rules as Rule[]).map((r) => `[${r.id}] ${ruleSummary(r)}`).join('\n');
           if (!base.methods && ctx?.methods) base.methods = String(ctx.methods);
           if (ctx?.repo?.name) base.repoInfo = `${ctx.repo.name} · ${ctx.repo.profile ?? ''} · ${ctx.repo.language ?? ''} · ${root.fsPath}`;
         } catch { /* 백엔드 오프라인이면 로컬 정보만 표시 */ }
       }
     }
-    this.post({ type: 'directionData', data: { ...base, harnesses } });
+    this.post({ type: 'directionData', data: base });
   }
 
   private post(msg: any) {
@@ -319,6 +226,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       case 'stop':
         this.workflowAbort?.abort();
         return this.session.stop();
+      case 'skipIndex':
+        return this.session.skipIndexWait();
       case 'hello':
         return this.postPrefs();
       case 'refine':
@@ -376,6 +285,55 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     await vscode.commands.executeCommand('vscode.diff', left, right, `${path.basename(rel)} (에이전트 변경 전 ↔ 후)`);
   }
 
+  /** 규칙 프로젝트 이름 (서버 /api/context 와 같은 기준: 색인된 레포 이름 → 폴더 이름) */
+  private ruleProject(root: vscode.Uri): string {
+    return this.session.repoName || remoteProjectName(root);
+  }
+
+  /** /rule [global] 내용 · /rule delete <id> */
+  private async ruleCommand(args: string[]) {
+    const root = vscode.workspace.workspaceFolders?.[0]?.uri;
+    if (args[0] === 'delete' || args[0] === '삭제') {
+      const id = args[1] ?? '';
+      if (!/^r[0-9a-f]{8}$/.test(id)) return this.post({ type: 'notice', level: 'warn', text: '사용법: /rule delete r1234abcd (/rules 로 id 확인)' });
+      try {
+        await backend.del(`/api/rules/${id}`, 8000);
+        return this.post({ type: 'notice', level: 'info', text: `규칙 ${id} 를 삭제했습니다.` });
+      } catch (e: any) {
+        return this.post({ type: 'notice', level: 'error', text: `규칙 삭제 실패: ${e?.message ?? e}` });
+      }
+    }
+    const global = args[0] === 'global' || args[0] === '전역';
+    const text = (global ? args.slice(1) : args).join(' ');
+    if (!text.trim()) return this.post({ type: 'notice', level: 'info', text: '사용법: `/rule 내용` (이 프로젝트) · `/rule global 내용` (모든 프로젝트) · `/rule delete id` · 목록은 `/rules`' });
+    const ctrl = new AbortController();
+    this.post({ type: 'busy', busy: true });
+    try {
+      const r = await proposeRule(text, global ? 'global' : 'project', root ? this.ruleProject(root) : '', {
+        approve: async (kind, title, detail) => (await this.askApproval(kind, title, detail, ctrl.signal)) !== 'deny',
+        signal: ctrl.signal,
+      });
+      this.post({ type: 'notice', level: r.saved ? 'info' : 'warn', text: r.message });
+    } catch (e: any) {
+      this.post({ type: 'notice', level: 'error', text: `규칙 추가 실패: ${e?.message ?? e}` });
+    } finally {
+      this.post({ type: 'busy', busy: false });
+    }
+  }
+
+  private async listRules() {
+    const root = vscode.workspace.workspaceFolders?.[0]?.uri;
+    try {
+      const res: any = await backend.get(`/api/rules?project=${encodeURIComponent(root ? this.ruleProject(root) : '')}`, 8000);
+      const items = (res?.items ?? []) as Rule[];
+      if (!items.length) return this.post({ type: 'notice', level: 'info', text: '등록된 규칙이 없습니다. `/rule 내용` 으로 추가하세요. (기본 규칙: git clean 금지)' });
+      const line = (r: Rule) => `- \`${r.id}\` ${r.scope === 'global' ? '(모든 프로젝트) ' : ''}${ruleSummary(r)}${r.why ? ` — ${r.why}` : ''}`;
+      return this.post({ type: 'notice', level: 'info', text: `**규칙 ${items.length}개** (삭제: \`/rule delete id\`)\n${items.map(line).join('\n')}` });
+    } catch (e: any) {
+      return this.post({ type: 'notice', level: 'error', text: `규칙을 불러오지 못했습니다: ${e?.message ?? e}` });
+    }
+  }
+
   private async runDirect(call: ToolCall) {
     const root = vscode.workspace.workspaceFolders?.[0]?.uri;
     if (!root) return this.post({ type: 'notice', level: 'warn', text: '폴더를 먼저 열어주세요.' });
@@ -383,7 +341,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     this.log.line(`▶ (직접 실행) ${describeCall(call)}`, 'tool');
     const result = await executeTool(call, {
       root, repoName: this.session.repoName, signal: ctrl.signal, checkpoint: new Checkpoint(),
-      approve: async (kind, title, detail) => kind === 'install' ? (await this.askApproval(kind, title, detail)) !== 'deny' : true, emit: (ev) => this.post(ev),
+      approve: async (kind, title, detail) => ['install', 'danger', 'protect', 'rule'].includes(kind) ? (await this.askApproval(kind, title, detail)) !== 'deny' : true, emit: (ev) => this.post(ev),
     }, this.diffProvider);
     this.log.line(result.split('\n').map((l) => '    ' + l).join('\n'), result.includes('오류') ? 'error' : 'result');
     this.post({ type: 'notice', level: result.includes('오류') ? 'error' : 'info', text: result.split('\n')[0] });
@@ -405,40 +363,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         case '/stop': this.workflowAbort?.abort(); return this.session.stop();
         case '/undo': return this.undo();
         case '/log': return vscode.commands.executeCommand('localAgent.showLog');
-        case '/model': {
-          const [action = '', ...a] = rest;
-          const preset = ({ '코딩': 'qwen4', qwen4: 'qwen4', '4': 'qwen4', coder: 'qwen4', '고품질': 'coder-quality', '27b': 'coder-quality', '3.8': 'coder-quality', 'coder-quality': 'coder-quality' } as Record<string, string>)[action.toLowerCase()];
-          if (!action || preset) {
-            try {
-              if (!preset) {
-                const r: any = await backend.get('/api/admin/models');
-                const list = r.presets.map((m: any) => `- ${m.active ? '✅' : m.available ? '⬜' : '⏳'} **${m.label}** — ${m.help}${m.available ? '' : ' (아직 없음)'}`).join('\n');
-                return this.post({ type: 'notice', level: 'info', text: `${list}\n\n\`/model 코딩\` · \`/model 고품질\` 으로 바꿉니다 (엔진 재시작 20~60초).` });
-              }
-              const r: any = await backend.post('/api/admin/models', { preset });
-              this.post({ type: 'notice', level: 'info', text: r.message });
-              for (let i = 0; i < 60; i++) {
-                await new Promise((res) => setTimeout(res, 3000));
-                const st: any = await backend.get('/api/engine/status', 3000).catch(() => null);
-                if (st?.online && i > 1) return this.post({ type: 'notice', level: 'info', text: `모델 준비 완료: ${st.model?.model_name ?? ''}` });
-              }
-              return this.post({ type: 'notice', level: 'warn', text: '엔진이 아직 준비되지 않았습니다. 관리 페이지 → 서버 관리에서 로그를 확인하세요.' });
-            } catch (e: any) {
-              return this.post({ type: 'notice', level: 'error', text: `모델 변경 실패: ${e.message}` });
-            }
-          }
-          return this.runDirect({ kind: 'model', action, arg: a.join(' ') });
+        case '/model': { // 엔진 상태 · 시작 · 중지 (모델은 Qwen4 하나)
+          const [action = 'status', ...a] = rest;
+          return this.runDirect({ kind: 'model', action: action.toLowerCase(), arg: a.join(' ') });
         }
-        case '/remember': {
-          const calls = parseToolCalls(`<<<REMEMBER ${rest.slice(0, 2).join(' ')}\n${rest.slice(2).join(' ')}\nREMEMBER>>>`);
-          return calls[0] ? this.runDirect(calls[0]) : undefined;
-        }
-        case '/connect': return this.runDirect({ kind: 'connect', location: arg });
-        case '/langchain': case '/chain': {
-          const request = workflowRequest(arg);
-          if (!request.goal) return this.post({ type: 'notice', level: 'info', text: '/langchain 원하는 기능 · /langchain 하네스 목표와 완료 조건' });
-          return this.runWorkflowTask(request.goal, request.mode, true).catch(() => undefined);
-        }
+        case '/rule': case '/규칙': return this.ruleCommand(rest);
+        case '/rules': return this.listRules();
         case '/compact': case '/compress': case '/압축': {
           this.post({ type: 'notice', level: 'info', text: '🗜️ 대화를 요약해 압축하는 중…' });
           const msg = await this.session.compactNow().catch((e: any) => `압축 실패: ${e?.message ?? e}`);
@@ -482,66 +412,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         case '/debug': return this.session.send(debugPrompt(arg), this.editorContext(extraEditor), atts, { debug: true });
         case '/check': return this.runDirect({ kind: 'check' });
         case '/play': return this.runDirect({ kind: 'play', req: parsePlay(arg) });
-        case '/art': {
-          const root = vscode.workspace.workspaceFolders?.[0]?.uri;
-          if (!root) return this.post({ type: 'notice', level: 'warn', text: '폴더를 먼저 여세요.' });
-          const [sub, ...more] = arg.split(/\s+/);
-          try {
-            this.post({ type: 'notice', level: 'info', text: sub === '수정' ? '아트 컨셉 수정 중…' : sub === '보기' ? '아트 컨셉 불러오는 중…' : '프로젝트를 분석해 아트 컨셉을 만드는 중… (문서·코드·기존 그림·벡터 DB, 30초~1분)' });
-            const md = sub === '보기' ? (await art.get(root)) ?? '아직 아트 컨셉이 없습니다. `/art` 로 분석하세요.'
-              : sub === '수정' ? await art.revise(root, more.join(' '))
-                : await art.analyze(root, arg.trim());
-            return this.post({ type: 'notice', level: 'info', text: md + '\n\n(`/art 수정 더 어둡게, 보라색 위주` 로 고치기 · `/art 보기` · `.yang/art-style.md`)' });
-          } catch (e: any) {
-            return this.post({ type: 'notice', level: 'error', text: `아트 컨셉 오류: ${e.message}` });
-          }
-        }
-        case '/assets': {
-          const root = vscode.workspace.workspaceFolders?.[0]?.uri;
-          if (!root) return this.post({ type: 'notice', level: 'warn', text: '폴더를 먼저 여세요.' });
-          const missing = await art.missingAssets(root);
-          if (!missing.length) return this.post({ type: 'notice', level: 'info', text: '코드가 쓰는 그림 파일이 모두 있습니다 ✓' });
-          const list = missing.slice(0, 20).map((m) => `- ${m.ref} (${m.file}:${m.line})`).join('\n');
-          return this.session.send(`[그림 하네스] 코드가 쓰는데 파일이 없는 그림 ${missing.length}개:\n${list}\n\n` +
-            '각 그림이 쓰이는 코드를 READ 로 확인해 용도(kind)와 크기를 정하고, 프로젝트 아트 컨셉에 맞게 IMAGE 로 그 경로에 생성하세요. ' +
-            '한 응답에 최대 4개씩, 모두 만든 뒤 CHECK 로 경로 오류가 없는지 확인하세요.', this.editorContext(extraEditor), atts);
-        }
-        case '/image': return this.session.send(`다음 그림을 IMAGE 도구로 만들어 프로젝트에 추가하고, 필요하면 코드에서 불러오도록 연결해줘 (prompt 는 영어로):\n${arg}`, this.editorContext(extraEditor), atts);
-        case '/task': case '/harness': {
-          const root = vscode.workspace.workspaceFolders?.[0]?.uri;
-          if (!root) return this.post({ type: 'notice', level: 'warn', text: '폴더를 먼저 여세요.' });
-          const files = await listFiles(root, 4000);
-          const testCmd = detectTestCommand(files, process.platform === 'win32');
-          const target = (n: string) => `${HARNESS_DIR}/${n}.md`;
-          if (!arg.trim()) {
-            const hs = files.filter((f) => f.startsWith(HARNESS_DIR + '/') && f.endsWith('.md'));
-            const lines: string[] = [];
-            for (const f of hs) {
-              const t = Buffer.from(await vscode.workspace.fs.readFile(vscode.Uri.joinPath(root, ...f.split('/')))).toString('utf8');
-              const p = checklistProgress(t);
-              lines.push(`- \`${f}\` ${p.done}/${p.total} 완료`);
-            }
-            const docs = files.filter((f) => /\.(md|markdown)$/i.test(f) && !f.startsWith('.yang/') && !/node_modules|CHANGELOG|LICENSE/i.test(f)).slice(0, 15);
-            return this.post({ type: 'notice', level: 'info', text:
-              `**하네스** (요구사항 md → 테스트 우선 구현, 테스트 명령: \`${testCmd || '감지 못함'}\`)\n\n` +
-              (lines.length ? `진행 중인 하네스:\n${lines.join('\n')}\n\n` : '') +
-              `사용법: \`/harness docs/기능명세.md\` · \`/harness .yang/harness/x.md\` (이어서) · \`/harness 요구사항 문장\`` +
-              (docs.length ? `\n\n프로젝트의 md 문서:\n${docs.map((d) => `- \`${d}\``).join('\n')}` : '') });
-          }
-          const mdPath = arg.trim();
-          if (/\.(md|markdown|txt)$/i.test(mdPath)) {
-            const uri = vscode.Uri.joinPath(root, ...mdPath.replace(/^\.?\//, '').split('/'));
-            const text = await vscode.workspace.fs.readFile(uri).then((b) => Buffer.from(b).toString('utf8'), () => null);
-            if (text === null) return this.post({ type: 'notice', level: 'warn', text: `파일이 없습니다: ${mdPath}` });
-            const own = mdPath.replace(/^\.?\//, '').startsWith(HARNESS_DIR + '/') || isChecklist(text);
-            const tgt = own ? mdPath.replace(/^\.?\//, '') : target(harnessName(mdPath));
-            const resume = own || files.includes(tgt);
-            this.post({ type: 'notice', level: 'info', text: `하네스 시작: ${mdPath} → \`${tgt}\`${resume ? ' (이어서)' : ''} · 테스트 \`${testCmd || '감지 못함'}\`` });
-            return this.session.send(harnessPrompt({ source: mdPath, text, target: tgt, testCmd, resume }), this.editorContext(extraEditor), atts, { harness: true });
-          }
-          const tgt = target(harnessName(mdPath.split(/\s+/).slice(0, 4).join('-')));
-          return this.session.send(harnessFromRequestPrompt(mdPath, tgt, testCmd), this.editorContext(extraEditor), atts, { harness: true });
-        }
+        case '/task': case '/harness':
+          return this.post({ type: 'notice', level: 'info', text: '하네스(체크리스트·테스트 우선) 모드는 없어졌습니다. 그냥 요청하면 끝내기 전에 검사가 자동으로 돕니다. 계속 지킬 것은 `/rule 내용` 으로 규칙에 추가하세요.' });
         case '/arch': {
           const root = vscode.workspace.workspaceFolders?.[0]?.uri;
           if (!root) return this.post({ type: 'notice', level: 'warn', text: '폴더를 먼저 여세요.' });
@@ -572,15 +444,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
             '\n\n(`/arch 분석` 다시 분석 · `.yang/architecture.md` 를 고친 뒤 `/arch 저장` 하면 내 규칙으로 덮어씀)' });
         }
         case '/reindex':
-          if (isRemote()) {
-            const root = vscode.workspace.workspaceFolders?.[0]?.uri;
-            if (!root) return;
-            await ensureRemoteIndex(root, this.log, true);
-            return this.post({ type: 'notice', level: 'info', text: '원격 서버에서 재색인을 시작했습니다.' });
-          }
-          if (!this.session.repoName) return this.post({ type: 'notice', level: 'warn', text: '연결된 레포가 없습니다. 먼저 아무 요청이나 보내면 자동 연결됩니다.' });
-          await backend.post(`/api/repos/${this.session.repoName}/reindex`, {}, 600_000);
-          return this.post({ type: 'notice', level: 'info', text: `${this.session.repoName} 재색인 완료` });
+        { // 로컬·원격 모두 이 PC 의 파일을 서버로 올려 색인한다 (로컬 레포 연결은 삭제됨)
+          const root = vscode.workspace.workspaceFolders?.[0]?.uri;
+          if (!root) return;
+          await ensureRemoteIndex(root, this.log, true);
+          return this.post({ type: 'notice', level: 'info', text: '서버에서 재색인을 시작했습니다.' });
+        }
         default:
           return this.post({ type: 'notice', level: 'warn', text: `알 수 없는 명령: ${cmd} (/help)` });
       }
@@ -680,32 +549,22 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     };
   }
 
-  private async runWorkflowTask(text: string, mode: WorkflowMode, generate = false, docRefs: string[] = []): Promise<ExecutionReport> {
+  private async runWorkflowTask(text: string, mode: WorkflowMode, docRefs: string[] = []): Promise<ExecutionReport> {
     const root = vscode.workspace.workspaceFolders?.[0]?.uri;
     if (!root || this.session.running || this.workflowAbort) throw new Error('프로젝트가 없거나 다른 작업이 실행 중입니다');
     const ctrl = this.workflowAbort = new AbortController();
     this.post({ type: 'busy', busy: true });
     try {
-      const task = generate ? await generateWorkflow(text, remoteProjectName(root), mode, ctrl.signal,
-        (s) => this.post({ type: 'notice', level: 'info', text: s })) : text;
+      const task = text;
       if (ctrl.signal.aborted) throw new Error('중단됨');
       const { section: docsSection, used: docsUsed } = await this.loadLocalDocRefs(root, docRefs);
-      const files = mode === 'harness' ? await listFiles(root, 4000) : [];
       let prompt: string;
-      if (mode === 'harness') {
-        const target = `${HARNESS_DIR}/workflow-${Date.now()}.md`;
-        const testCmd = detectTestCommand(files, process.platform === 'win32');
-        const combined = docsSection ? `${docsSection}\n\n${task}` : task;
-        const sourceLabel = docRefs.length ? `참고 문서 (${docRefs.join(', ')})` : '사용자 요청 (+ 아키텍처 · 코딩 규칙)';
-        prompt = docRefs.length
-          ? harnessPrompt({ source: sourceLabel, text: combined, target, testCmd, resume: false })
-          : harnessFromRequestPrompt(combined, target, testCmd);
-      } else if (mode === 'change') {
+      if (mode === 'change') {
         prompt = changeTaskPrompt(task, docsSection);
       } else {
         prompt = docsSection ? `${docsSection}\n\n${task}` : task;
       }
-      await this.session.send(prompt, this.editorContext(), [], { harness: mode === 'harness' });
+      await this.session.send(prompt, this.editorContext(), []);
       if (ctrl.signal.aborted) throw new Error('사용자가 중단했습니다');
       return await this.collectExecutionReport(root, docsUsed);
     } catch (e: any) {

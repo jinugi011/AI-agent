@@ -1,0 +1,114 @@
+[
+ {
+  "name": "tsc 가장 가까운 tsconfig",
+  "changed": [
+   "frontend/src/a.ts",
+   "frontend/src/b.tsx",
+   "frontend/src/types.d.ts"
+  ],
+  "files": [
+   "frontend/tsconfig.json",
+   "tsconfig.json"
+  ],
+  "expect": [
+   {
+    "profile": "tsc",
+    "dir": "frontend",
+    "files": [
+     "frontend/src/a.ts",
+     "frontend/src/b.tsx"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "gradle 래퍼는 가장 바깥",
+  "changed": [
+   "modules/a/src/main/java/A.java"
+  ],
+  "files": [
+   "gradlew",
+   "modules/a/build.gradle",
+   "build.gradle"
+  ],
+  "expect": [
+   {
+    "profile": "gradle",
+    "dir": ".",
+    "files": [
+     "modules/a/src/main/java/A.java"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "래퍼 없으면 가장 가까운 pom",
+  "changed": [
+   "svc/src/main/java/B.java"
+  ],
+  "files": [
+   "svc/pom.xml"
+  ],
+  "expect": [
+   {
+    "profile": "maven",
+    "dir": "svc",
+    "files": [
+     "svc/src/main/java/B.java"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "gradle 빌드 스크립트는 제외",
+  "changed": [
+   "build.gradle.kts"
+  ],
+  "files": [
+   "gradlew"
+  ],
+  "expect": []
+ },
+ {
+  "name": "dart",
+  "changed": [
+   "app/lib/main.dart"
+  ],
+  "files": [
+   "app/pubspec.yaml"
+  ],
+  "expect": [
+   {
+    "profile": "dart",
+    "dir": "app",
+    "files": [
+     "app/lib/main.dart"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "python 표시 파일 없으면 루트",
+  "changed": [
+   "x.py"
+  ],
+  "files": [],
+  "expect": [
+   {
+    "profile": "python",
+    "dir": ".",
+    "files": [
+     "x.py"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "표시 파일 없는 tsc 는 건너뜀",
+  "changed": [
+   "a.ts"
+  ],
+  "files": [],
+  "expect": []
+ }
+]

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Cloudflare Tunnel 로 에이전트 백엔드(127.0.0.1:8010)를 외부에 안전하게 공개
+# Cloudflare Tunnel 로 Yang 서버(yang-server 127.0.0.1:8010)를 외부에 안전하게 공개
 #   공유기가 2중이어도 포트포워딩 불필요 (맥 → Cloudflare 로 나가는 연결만 사용)
 #
 #   tunnel.sh install                 cloudflared 설치
@@ -12,7 +12,7 @@ set -euo pipefail
 
 SELF="$(readlink "$0" 2>/dev/null || echo "$0")"
 ROOT="$(cd "$(dirname "$SELF")/.." && pwd)"
-STATE="$ROOT/backend/data/agent_state"
+STATE="${AGENT_STATE_DIR:-$ROOT/data}"
 CF_DIR="$HOME/.cloudflared"
 CONF="$CF_DIR/local-agent.yml"            # 다른 cloudflared 설정과 섞이지 않게 별도 파일
 NAME="local-agent"
@@ -25,15 +25,24 @@ ok()  { printf '  \033[32m✓\033[0m %s\n' "$*"; }
 bad() { printf '  \033[31m✗\033[0m %s\n' "$*"; }
 need_cf() { command -v cloudflared >/dev/null || { bad "cloudflared 가 없습니다: $0 install"; exit 1; }; }
 
+# JSON 값 하나 꺼내기 (macOS 기본 plutil, 키 경로는 점으로: Self.DNSName · 0.id). 없으면 빈 출력 + 실패 코드
+jget() { local v; v="$(plutil -extract "$1" raw -o - - 2>/dev/null)" || return 1; printf '%s\n' "$v"; }
+
 token() {
-  (cd "$ROOT/backend" && .venv/bin/python -c "
-from app import security
-import sys
-print(security.rotate_token() if '--rotate' in sys.argv else security.get_token())" "$@")
+  if [[ "${1:-}" == "--rotate" ]]; then
+    curl -sf -X POST "http://127.0.0.1:$API_PORT/api/admin/tokens/default/rotate" | jget token
+    return
+  fi
+  if [[ -f "$STATE/remote_token" ]]; then
+    tr -d '\r\n' < "$STATE/remote_token"
+    echo
+  else
+    curl -sf "http://127.0.0.1:$API_PORT/api/admin/tokens/default" | jget token
+  fi
 }
 
 check_backend() {
-  curl -s -m 3 "http://127.0.0.1:$API_PORT/api/health" >/dev/null || { bad "백엔드가 꺼져 있습니다: local-agent start"; exit 1; }
+  curl -s -m 3 "http://127.0.0.1:$API_PORT/api/health" >/dev/null || { bad "서버가 꺼져 있습니다: local-agent start"; exit 1; }
 }
 
 remote_check() { # remote_check <https://주소>
@@ -74,7 +83,7 @@ case "${1:-}" in
     if ! cloudflared tunnel info "$NAME" >/dev/null 2>&1; then
       cloudflared tunnel create "$NAME"
     fi
-    TID="$(cloudflared tunnel list -o json | python3 -c "import json,sys; print(next(t['id'] for t in json.load(sys.stdin) if t['name']=='$NAME'))")"
+    TID="$(cloudflared tunnel list --name "$NAME" -o json | jget 0.id)"
     cat > "$CONF" <<EOF
 # Yang Coding — Cloudflare Tunnel 설정 (tunnel.sh 가 생성)
 tunnel: $TID
@@ -126,7 +135,7 @@ EOF
   status)
     command -v cloudflared >/dev/null && ok "cloudflared $(cloudflared --version | awk '{print $3}')" || bad "cloudflared 미설치"
     launchctl print "gui/$(id -u)/$LABEL" >/dev/null 2>&1 && ok "터널 서비스 실행 중 ($LABEL)" || echo "  · 터널 서비스 미등록/중지"
-    curl -s -m 3 "http://127.0.0.1:$API_PORT/api/health" >/dev/null && ok "백엔드 :$API_PORT" || bad "백엔드 꺼짐"
+    curl -s -m 3 "http://127.0.0.1:$API_PORT/api/health" >/dev/null && ok "서버 :$API_PORT" || bad "서버 꺼짐"
     if [[ -f "$STATE/tunnel_host" ]]; then remote_check "https://$(cat "$STATE/tunnel_host")"; fi
     [[ -f "$STATE/remote_access.log" ]] && echo "  최근 원격 접속:" && tail -n 5 "$STATE/remote_access.log" | sed 's/^/    /'
     ;;

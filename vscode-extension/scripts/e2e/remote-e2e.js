@@ -22,7 +22,7 @@ const PROJECT = `e2e-${Date.now().toString(36)}`; // 시험마다 새 프로젝�
 const root = path.join(work, PROJECT);
 execSync(`cp -R "${TEMPLATE}" "${root}"`);
 if (fs.existsSync(path.join(root, 'pubspec.yaml'))) { fs.rmSync(path.join(root, '.dart_tool'), { recursive: true, force: true }); execSync('flutter pub get >/dev/null 2>&1', { cwd: root }); }
-process.env.PATH = `/Users/jinugi/AI-agent/backend/.venv/bin:${process.env.PATH}`; // python -m pytest
+if (process.env.E2E_PYTHON_BIN) process.env.PATH = `${process.env.E2E_PYTHON_BIN}:${process.env.PATH}`; // pytest 가 있는 파이썬의 bin 폴더 (python -m pytest)
 
 shim.SHIM.root = root;
 Object.assign(shim.SHIM.settings, {
@@ -160,6 +160,6 @@ const SCENARIOS = {
   console.log(`작업 폴더: ${root}`);
   // 시험 데이터 정리 (서버의 프로젝트 등록·임베딩·작업 기록·아키텍처 문서)
   await fetch(`${SERVER}/api/remote/projects/${PROJECT}`, { method: 'DELETE' }).catch(() => undefined);
-  for (const f of [`worklog/${PROJECT}.jsonl`, `arch/${PROJECT}.md`]) fs.rmSync(`/Users/jinugi/AI-agent/backend/data/agent_state/${f}`, { force: true });
+  for (const f of [`worklog/${PROJECT}.jsonl`, `arch/${PROJECT}.md`]) fs.rmSync(`/Users/jinugi/AI-agent/data/${f}`, { force: true });
   process.exit(0);
 })();

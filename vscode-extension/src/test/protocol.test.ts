@@ -18,17 +18,17 @@ a = 2
 >>>>>>> REPLACE
 EDIT>>>
 <<<RUN npm test>>>
-<<<REMEMBER constraint language:python
+<<<RULE project
 pydantic v2 만 사용
-REMEMBER>>>
+RULE>>>
 <<<MODEL download 30b>>>`;
   const calls = parseToolCalls(text);
-  assert.deepEqual(calls.map((c) => c.kind), ['read', 'grep', 'write', 'edit', 'run', 'remember', 'model']);
+  assert.deepEqual(calls.map((c) => c.kind), ['read', 'grep', 'write', 'edit', 'run', 'rule', 'model']);
   assert.deepEqual(calls[0], { kind: 'read', path: 'src/app.py', start: 10, end: 20 });
   // FILE 본문 안의 <<<RUN …>>> 은 실행되면 안 된다
   assert.equal(calls.filter((c) => c.kind === 'run').length, 1);
   assert.deepEqual(calls[3], { kind: 'edit', path: 'src/app.py', blocks: [{ search: 'a = 1', replace: 'a = 2' }] });
-  assert.deepEqual(calls[5], { kind: 'remember', memKind: 'constraint', scope: 'language', scopeValue: 'python', text: 'pydantic v2 만 사용' });
+  assert.deepEqual(calls[5], { kind: 'rule', scope: 'project', text: 'pydantic v2 만 사용' });
   assert.deepEqual(calls[6], { kind: 'model', action: 'download', arg: '30b' });
 });
 
@@ -107,24 +107,20 @@ test('알 수 없는 네이티브 함수는 그대로 둔다', () => {
   assert.equal(parseToolCalls('<function=unknown_tool><parameter=x>1</parameter></function>').length, 0);
 });
 
-test('인터넷·MCP 도구 파싱', () => {
+test('삭제된 도구(WEB·FETCH·DOWNLOAD·MCP·IMAGE·CONNECT)는 도구 호출로 해석하지 않는다 (Phase 2)', () => {
   const text = `<<<WEB flutter riverpod 2 사용법>>>
-<<<WEB image: pixel art cat>>>
 <<<FETCH https://docs.flutter.dev/x>>>
 <<<DOWNLOAD https://upload.wikimedia.org/a.png -> assets/cat.png>>>
 <<<MCP context7/query-docs
-{"libraryId": "/rrousselgit/riverpod", "query": "provider"}
+{"query": "provider"}
 MCP>>>
-<<<MCP deepwiki/read_wiki_structure {"repoName": "fastapi/fastapi"}>>>`;
-  const c = parseToolCalls(text) as any[];
-  assert.deepEqual(c.map((x) => x.kind), ['web', 'web', 'fetch', 'download', 'mcp', 'mcp']);
-  assert.equal(c[0].images, false);
-  assert.equal(c[1].images, true);
-  assert.equal(c[1].query, 'pixel art cat');
-  assert.deepEqual([c[3].url, c[3].path], ['https://upload.wikimedia.org/a.png', 'assets/cat.png']);
-  assert.deepEqual([c[4].server, c[4].tool, JSON.parse(c[4].args).query], ['context7', 'query-docs', 'provider']);
-  assert.equal(JSON.parse(c[5].args).repoName, 'fastapi/fastapi');
-  assert.equal(stripToolBlocks(text), '');
+<<<CONNECT ../other>>>
+<<<IMAGE assets/slime.png
+prompt: slime
+IMAGE>>>
+<<<READ lib/main.dart>>>`;
+  const c = parseToolCalls(text);
+  assert.deepEqual(c.map((x) => x.kind), ['read']);
 });
 
 test('<tool:read> 태그 형식도 도구 호출로 인식', async () => {
@@ -214,13 +210,12 @@ test('formatGrep 소스 우선 정렬 · scoreFileMatch · extractOutline', () =
   assert.ok(outline.some((l) => l.includes('barCard')) && outline.some((l) => l.includes('render')));
 });
 
-test('toolDocs 조건부 주입: 업무 코딩 시 IMAGE/PLAY/MCP/CONNECT 생략해 프롬프트 다이어트', () => {
+test('toolDocs: PLAY 는 조건부, 삭제된 도구는 문서에 없다', () => {
   const full = toolDocs();
-  const slim = toolDocs({ includeImage: false, includePlay: false, includeMcp: false, isRemote: true });
-  assert.ok(full.includes('<<<IMAGE') && full.includes('<<<CONNECT') && full.includes('<<<MCP'));
-  assert.ok(!slim.includes('<<<IMAGE') && !slim.includes('<<<CONNECT') && !slim.includes('<<<MCP'));
-  assert.ok(slim.includes('<<<FIND') && slim.includes('<<<OUTLINE') && slim.includes('<<<EDIT'));
-  assert.ok(slim.length < full.length - 1000);
+  const slim = toolDocs({ includePlay: false });
+  for (const gone of ['<<<IMAGE', '<<<CONNECT', '<<<MCP', '<<<WEB', '<<<FETCH', '<<<DOWNLOAD']) assert.ok(!full.includes(gone), gone);
+  assert.ok(full.includes('<<<PLAY') && !slim.includes('<<<PLAY'));
+  assert.ok(slim.includes('<<<FIND') && slim.includes('<<<OUTLINE') && slim.includes('<<<EDIT') && slim.includes('<<<SEARCH'));
 });
 
 test('범위 밖의 원문은 교체하지 않으며 블록 하나라도 실패하면 적용하지 않는다', () => {

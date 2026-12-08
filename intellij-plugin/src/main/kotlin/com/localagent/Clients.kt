@@ -97,6 +97,7 @@ object Clients {
         val req = when (method) {
             "POST" -> builder.POST(publisher(gson.toJson(body ?: emptyMap<String, Any>()), builder))
             "PUT" -> builder.PUT(publisher(gson.toJson(body ?: emptyMap<String, Any>()), builder))
+            "DELETE" -> builder.DELETE()
             else -> builder.GET()
         }
         val res = http.send(req.build(), HttpResponse.BodyHandlers.ofString())
@@ -118,6 +119,7 @@ object Clients {
     fun get(path: String, timeoutSec: Long = Timeouts.current().request.toLong()) = call(backendBase + path, "GET", null, timeoutSec)
     fun post(path: String, body: Any, timeoutSec: Long = 30) = call(backendBase + path, "POST", body, timeoutSec)
     fun put(path: String, body: Any, timeoutSec: Long = 30) = call(backendBase + path, "PUT", body, timeoutSec)
+    fun del(path: String, timeoutSec: Long = 30) = call(backendBase + path, "DELETE", null, timeoutSec)
     fun backendAlive(): Boolean = runCatching { get("/api/health", if (remote) 8 else 2) }
         .onSuccess { lastBackendError = "" }
         .onFailure { lastBackendError = if ((it as? HttpError)?.status == 401) "API 토큰이 없거나 틀립니다" else (it.message ?: it.toString()) }
@@ -231,7 +233,7 @@ object Clients {
     }
 }
 
-/** 백엔드(FastAPI) 자동 실행: 설정 → 프로젝트 폴더 순으로 AI-agent 루트를 찾는다. */
+/** Rust 서버(yang-server) 자동 실행: 설정 → 프로젝트 폴더 순으로 AI-agent 루트를 찾는다. */
 object BackendLauncher {
     @Volatile private var process: Process? = null
 
@@ -242,7 +244,7 @@ object BackendLauncher {
     }.getOrNull()
 
     fun findAgentRoot(projectBase: String?): String? {
-        fun isRoot(p: String) = File(p, "backend/app/main.py").exists() && File(p, "engine").isDirectory
+        fun isRoot(p: String) = File(p, "Cargo.toml").exists() && File(p, "server/src/main.rs").exists()
         return listOfNotNull(AgentSettings.current.agentRoot.ifBlank { null }, installedRoot(), projectBase).firstOrNull { isRoot(it) }
     }
 
@@ -251,15 +253,23 @@ object BackendLauncher {
         if (Clients.backendAlive()) return null
         if (Clients.remote) return "원격 서버에 연결할 수 없습니다: ${Clients.lastBackendError} (Settings → Tools → Yang Coding)"
         val root = findAgentRoot(projectBase)
-            ?: return "백엔드가 꺼져 있고 AI-agent 폴더를 모릅니다. Settings → Tools → Yang Coding 에서 폴더를 지정하세요."
-        val uvicorn = File(root, "backend/.venv/bin/uvicorn")
-        if (!uvicorn.exists()) return "백엔드 가상환경이 없습니다: $uvicorn"
+            ?: return "서버가 꺼져 있고 AI-agent 폴더를 모릅니다. Settings → Tools → Yang Coding 에서 폴더를 지정하세요."
+        val bin = File(root, "target/release/yang-server")
+        if (!bin.exists()) return "Yang Coding 서버 바이너리가 없습니다: $bin (cargo build --release -p yang-server)"
+        val serviceSh = File(root, "scripts/service.sh")
         val port = URI.create(AgentSettings.current.backendUrl).port.takeIf { it > 0 } ?: 8010
         synchronized(this) {
             if (process?.isAlive != true) {
-                val log = File(root, "backend/data/agent_state/backend-intellij.log").apply { parentFile.mkdirs() }
-                process = ProcessBuilder(uvicorn.path, "app.main:app", "--host", "127.0.0.1", "--port", port.toString())
-                    .directory(File(root, "backend"))
+                val log = File(root, "data/server-intellij.log").apply { parentFile.mkdirs() }
+                val pb = if (serviceSh.exists()) {
+                    ProcessBuilder("/bin/sh", serviceSh.path, "engine").apply {
+                        environment()["API_PORT"] = port.toString()
+                    }
+                } else {
+                    ProcessBuilder(bin.path, "--api-port", port.toString())
+                }
+                process = pb
+                    .directory(File(root))
                     .redirectErrorStream(true)
                     .redirectOutput(log)
                     .start()
@@ -268,12 +278,12 @@ object BackendLauncher {
         repeat(60) {
             TimeUnit.SECONDS.sleep(1)
             if (Clients.backendAlive()) return null
-            if (process?.isAlive == false) return "백엔드가 시작 중 종료되었습니다. backend/data/agent_state/backend-intellij.log 확인"
+            if (process?.isAlive == false) return "서버가 시작 중 종료되었습니다. data/server-intellij.log 확인"
         }
-        return "백엔드 시작 시간 초과"
+        return "서버 시작 시간 초과"
     }
 
     fun stop() {
-        process?.destroy() // 플러그인이 직접 띄운 백엔드만 종료
+        process?.destroy() // 플러그인이 직접 띄운 서버만 종료
     }
 }

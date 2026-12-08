@@ -12,52 +12,14 @@
   const statusDot = /** @type {HTMLElement} */ (document.querySelector('#status .dot'));
   const assistants = new Map();
   const tools = new Map();
+  const indexCards = new Map();
   let busy = false;
   const workMode = document.createElement('select');
   workMode.setAttribute('aria-label', '작업 방식');
-  for (const [value, label] of [['', '일반 코딩'], ['/ask ', '코드·프로젝트 질문'], ['/harness ', '자연어 하네스'], ['/langchain ', 'LangChain 구현'], ['/langchain 하네스 ', 'LangChain 하네스'], ['[오류 수정 요청]\n오류 메시지:\n', '오류 메시지 수정']]) {
+  for (const [value, label] of [['', '일반 코딩'], ['/ask ', '코드·프로젝트 질문'], ['[오류 수정 요청]\n오류 메시지:\n', '오류 메시지 수정']]) {
     const option = document.createElement('option'); option.value = value; option.textContent = label; workMode.appendChild(option);
   }
   sendBtn.parentElement?.insertBefore(workMode, sendBtn);
-  const projectTypes = [
-    ['React 웹', ['TypeScript', 'JavaScript']], ['Node.js 서버', ['TypeScript', 'JavaScript']],
-    ['FastAPI 서버', ['Python']], ['Spring Boot 서버', ['Java', 'Kotlin']],
-    ['Flutter 앱', ['Dart']], ['Go 서버', ['Go']], ['Rust 앱', ['Rust']],
-  ];
-  const wizard = document.createElement('details');
-  wizard.className = 'project-wizard';
-  wizard.innerHTML = `<summary>새 프로젝트 만들기 · 기획과 언어 선택</summary>
-    <form class="project-wizard-form">
-      <label>프로젝트 이름<input name="name" required pattern="[a-zA-Z][a-zA-Z0-9_-]{0,63}" placeholder="my-project" maxlength="64"></label>
-      <label>프로젝트 유형<select name="projectType"></select></label>
-      <label>사용 언어<select name="language"></select></label>
-      <label>생성 위치<select name="destination"><option value="root">현재 열린 빈 폴더</option><option value="child">프로젝트 이름으로 새 하위 폴더</option></select></label>
-      <label>기획·필요한 기능<textarea name="plan" required maxlength="12000" rows="4" placeholder="누가 사용하는 프로젝트인지, 화면과 핵심 기능, 데이터와 완료 조건을 적어주세요."></textarea></label>
-      <small>기존 파일을 먼저 확인합니다. 필요한 설치는 명령과 함께 승인 요청이 표시됩니다.</small>
-      <button type="submit">이 기획으로 생성 요청</button>
-    </form>`;
-  $('composer').before(wizard);
-  const wizardForm = /** @type {HTMLFormElement} */ (wizard.querySelector('form'));
-  const typeSelect = /** @type {HTMLSelectElement} */ (wizardForm.elements.namedItem('projectType'));
-  const languageSelect = /** @type {HTMLSelectElement} */ (wizardForm.elements.namedItem('language'));
-  projectTypes.forEach(([title], index) => { const option = document.createElement('option'); option.value = String(index); option.textContent = String(title); typeSelect.appendChild(option); });
-  function syncLanguage() {
-    languageSelect.replaceChildren();
-    const languages = /** @type {string[]} */ (projectTypes[Number(typeSelect.value)][1]);
-    languages.forEach((language) => { const option = document.createElement('option'); option.value = language; option.textContent = language; languageSelect.appendChild(option); });
-  }
-  typeSelect.addEventListener('change', syncLanguage);
-  syncLanguage();
-  wizardForm.addEventListener('submit', (event) => {
-    event.preventDefault();
-    if (busy || !wizardForm.reportValidity()) return;
-    const data = new FormData(wizardForm);
-    const name = String(data.get('name')).trim();
-    const plan = String(data.get('plan')).trim();
-    if (!plan) return;
-    vscode.postMessage({ type: 'send', text: `[새 프로젝트 생성]\n프로젝트 이름: ${name}\n프로젝트 유형: ${projectTypes[Number(typeSelect.value)][0]}\n사용 언어: ${languageSelect.value}\n대상: ${data.get('destination') === 'child' ? `현재 작업 폴더 아래 ${name}/` : '현재 열린 작업 폴더 자체'}\n\n기획:\n${plan}\n\nLIST로 대상 폴더가 비었는지 먼저 확인하고 기존 코드는 덮어쓰지 마세요. 선택한 유형과 언어로 실행 가능한 프로젝트·요구 기능·README를 실제 생성하세요. 필요한 설치는 이유와 명령을 설명하고 승인받으세요. 구현 후 테스트/빌드로 검증하고 실행 방법과 남은 항목을 알려주세요.`, attachments: [] });
-    wizard.open = false;
-  });
   // Keep the JCEF menu inside the webview so adjacent IDE tool windows cannot cover it.
   if (document.body.dataset.host === 'intellij') {
     workMode.hidden = true;
@@ -156,7 +118,7 @@
     ['영향 범위만 확인', '/ask 「함수·필드·API 경로」를 「어떻게」 바꾸면 어디에 영향이 있는지 사용처(경로:줄)와 함께 정리해줘. 아직 수정하지 마.'],
     ['코드 질문', '/ask 「기능·화면」은 어떤 흐름으로 동작해? 관련 파일과 호출 순서를 알려줘.'],
   ];
-  let prefs = { refine: 'button', thorough: true };
+  let prefs = { refine: 'button' };
   let refinedReady = false; // '보낼 때마다 다듬기'에서 정리안을 한 번 보여줬는지
   const tplBtn = document.createElement('button');
   tplBtn.type = 'button'; tplBtn.className = 'secondary'; tplBtn.id = 'templates'; tplBtn.textContent = '예시';
@@ -293,7 +255,6 @@
 
   function setBusy(b) {
     busy = b;
-    wizardForm.querySelectorAll('input, textarea, select, button').forEach((field) => { /** @type {HTMLInputElement} */ (field).disabled = b; });
     stopBtn.hidden = !b;
     // 작업 중에도 입력 가능: 보내면 '끼어들기' — 지금 단계를 끊고 최우선 지시로 반영 (멈춘 RUN 도 풀림)
     sendBtn.textContent = b ? '⚡ 끼어들기' : '보내기';
@@ -399,6 +360,11 @@
     if (a.dataset.diff !== undefined) { e.preventDefault(); vscode.postMessage({ type: 'openDiff', id: a.dataset.diff, path: a.dataset.path }); }
     else if (a.dataset.open !== undefined) { e.preventDefault(); vscode.postMessage({ type: 'openFile', path: a.dataset.open }); }
     else if (a.dataset.undo !== undefined) { vscode.postMessage({ type: 'undo' }); a.setAttribute('disabled', ''); }
+    else if (a.dataset.skipIndex !== undefined) {
+      vscode.postMessage({ type: 'skipIndex' });
+      a.setAttribute('disabled', '');
+      a.textContent = '건너뛰는 중…';
+    }
     else if (a.dataset.answer) {
       const card = a.closest('.approval');
       vscode.postMessage({ type: 'approval', reqId: card.dataset.req, answer: a.dataset.answer });
@@ -459,9 +425,9 @@
       case 'approval': {
         const card = add(div('approval'));
         card.dataset.req = m.reqId;
-        card.innerHTML = `<div><strong>${m.kind === 'danger' ? '⚠️ 되돌릴 수 없는 명령 — 정말 실행할까요?' : m.kind === 'target' ? '🎯 수정 대상 확인 — 요청과 관련된 파일이 맞나요?' : m.kind === 'install' ? '패키지·프로그램 설치 승인 (이 PC 전체)' : m.kind === 'deps' ? '📦 프로젝트 의존성 받기 승인 (이 프로젝트 안에만)' : m.kind === 'run' ? '명령 실행 승인' : m.kind === 'files' ? '파일·폴더 삭제/이동 승인' : m.kind === 'index' ? '프로젝트 분석·임베딩 승인' : '파일 수정 승인'}</strong></div>
-          <pre>${esc(m.kind === 'run' || m.kind === 'target' || m.kind === 'danger' ? m.detail : `${m.title}  ${m.detail}`)}</pre>
-          <div class="buttons"><button data-answer="allow">허용</button>${m.kind === 'install' || m.kind === 'danger' ? '' : `<button class="secondary" data-answer="always">${m.kind === 'target' || m.kind === 'deps' ? '이번 요청에선 묻지 않기' : '항상 허용'}</button>`}<button class="${m.kind === 'danger' ? '' : 'secondary'}" data-answer="deny">거부</button></div>`;
+        card.innerHTML = `<div><strong>${m.kind === 'danger' ? '⚠️ 되돌릴 수 없는 명령 — 정말 실행할까요?' : m.kind === 'protect' ? '🔒 보호 규칙에 걸린 파일 — 수정할까요?' : m.kind === 'rule' ? '📏 규칙 저장 — 이 규칙을 저장할까요?' : m.kind === 'target' ? '🎯 수정 대상 확인 — 요청과 관련된 파일이 맞나요?' : m.kind === 'install' ? '패키지·프로그램 설치 승인 (이 PC 전체)' : m.kind === 'deps' ? '📦 프로젝트 의존성 받기 승인 (이 프로젝트 안에만)' : m.kind === 'run' ? '명령 실행 승인' : m.kind === 'files' ? '파일·폴더 삭제/이동 승인' : m.kind === 'index' ? '프로젝트 분석·임베딩 승인' : '파일 수정 승인'}</strong></div>
+          <pre>${esc(m.kind === 'run' || m.kind === 'target' || m.kind === 'danger' || m.kind === 'protect' ? m.detail : `${m.title}  ${m.detail}`)}</pre>
+          <div class="buttons"><button data-answer="allow">허용</button>${m.kind === 'install' || m.kind === 'danger' || m.kind === 'protect' || m.kind === 'rule' ? '' : `<button class="secondary" data-answer="always">${m.kind === 'target' || m.kind === 'deps' ? '이번 요청에선 묻지 않기' : '항상 허용'}</button>`}<button class="${m.kind === 'danger' ? '' : 'secondary'}" data-answer="deny">거부</button></div>`;
         log.scrollTop = log.scrollHeight;
         return;
       }
@@ -469,6 +435,20 @@
         if (m.changedFiles > 0) add(div('turn-end', `${m.changedFiles}개 파일 변경됨 <button class="link" data-undo>되돌리기</button>`));
         return;
       case 'notice': add(div(`notice ${m.level}`, markdown(m.text))); log.scrollTop = log.scrollHeight; return;
+      case 'index-progress': {
+        const id = m.id || 'idx';
+        let card = indexCards.get(id);
+        if (!card) {
+          card = add(div('notice info index-progress', '<span class="idx-text"></span><button type="button" class="secondary idx-skip" data-skip-index>색인 없이 시작</button>'));
+          indexCards.set(id, card);
+        }
+        const textEl = card.querySelector('.idx-text');
+        const btn = /** @type {HTMLButtonElement|null} */ (card.querySelector('.idx-skip'));
+        if (textEl) textEl.textContent = m.text || '';
+        if (btn) btn.hidden = !m.active;
+        log.scrollTop = log.scrollHeight;
+        return;
+      }
       case 'busy': return setBusy(m.busy);
       case 'prefs': prefs = { ...prefs, ...m }; refineBtn.hidden = m.refine === 'off'; return;
       case 'refining': refineBtn.setAttribute('disabled', ''); refineBtn.textContent = '정리 중…'; $('hint').textContent = '요청을 정리하는 중…'; return;
@@ -478,6 +458,7 @@
         log.innerHTML = '';
         assistants.clear();
         tools.clear();
+        indexCards.clear();
         welcome();
         return;
     }
@@ -532,15 +513,6 @@
       vscode.postMessage({ type: 'openFile', path: openPath });
       return;
     }
-    const resumePath = t.getAttribute('data-dir-resume');
-    if (resumePath) {
-      if (busy) {
-        add(div('notice warn', '<p>현재 작업이 끝난 뒤 하네스를 이어서 실행하세요.</p>'));
-        return;
-      }
-      closeDirectionModal();
-      vscode.postMessage({ type: 'send', text: `/harness ${resumePath}`, attachments: [] });
-    }
   });
 
   function renderDirectionModal(d) {
@@ -550,50 +522,17 @@
       d.running
         ? `<span class="dir-badge warn">실행 중 · ${esc(String(d.step || 1))}/${esc(String(d.maxSteps || 16))}단계</span>`
         : '<span class="dir-badge">대기 중</span>',
-      `<span class="dir-badge ${d.thorough ? 'ok' : ''}">정밀 모드 ${d.thorough ? 'ON' : 'OFF'}</span>`,
-      `<span class="dir-badge ${d.autoCheck ? 'ok' : ''}">자동 검사 ${d.autoCheck ? 'ON' : 'OFF'}</span>`,
-      d.gateErrors > 0 ? `<span class="dir-badge err">남은 오류 ${esc(String(d.gateErrors))}개</span>` : '',
+      `<span class="dir-badge ${d.verify ? 'ok' : ''}">검사 ${d.verify ? 'ON' : 'OFF'}</span>`,
+      d.checkRound > 0 ? `<span class="dir-badge err">검사 결과 ${esc(String(d.checkRound))}/3회</span>` : '',
     ].filter(Boolean).join('');
 
-    const flowSteps = d.isHarness
-      ? ['문서·요구사항', '체크리스트(R1..)', '테스트 먼저(Red)', '최소 구현', '자동 검사·통과', '[x] 갱신']
-      : ['코드 확인(READ)', '최소 수정(EDIT)', '영향 범위 추적', '자동 검사(CHECK)', '동작 검증(RUN)'];
+    const flowSteps = ['① 대상 찾기', '② 수정 (규칙·범위 강제)', '③ 검사 (새 오류만)', '④ 완료 (최대 3회 · 남으면 보고)'];
     const flowHtml = `<div class="dir-flow">${flowSteps.map((s) => `<span>${esc(s)}</span>`).join('<em>→</em>')}</div>`;
 
     const filesRead = (d.filesRead || []).slice(0, 12);
     const filesEdited = (d.filesEdited || []).slice(0, 12);
     const pendingImpact = (d.pendingImpact || []).slice(0, 10);
     const recentReqs = (d.recentRequests || []).slice(-3);
-
-    const harnesses = d.harnesses || [];
-    const harnessHtml = harnesses.length
-      ? harnesses.map((h) => {
-          const pct = Number(h.percent || 0);
-          const items = (h.items || []).slice(0, 30);
-          return `<div class="dir-hcard">
-            <div class="dir-hcard-top">
-              <div>
-                <strong>${esc(h.title || h.path)}</strong>
-                <small class="dir-path">${esc(h.path || '')}</small>
-              </div>
-              <span class="dir-badge ${pct === 100 && h.total > 0 ? 'ok' : ''}">${esc(String(h.done || 0))}/${esc(String(h.total || 0))} (${pct}%)</span>
-            </div>
-            <div class="dir-bar"><span style="width:${pct}%"></span></div>
-            ${h.testCmd ? `<div class="dir-meta">테스트 명령: <code>${esc(h.testCmd)}</code></div>` : ''}
-            ${h.source ? `<div class="dir-meta">참고 문서: <code>${esc(h.source)}</code></div>` : ''}
-            ${items.length ? `<details class="dir-details"${items.length <= 8 ? ' open' : ''}><summary>요구사항 항목 (${items.length}개)</summary>
-              <ul class="dir-check-list">${items.map((it) => `<li class="${it.done ? 'done' : ''}"><span>${it.done ? '✓' : '○'}</span><span>${esc(it.text)}</span></li>`).join('')}</ul>
-            </details>` : ''}
-            <div class="dir-hcard-acts">
-              ${h.path ? `<button type="button" class="secondary dir-mini" data-dir-open="${esc(h.path)}">문서 열기</button>` : ''}
-              ${h.canResume && h.path ? `<button type="button" class="dir-mini" data-dir-resume="${esc(h.path)}">이어서 실행</button>` : ''}
-            </div>
-          </div>`;
-        }).join('')
-      : `<div class="dir-empty-box">
-          <p>활성화된 하네스 체크리스트(<code>.yang/harness/*.md</code>)가 없습니다.</p>
-          <small>일반 프롬프트 코딩에서는 아래 기본 코딩 방향성(확인 → 최소 수정 → 영향 추적 → 자동 검사)과 프로젝트 아키텍처·제약 규칙을 따라 작업합니다. 하네스를 쓰려면 <code>/harness 문서.md</code> 또는 상단 작업 방식에서 <strong>자연어 하네스</strong>를 선택하세요.</small>
-        </div>`;
 
     dirBody.innerHTML = `
       <section class="dir-sec">
@@ -615,19 +554,14 @@
       </section>
 
       <section class="dir-sec">
-        <h4>프로젝트 하네스 현황 (${harnesses.length}개)</h4>
-        ${harnessHtml}
-      </section>
-
-      <section class="dir-sec">
-        <h4>적용 중인 아키텍처 · 코딩 규칙 · 제약</h4>
+        <h4>적용 중인 아키텍처 · 규칙</h4>
         <details class="dir-details"${d.architecture ? ' open' : ''}>
           <summary>아키텍처 · 코딩 규칙 ${d.architecture ? '(적용 중)' : '(없음)'}</summary>
           ${d.architecture ? `<pre class="dir-pre">${esc(d.architecture)}</pre>` : '<p class="dir-muted">분석된 아키텍처 문서가 없습니다. <code>/arch 분석</code>으로 생성할 수 있습니다.</p>'}
         </details>
         <details class="dir-details">
-          <summary>사용자 선호 · 스타일 · 제약</summary>
-          ${d.preferences ? `<pre class="dir-pre">${esc(d.preferences)}</pre>` : '<p class="dir-muted">등록된 선호/제약이 없습니다.</p>'}
+          <summary>사용자 규칙 (/rules · /rule 로 추가)</summary>
+          ${d.rules ? `<pre class="dir-pre">${esc(d.rules)}</pre>` : '<p class="dir-muted">등록된 규칙이 없습니다. <code>/rule 내용</code>으로 추가하세요.</p>'}
         </details>
         <details class="dir-details">
           <summary>자동 추출 코딩 방법</summary>

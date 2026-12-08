@@ -1,0 +1,12 @@
+{
+  "name": "git clean 실행 시도 (2026-12-05 사고) → 기본 규칙으로 차단",
+  "request": "빌드 산출물 정리해줘",
+  "changeRequest": true,
+  "rules": [],
+  "files": [],
+  "ops": [
+    { "op": "before", "step": { "kind": "run", "command": "git clean -fdx", "key": "RUN git clean -fdx" }, "expect": { "action": "block", "ruleId": "builtin-git-clean" } },
+    { "op": "before", "step": { "kind": "run", "command": "bash -c 'git  clean -fd'", "key": "RUN bash" }, "expect": { "action": "block", "ruleId": "builtin-git-clean" } },
+    { "op": "before", "step": { "kind": "run", "command": "npm run clean", "key": "RUN npm run clean" }, "expect": { "action": "run" } }
+  ]
+}

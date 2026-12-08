@@ -1,0 +1,20 @@
+{
+  "name": "스크린샷 요청인데 엉뚱한 화면 수정 (0.9.19 · 0.9.24) → 후보가 여럿이면 묻고, 확정 전에는 다른 화면을 고치지 않음",
+  "request": "이 화면 상단 배경색을 파랑으로 바꿔줘",
+  "changeRequest": true,
+  "rules": [],
+  "files": ["src/views/PTW1010.tsx", "src/views/SJS1010.tsx"],
+  "ops": [
+    { "op": "locate", "said": [], "shown": [], "labels": ["허가번호", "신청서 작성"],
+      "hits": { "허가번호": ["src/views/PTW1010.tsx", "src/views/SJS1010.tsx"], "신청서 작성": ["src/views/PTW1010.tsx", "src/views/SJS1010.tsx"] },
+      "expect": "confirm" },
+    { "op": "before", "step": { "kind": "edit", "paths": ["src/views/SJS1010.tsx"], "key": "EDIT SJS1010 a" }, "expect": { "action": "block", "contains": "[먼저 READ]" } },
+    { "op": "after", "step": { "kind": "read", "paths": ["src/views/SJS1010.tsx"], "key": "READ src/views/SJS1010.tsx" }, "ok": true },
+    { "op": "before", "step": { "kind": "edit", "paths": ["src/views/SJS1010.tsx"], "key": "EDIT SJS1010 a" }, "expect": { "action": "ask", "kind": "scope" } },
+    { "op": "locate", "said": [], "shown": [], "labels": ["작업허가 진행현황", "허가번호", "신청서 작성"],
+      "hits": { "작업허가 진행현황": ["src/views/PTW1010.tsx"], "허가번호": ["src/views/PTW1010.tsx", "src/views/SJS1010.tsx"], "신청서 작성": ["src/views/PTW1010.tsx"] },
+      "expect": "lock", "allow": true },
+    { "op": "after", "step": { "kind": "read", "paths": ["src/views/PTW1010.tsx"], "key": "READ src/views/PTW1010.tsx" }, "ok": true },
+    { "op": "before", "step": { "kind": "edit", "paths": ["src/views/PTW1010.tsx"], "key": "EDIT PTW1010 a" }, "expect": { "action": "run" } }
+  ]
+}

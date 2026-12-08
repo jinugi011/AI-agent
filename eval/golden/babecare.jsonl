@@ -1,0 +1,11 @@
+// babecare (Flutter) 검색 평가: 10문항
+{"q": "성장 기록 차트 그래프 화면에서 키 몸무게 표시", "expect": ["growth_chart_view.dart", "growth_screen.dart"]}
+{"q": "성장 수치 입력 바텀시트 저장 버튼", "expect": ["growth_record_sheet.dart"]}
+{"q": "사진 편집 화면에 필터 효과 적용", "expect": ["photo_editor_screen.dart", "photo_filter.dart"]}
+{"q": "육아 일기 작성 화면", "expect": ["diary_screen.dart"]}
+{"q": "작년 오늘 같은 날 사진 모아보기 화면", "expect": ["same_day_screen.dart"]}
+{"q": "타임라인 사진 목록 화면 스크롤", "expect": ["timeline_screen.dart"]}
+{"q": "로컬 사진 파일 저장소 서비스", "expect": ["photo_storage_service.dart", "local_photo_image.dart"]}
+{"q": "SQLite 데이터베이스 테이블 정의", "expect": ["tables.dart", "app_database.dart"]}
+{"q": "5년치 샘플 데이터 시더 생성", "expect": ["five_year_seeder.dart", "sample_data.dart"]}
+{"q": "태블릿 반응형 네비게이션 쉘 레이아웃", "expect": ["adaptive_shell.dart"]}

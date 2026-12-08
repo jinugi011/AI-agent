@@ -2,7 +2,8 @@ import { test } from 'node:test';
 import * as assert from 'node:assert/strict';
 import { applyVerifiedEdit } from '../protocol';
 import { cleansIgnored, destructiveCommand, rememberable, shouldAskApproval } from '../agentWorkflow';
-import { editedRegions, editedSpans, importRefs, relatedBrief, testGlobs, usersPattern, candidateFiles } from '../related';
+import { importRefs, testGlobs, usersPattern, candidateFiles } from '../harness/links';
+import { editedRegions, editedSpans } from '../editspan';
 
 test('되돌릴 수 없는 명령은 위험으로 판별', () => {
   for (const c of ['git clean -fd', 'git clean -fdx', 'cd a && git clean -f', 'git reset --hard', 'git reset --hard HEAD~1',
@@ -40,10 +41,7 @@ test('import 해석: TS 상대경로·별칭·Java 회사 패키지', () => {
   assert.deepEqual(testGlobs('a/PermitService.java'), ['**/PermitServiceTest.{java,kt}', '**/PermitServiceTests.{java,kt}']);
 });
 
-test('관련 코드 묶음과 수정 후 내용 표시', () => {
-  const b = relatedBrief('a.ts', [{ file: 'api/user.ts', sigs: ['export function getUser(id: string): Promise<User>'] }], ['b.tsx:3: import { a } from "./a"'], ['a.test.ts']);
-  assert.ok(b.includes('getUser(id: string)') && b.includes('b.tsx:3') && b.includes('a.test.ts'));
-  assert.equal(relatedBrief('a.ts', [], [], []), '');
+test('수정 후 내용 표시', () => {
   const after = ['a', 'b', 'c', 'NEW1', 'NEW2', 'd', 'e', 'f', 'g'].join('\n');
   const r = editedRegions(after, ['NEW1\nNEW2']);
   assert.ok(r.includes('    4| NEW1') && r.includes('    2| b') && r.includes('    7| e') && !r.includes('    8| f'));

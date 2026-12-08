@@ -20,7 +20,7 @@ import * as path from 'path';
 import * as vscode from 'vscode';
 import { backend } from './clients';
 import * as dk from './debugkit';
-import * as bc from './buildCheck';
+import { failureTail } from './harness/checks';
 import * as dev from './devkit';
 
 const EXCLUDE = '**/{node_modules,.git,dist,build,target,.venv,venv,__pycache__,.next,Pods,.dart_tool,.gradle,models,out,.idea,coverage,Library,Temp,obj,.godot,.yang}/**';
@@ -41,10 +41,10 @@ function readRel(root: string, rel: string): string | null {
   try { return fs.readFileSync(path.join(root, rel), 'utf8'); } catch { return null; }
 }
 
-interface ProcResult { code: number | null; out: string; timedOut: boolean }
+export interface ProcResult { code: number | null; out: string; timedOut: boolean }
 
 /** 프로세스 실행 (셸 없이). timeoutMs 가 지나면 종료. */
-function proc(cmd: string, args: string[], opts: SpawnOptions & { timeoutMs?: number; signal?: AbortSignal; maxOut?: number; onOut?: (chunk: string) => void } = {}): Promise<ProcResult> {
+export function proc(cmd: string, args: string[], opts: SpawnOptions & { timeoutMs?: number; signal?: AbortSignal; maxOut?: number; onOut?: (chunk: string) => void } = {}): Promise<ProcResult> {
   return new Promise((resolve) => {
     let out = '';
     let timedOut = false;
@@ -65,7 +65,7 @@ function proc(cmd: string, args: string[], opts: SpawnOptions & { timeoutMs?: nu
 
 /** 로그인 셸 기준 PATH 에서 명령 찾기 (VS Code 를 Dock 에서 띄우면 PATH 가 짧다) */
 const whichCache = new Map<string, string | null>();
-async function which(cmd: string): Promise<string | null> {
+export async function which(cmd: string): Promise<string | null> {
   if (whichCache.has(cmd)) return whichCache.get(cmd)!;
   let found: string | null = null;
   if (process.platform === 'win32') {
@@ -82,7 +82,7 @@ async function which(cmd: string): Promise<string | null> {
 
 const exists = (p: string) => { try { fs.accessSync(p); return true; } catch { return false; } };
 
-async function loginPathEnv(): Promise<NodeJS.ProcessEnv> {
+export async function loginPathEnv(): Promise<NodeJS.ProcessEnv> {
   if (process.platform === 'win32') return {};
   const r = await proc('/bin/zsh', ['-lc', 'echo $PATH'], { timeoutMs: 8000 });
   return r.code === 0 ? { PATH: r.out.trim().split('\n').pop() } : {};
@@ -980,10 +980,7 @@ export async function runPlay(root: vscode.Uri, req: dk.PlayRequest, signal: Abo
   return { text: lines.join('\n'), screenshot: c.screenshot, errors: c.errors.length + c.failed.length, observed };
 }
 
-// ---- 완료 전 빌드 확인 (Gradle · Maven · tsc) ---------------------------------------------------------
-export interface BuildReport { ran: string[]; errors: bc.BuildError[]; other: number; note: string; text: string }
-
-async function tscBin(root: string, dir: string): Promise<string | null> {
+export async function tscBin(root: string, dir: string): Promise<string | null> {
   const exe = process.platform === 'win32' ? 'tsc.cmd' : 'tsc';
   for (let d = path.join(root, dir); ; d = path.dirname(d)) {
     const p = path.join(d, 'node_modules', '.bin', exe);
@@ -992,64 +989,6 @@ async function tscBin(root: string, dir: string): Promise<string | null> {
   }
   return null;
 }
-
-/** 바꾼 파일이 속한 빌드를 돌려 컴파일 오류를 찾는다. 이번 수정과 관련된 오류만 errors 에, 나머지는 개수만 */
-export async function buildCheck(rootUri: vscode.Uri, changed: string[], signal: AbortSignal, progress: (s: string) => void): Promise<BuildReport> {
-  const root = rootUri.fsPath;
-  const targets = bc.buildTargets(changed, (rel) => exists(path.join(root, rel)));
-  const report: BuildReport = { ran: [], errors: [], other: 0, note: '', text: '' };
-  const env = await loginPathEnv();
-  const notes: string[] = [];
-  for (const t of targets) {
-    if (signal.aborted) break;
-    const cwd = path.join(root, t.dir);
-    let cmd = '';
-    let args: string[] = [];
-    if (t.kind === 'gradle') {
-      const w = path.join(cwd, process.platform === 'win32' ? 'gradlew.bat' : 'gradlew');
-      cmd = exists(w) ? w : (await which('gradle')) ?? '';
-      args = ['classes', '-q', '--console=plain'];
-    } else if (t.kind === 'maven') {
-      const w = path.join(cwd, process.platform === 'win32' ? 'mvnw.cmd' : 'mvnw');
-      cmd = exists(w) ? w : (await which('mvn')) ?? '';
-      args = ['-q', '-DskipTests', '-B', 'compile'];
-    } else if (t.kind === 'flutter') {
-      const isFlutter = /\bflutter\s*:/.test(readRel(root, path.join(t.dir, 'pubspec.yaml')) ?? '');
-      cmd = (await which(isFlutter ? 'flutter' : 'dart')) ?? '';
-      args = isFlutter ? ['analyze', '--no-pub', '--no-fatal-infos', '--no-fatal-warnings'] : ['analyze', '--fatal-infos=false', '--fatal-warnings=false'];
-    } else {
-      cmd = (await tscBin(root, t.dir)) ?? '';
-      args = ['--noEmit', '-p', cwd, '--pretty', 'false'];
-    }
-    const label = `${t.kind === 'tsc' ? 'tsc --noEmit' : t.kind === 'gradle' ? 'gradle classes' : t.kind === 'flutter' ? 'flutter analyze' : 'mvn compile'} (${t.dir})`;
-    if (!cmd) { notes.push(`${label}: 실행 도구가 없어 건너뜀`); continue; }
-    progress(`🔨 빌드 확인 중: ${label} …`);
-    const r = await proc(cmd, args, { cwd, env, timeoutMs: t.kind === 'tsc' || t.kind === 'flutter' ? 240_000 : 600_000, signal });
-    report.ran.push(label);
-    if (r.timedOut) { notes.push(`${label}: 시간 초과 (확인 못 함)`); continue; }
-    const errs = bc.parseBuildErrors(t.kind, r.out, t.dir, root);
-    if (r.code !== 0 && !errs.length) { notes.push(`${label}: 실패했지만 코드 오류 위치를 찾지 못함 (의존성·환경 문제일 수 있음)\n${bc.failureTail(r.out)}`); continue; }
-    for (const e of errs) {
-      if (bc.relevantError(e, changed, (rel) => readRel(root, rel))) report.errors.push(e);
-      else report.other++;
-    }
-  }
-  report.note = notes.join('\n');
-  const lines: string[] = [];
-  if (report.errors.length) {
-    lines.push(`[빌드 확인] ${report.ran.join(', ')} → 이번 수정과 관련된 컴파일 오류 ${report.errors.length}개:`);
-    report.errors.slice(0, 12).forEach((e, i) => {
-      lines.push(`- ${e.file}:${e.line} ${e.message}`);
-      if (i < 5) { const src = readRel(root, e.file); if (src) lines.push(dk.excerpt(src, e.line, 2).split('\n').map((l) => `    ${l}`).join('\n')); }
-    });
-    if (report.errors.length > 12) lines.push(`- …${report.errors.length - 12}개 더`);
-  } else if (report.ran.length) lines.push(`[빌드 확인] ${report.ran.join(', ')} → 이번 수정 관련 컴파일 오류 없음 ✓`);
-  if (report.other) lines.push(`(이번 수정과 무관해 보이는 기존 오류 ${report.other}개는 제외)`);
-  if (report.note) lines.push(report.note);
-  report.text = lines.join('\n');
-  return report;
-}
-
 
 // ---- TEST: 테스트 실행 → 실패만 정리 ------------------------------------------------------------
 
@@ -1102,7 +1041,7 @@ export async function runTests(rootUri: vscode.Uri, targets: string[], signal: A
       else if (r.code !== 0 && sum.failed.length === 0) sum.ok = false;
     }
     if (!sum.passed && emptyTestRun(r.out)) sum.ok = false;
-    const tail = bc.failureTail(r.out.split('\n').filter((l) => !l.trim().startsWith('{')).join('\n'), 12);
+    const tail = failureTail(r.out.split('\n').filter((l) => !l.trim().startsWith('{')).join('\n'), 12);
     let text = dev.formatTestSummary(p.label, sum, tail) + ` (${Math.round((Date.now() - t0) / 1000)}초)`;
     if (!sum.ok) text += dev.installFailureHint(tail);
     out.push(text);

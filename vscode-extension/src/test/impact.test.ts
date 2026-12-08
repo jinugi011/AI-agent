@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import * as assert from 'node:assert/strict';
-import { changedDefinitions, definitions, impactNote, skipUsageFile, usagePattern } from '../impact';
+import { changedDefinitions, definitions, impactNote, skipUsageFile, usagePattern } from '../harness/impact';
 
 test('TS: changed function signature and removed export are detected; body-only edits are not', () => {
   const before = `export function getUser(id: string): User {\n  return db.get(id);\n}\nexport const fmt = (d: Date) => d.toISOString();\nfunction _local() {}\n`;

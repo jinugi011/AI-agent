@@ -1,0 +1,79 @@
+{
+  "version": 1,
+  "profiles": [
+    {
+      "id": "tsc", "label": "tsc --noEmit", "group": "ts",
+      "exts": ["ts", "tsx", "vue"], "exclude": "\\.d\\.ts$",
+      "markers": [], "nearest": ["tsconfig.json"],
+      "command": ["@tsc", "--noEmit", "-p", ".", "--pretty", "false"],
+      "timeoutSec": 240, "parser": "tsc"
+    },
+    {
+      "id": "dart", "label": "flutter/dart analyze", "group": "dart",
+      "exts": ["dart"], "exclude": "",
+      "markers": [], "nearest": ["pubspec.yaml"],
+      "command": ["@dart-analyze"],
+      "timeoutSec": 240, "parser": "dart"
+    },
+    {
+      "id": "gradle", "label": "gradle classes", "group": "jvm",
+      "exts": ["java", "kt"], "exclude": "\\.gradle\\.kts$",
+      "markers": ["gradlew", "gradlew.bat"], "nearest": ["build.gradle", "build.gradle.kts"],
+      "command": ["@gradle", "classes", "-q", "--console=plain"],
+      "timeoutSec": 600, "parser": "jvm"
+    },
+    {
+      "id": "maven", "label": "mvn compile", "group": "jvm",
+      "exts": ["java", "kt"], "exclude": "",
+      "markers": ["mvnw", "mvnw.cmd"], "nearest": ["pom.xml"],
+      "command": ["@maven", "-q", "-DskipTests", "-B", "compile"],
+      "timeoutSec": 600, "parser": "jvm"
+    },
+    {
+      "id": "python", "label": "python py_compile", "group": "py",
+      "exts": ["py"], "exclude": "",
+      "markers": [], "nearest": ["pyproject.toml", "setup.py", "requirements.txt"], "rootFallback": true,
+      "command": ["@python", "-m", "py_compile", "{files}"],
+      "timeoutSec": 60, "parser": "python"
+    },
+    {
+      "id": "go", "label": "go build", "group": "go",
+      "exts": ["go"], "exclude": "",
+      "markers": [], "nearest": ["go.mod"],
+      "command": ["go", "build", "./..."],
+      "timeoutSec": 300, "parser": "go"
+    },
+    {
+      "id": "cargo", "label": "cargo check", "group": "rust",
+      "exts": ["rs"], "exclude": "",
+      "markers": [], "nearest": ["Cargo.toml"],
+      "command": ["cargo", "check", "--quiet", "--message-format=short"],
+      "timeoutSec": 600, "parser": "rust"
+    }
+  ],
+  "parsers": {
+    "tsc": [
+      { "re": "^(.+?)\\((\\d+),\\d+\\): error (TS\\d+: .+)$", "file": 1, "line": 2, "msg": 3 }
+    ],
+    "dart": [
+      { "re": "^\\s*error\\s+•\\s+(.+?)\\s+•\\s+(.+?\\.dart):(\\d+):\\d+\\s+•", "file": 2, "line": 3, "msg": 1 },
+      { "re": "^\\s*error\\s+-\\s+(.+?\\.dart):(\\d+):\\d+\\s+-\\s+(.+?)\\s+-\\s+\\w+$", "file": 1, "line": 2, "msg": 3 }
+    ],
+    "jvm": [
+      { "re": "^(.+?\\.java):(\\d+): (?:error|오류): (.+)$", "file": 1, "line": 2, "msg": 3,
+        "extra": "^\\s*(symbol|location|기호|위치|required|found)\\s*:" },
+      { "re": "^e: (?:file://)?(.+?\\.kts?):(\\d+):\\d+ (.+)$", "file": 1, "line": 2, "msg": 3 },
+      { "re": "^e: (?:file://)?(.+?\\.kts?): \\((\\d+), \\d+\\): (.+)$", "file": 1, "line": 2, "msg": 3 },
+      { "re": "^\\[ERROR\\] (.+?\\.(?:java|kt)):\\[(\\d+),\\d+\\] (.+)$", "file": 1, "line": 2, "msg": 3 }
+    ],
+    "python": [
+      { "re": "File \"(.+?)\", line (\\d+)\\n(?:.*\\n){0,4}?(\\w*Error: .+)$", "file": 1, "line": 2, "msg": 3, "multiline": true }
+    ],
+    "go": [
+      { "re": "^(?:\\./)?(.+?\\.go):(\\d+):\\d+: (.+)$", "file": 1, "line": 2, "msg": 3 }
+    ],
+    "rust": [
+      { "re": "^(.+?\\.rs):(\\d+):\\d+: error(?:\\[\\w+\\])?: (.+)$", "file": 1, "line": 2, "msg": 3 }
+    ]
+  }
+}

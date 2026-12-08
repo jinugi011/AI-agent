@@ -1,0 +1,19 @@
+{
+  "name": "guideline \"새 Flutter 화면은 태블릿 레이아웃도\" → 규칙 검토에서 위반을 잡고 한 번 고치게 함",
+  "request": "설정 화면 새로 만들어줘",
+  "changeRequest": true,
+  "currentFile": "app/lib/main.dart",
+  "rules": [{ "id": "r0000000a", "scope": "project:app", "type": "guideline", "text": "새 Flutter 화면은 태블릿 레이아웃도 만든다" }],
+  "files": ["app/lib/main.dart", "app/pubspec.yaml"],
+  "ops": [
+    { "op": "after", "step": { "kind": "read", "paths": ["app/lib/main.dart"], "key": "READ app/lib/main.dart" }, "ok": true },
+    { "op": "before", "step": { "kind": "write", "paths": ["app/lib/screens/settings_screen.dart"], "key": "FILE settings 1" }, "expect": { "action": "run" } },
+    { "op": "after", "step": { "kind": "write", "paths": ["app/lib/screens/settings_screen.dart"], "key": "FILE settings 1" }, "ok": true, "existed": [false] },
+    { "op": "write", "file": "app/lib/screens/settings_screen.dart", "intended": "class SettingsScreen {}", "disk": "class SettingsScreen {}" },
+    { "op": "finish", "expect": { "kind": "review" } },
+    { "op": "review", "violations": [{ "id": "r0000000a", "reason": "태블릿 레이아웃(LayoutBuilder 분기)이 없음" }, { "id": "r-unknown", "reason": "없는 규칙은 무시" }] },
+    { "op": "finish", "expect": { "kind": "feedback", "contains": ["규칙 위반 [r0000000a]", "태블릿"], "notContains": ["r-unknown"] } },
+    { "op": "after", "step": { "kind": "edit", "paths": ["app/lib/screens/settings_screen.dart"], "key": "EDIT settings tablet" }, "ok": true, "existed": [true] },
+    { "op": "finish", "expect": { "kind": "done", "remaining": 0 } }
+  ]
+}

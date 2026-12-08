@@ -1,0 +1,19 @@
+{
+  "name": "같은 조회를 계속 반복 (0.9.27) → 코드로 차단, 파일이 바뀌면 다시 허용",
+  "request": "a.ts 의 foo 이름을 bar 로 바꿔줘",
+  "changeRequest": true,
+  "rules": [],
+  "files": ["a.ts"],
+  "ops": [
+    { "op": "before", "step": { "kind": "read", "paths": ["a.ts"], "key": "READ a.ts" }, "expect": { "action": "run" } },
+    { "op": "after", "step": { "kind": "read", "paths": ["a.ts"], "key": "READ a.ts" }, "ok": true },
+    { "op": "before", "step": { "kind": "read", "paths": ["a.ts"], "key": "READ a.ts" }, "expect": { "action": "block", "contains": "[이미 조회함]" } },
+    { "op": "after", "step": { "kind": "grep", "key": "GREP foo" }, "ok": true },
+    { "op": "before", "step": { "kind": "grep", "key": "GREP foo" }, "expect": { "action": "block", "contains": "[이미 조회함]" } },
+    { "op": "after", "step": { "kind": "edit", "paths": ["a.ts"], "key": "EDIT a.ts foo→bar" }, "ok": true, "existed": [true] },
+    { "op": "before", "step": { "kind": "edit", "paths": ["a.ts"], "key": "EDIT a.ts foo→bar" }, "expect": { "action": "block", "contains": "[이미 적용함]" } },
+    { "op": "before", "step": { "kind": "read", "paths": ["a.ts"], "key": "READ a.ts" }, "expect": { "action": "run" } },
+    { "op": "forgetQueries" },
+    { "op": "before", "step": { "kind": "grep", "key": "GREP foo" }, "expect": { "action": "run" } }
+  ]
+}

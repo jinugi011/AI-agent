@@ -62,6 +62,93 @@ object RemoteIndex {
 
     fun projectName(root: Path): String = root.fileName.toString()
 
+    data class IndexStatus(
+        val state: String,
+        val phase: String = "",
+        val done: Int = 0,
+        val total: Int = 0,
+        val files: Int = 0,
+        val chunks: Int = 0,
+        val registered: Boolean = false,
+        val error: String = "",
+    )
+
+    fun status(project: String): IndexStatus? = runCatching {
+        val enc = java.net.URLEncoder.encode(project, Charsets.UTF_8).replace("+", "%20")
+        val o = Clients.get("/api/index/status?project=$enc", 5)
+        fun s(k: String) = o.get(k)?.takeIf { !it.isJsonNull }?.asString ?: ""
+        fun n(k: String) = o.get(k)?.takeIf { !it.isJsonNull }?.asInt ?: 0
+        IndexStatus(
+            state = s("state").ifBlank { "missing" },
+            phase = s("phase"),
+            done = n("done"),
+            total = n("total"),
+            files = n("files"),
+            chunks = n("chunks"),
+            registered = o.get("registered")?.takeIf { !it.isJsonNull }?.asBoolean ?: false,
+            error = s("error"),
+        )
+    }.getOrNull()
+
+    fun formatProgress(st: IndexStatus?, elapsedSec: Long = 0): String {
+        if (st == null || st.state == "missing" || st.state == "stale") {
+            return "🔎 프로젝트 색인 준비 중… (${elapsedSec}초)"
+        }
+        if (st.state == "indexing") {
+            if (st.total > 0) return "🔎 프로젝트 색인 중 ${"%,d".format(st.done)}/${"%,d".format(st.total)} 파일 (n-gram)"
+            val phase = when (st.phase) { "queued" -> "대기 중"; "tokenize" -> "토큰화"; else -> "업로드/준비" }
+            return "🔎 프로젝트 색인 중 ($phase · ${elapsedSec}초)"
+        }
+        if (st.state == "ready") {
+            return if (st.files > 0) "✅ 프로젝트 색인 완료 (${"%,d".format(st.files)}개 파일)" else "✅ 프로젝트 색인 완료"
+        }
+        return "⚠️ 색인 오류: ${st.error.ifBlank { "알 수 없음" }} (색인 없이 진행)"
+    }
+
+    /** 색인이 끝날 때까지 1초마다 /api/index/status 로 진행률을 묻는다. 사용자가 '색인 없이 시작'을 누르면 즉시 반환. */
+    fun waitUntilReady(
+        project: String,
+        onProgress: (text: String, active: Boolean) -> Unit,
+        isSkipped: () -> Boolean,
+        isCancelled: () -> Boolean,
+        log: AgentLog? = null,
+        pollMs: Long = 1000L,
+        maxWaitMs: Long = 300_000L,
+        fetchStatus: (String) -> IndexStatus? = ::status,
+    ): String {
+        val t0 = System.currentTimeMillis()
+        while (System.currentTimeMillis() - t0 < maxWaitMs) {
+            if (isCancelled()) {
+                onProgress("색인 대기를 중단했습니다.", false)
+                return "cancelled"
+            }
+            if (isSkipped()) {
+                onProgress("⏭️ 색인 없이 시작함 (백그라운드에서 색인 계속 진행)", false)
+                log?.line("[원격 색인] $project: 사용자가 '색인 없이 시작' 선택")
+                return "skipped"
+            }
+            val st = fetchStatus(project)
+            val sec = ((System.currentTimeMillis() - t0) / 1000L).coerceAtLeast(0L)
+            if (st?.state == "ready") {
+                onProgress(formatProgress(st, sec), false)
+                log?.line("[원격 색인] $project: 완료 (${st.files}개 파일 · ${sec}s)")
+                return "ready"
+            }
+            if (st?.state == "error" || !st?.error.isNullOrBlank()) {
+                onProgress(formatProgress(st?.copy(state = "error"), sec), false)
+                return "error"
+            }
+            onProgress(formatProgress(st, sec), true)
+            val stepEnd = System.currentTimeMillis() + pollMs
+            while (System.currentTimeMillis() < stepEnd) {
+                if (isSkipped() || isCancelled()) break
+                Thread.sleep(minOf(100L, (stepEnd - System.currentTimeMillis()).coerceAtLeast(1L)))
+            }
+        }
+        onProgress("⏱️ 색인 대기 시간 초과 — 백그라운드에서 계속 진행하며 먼저 시작합니다.", false)
+        return "skipped"
+    }
+
     fun ensure(root: Path, log: AgentLog, force: Boolean = false, arch: String = "auto", name: String = "") {
         val project = name.ifBlank { projectName(root) }
         if (!force && System.currentTimeMillis() - (indexedAt[project] ?: 0) < REINDEX_AFTER_MS) return

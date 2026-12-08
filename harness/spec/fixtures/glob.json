@@ -1,0 +1,47 @@
+[
+ {
+  "path": "frontend/src/styles/a.ts",
+  "glob": "frontend/src/styles/**",
+  "match": true
+ },
+ {
+  "path": "lib/a.dart",
+  "glob": "**/*.dart",
+  "match": true
+ },
+ {
+  "path": "a.dart",
+  "glob": "**/*.dart",
+  "match": true
+ },
+ {
+  "path": "lib/x/a.dart",
+  "glob": "lib/*.dart",
+  "match": false
+ },
+ {
+  "path": "Lib/A.DART",
+  "glob": "lib/*.dart",
+  "match": true
+ },
+ {
+  "path": "./src/a.ts",
+  "glob": "src/?.ts",
+  "match": true
+ },
+ {
+  "path": "src/ab.ts",
+  "glob": "src/?.ts",
+  "match": false
+ },
+ {
+  "path": "db\\migration\\V1.sql",
+  "glob": "db/migration/**",
+  "match": true
+ },
+ {
+  "path": "src/a.ts.bak",
+  "glob": "src/*.ts",
+  "match": false
+ }
+]

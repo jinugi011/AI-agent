@@ -1,45 +1,19 @@
 #!/usr/bin/env bash
-# 로컬 코딩 에이전트 전체 기동: Qdrant → Rust 엔진 → FastAPI → Vite
-# 사용법: scripts/dev.sh            (전부 실행)
-#        scripts/dev.sh download   (모델만 내려받기)
+# 개발용 전체 기동 (launchd 서비스를 끈 상태에서): Rust 서버(:8010 · :18091 · llama-server) → Vite(:5173)
+# 사용법: scripts/dev.sh
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-MODEL_REPO="${MODEL_REPO:-unsloth/Qwen3.6-35B-A3B-GGUF}"
-MODEL_FILE="${MODEL_FILE:-Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf}"
-export ENGINE_MODEL_PATH="${ENGINE_MODEL_PATH:-$ROOT/models/$MODEL_FILE}"
-export ENGINE_PORT="${ENGINE_PORT:-18091}"
-export ENGINE_URL="${ENGINE_URL:-http://127.0.0.1:$ENGINE_PORT}"
-API_PORT="${API_PORT:-8010}"
-
-download_model() {
-  if [[ ! -f "$ENGINE_MODEL_PATH" ]]; then
-    echo "▶ 모델 다운로드: $MODEL_REPO/$MODEL_FILE"
-    "$ROOT/backend/.venv/bin/hf" download "$MODEL_REPO" "$MODEL_FILE" --local-dir "$ROOT/models"
-  fi
-}
-
-if [[ "${1:-}" == "download" ]]; then
-  download_model
-  exit 0
-fi
+STATE="${AGENT_STATE_DIR:-$ROOT/data}"
+[[ -f "$STATE/agent.env" ]] && { set -a; . "$STATE/agent.env"; set +a; }
 
 pids=()
 cleanup() { for p in "${pids[@]}"; do kill "$p" 2>/dev/null || true; done; }
 trap cleanup EXIT INT TERM
 
-echo "▶ Qdrant"
-docker compose -f "$ROOT/docker-compose.vector.yml" up -d qdrant
-
-download_model
-
-echo "▶ Rust 엔진 빌드/실행 (:$ENGINE_PORT)"
-(cd "$ROOT/engine" && cargo build --release --quiet)
-"$ROOT/engine/target/release/agent-engine" --model "$ENGINE_MODEL_PATH" --port "$ENGINE_PORT" &
-pids+=($!)
-
-echo "▶ FastAPI (:$API_PORT)"
-(cd "$ROOT/backend" && .venv/bin/uvicorn app.main:app --host 127.0.0.1 --port "$API_PORT") &
+echo "▶ Rust 서버 빌드/실행 (:${API_PORT:-8010} · :${ENGINE_PORT:-18091})"
+(cd "$ROOT" && cargo build --release --quiet -p yang-server)
+"$ROOT/target/release/yang-server" &
 pids+=($!)
 
 echo "▶ Frontend (:5173)"

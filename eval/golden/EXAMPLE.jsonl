@@ -1,0 +1,9 @@
+// 복사해서 <프로젝트이름>.jsonl 로 저장하고 실제 요청·정답 파일로 바꾸세요 (// 줄은 무시)
+{"q": "작업 허가서 목록 카드에 번호 표시해줘", "expect": ["ptw_list_screen.dart"]}
+{"q": "장바구니 옆 낮/밤 버튼 없애줘", "expect": ["Header.tsx"]}
+{"q": "로그인 화면 비밀번호 찾기 링크 색상 변경", "expect": ["LoginScreen.tsx", "login_screen.dart"]}
+{"q": "결제 내역 목록에서 환불 상태 배지 추가", "expect": ["OrderHistory.tsx", "order_history.dart"]}
+{"q": "공통 API 에러 인터셉터에서 401 토큰 재발급", "expect": ["auth_interceptor.dart", "apiClient.ts"]}
+{"q": "대시보드 월별 통계 막대 차트 툴팁 포맷 수정", "expect": ["MonthlyChart.tsx", "dashboard_chart.dart"]}
+{"q": "프로필 설정 화면에서 알림 수신 토글 저장", "expect": ["SettingsScreen.tsx", "settings_screen.dart"]}
+{"q": "검색 필터 모달 초기화 버튼 동작 수정", "expect": ["FilterModal.tsx", "filter_panel.dart"]}
