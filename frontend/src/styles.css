@@ -1179,3 +1179,36 @@ a.ra-btn.disabled { opacity: .45; }
 .ra-term-box { height: 420px; background: #0b1220; padding: 4px; }
 .sa-grid .ra-panel { grid-column: 1 / -1; }
 .aw-hint { display: block; margin-top: 6px; color: #8ea3bf; font-size: .82rem; }
+
+/* 코드 질문 (CodeQA.jsx) */
+.qa-page .pc-messages { height: 60vh; }
+.qa-info { color: #9fb0c9; }
+.qa-phase { color: #9fb0c9; margin-top: 8px; font-style: italic; }
+.qa-failed { border-color: rgba(248, 113, 113, 0.5); }
+.qa-md { margin-top: 8px; line-height: 1.75; }
+.qa-md p { margin: 0 0 4px; }
+.qa-md code { background: rgba(148, 163, 184, 0.14); padding: 1px 6px; border-radius: 6px; font-size: .86em; }
+.qa-gap { height: 8px; }
+.qa-h { font-weight: 700; color: #e6edf6; margin: 10px 0 4px; }
+.qa-h1, .qa-h2 { font-size: 1.05rem; }
+.qa-li { position: relative; margin: 2px 0; }
+.qa-bullet { display: inline-block; min-width: 18px; color: #9ec3ff; }
+.qa-code { background: #0b1324; border: 1px solid #2b3c56; border-radius: 10px; padding: 12px 14px; overflow-x: auto; font-size: .82rem; line-height: 1.55; margin: 8px 0; white-space: pre; }
+.qa-path { background: rgba(79, 140, 255, 0.12); color: #b9d0ff; border: 1px solid rgba(79, 140, 255, 0.35); border-radius: 6px; padding: 0 6px; font: inherit; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .84em; cursor: pointer; min-height: 0; }
+.qa-path:hover { background: rgba(79, 140, 255, 0.25); }
+.qa-sources { margin-top: 12px; color: #9fb0c9; font-size: .85rem; }
+.qa-sources summary { cursor: pointer; }
+.qa-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.qa-meta { display: block; margin-top: 10px; color: #7f93ae; font-size: .78rem; }
+.qa-viewer-backdrop { position: fixed; inset: 0; background: rgba(3, 7, 18, 0.7); display: flex; align-items: center; justify-content: center; z-index: 50; padding: 24px; }
+.qa-viewer { background: #0f1a2d; border: 1px solid #2b3c56; border-radius: 14px; width: min(1100px, 100%); max-height: 88vh; display: flex; flex-direction: column; padding: 16px; }
+.qa-viewer-head { display: flex; align-items: center; gap: 12px; margin-bottom: 10px; }
+.qa-viewer-head code { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #c7d7ee; }
+.qa-viewer-head small { color: #fbbf24; }
+.qa-file { flex: 1; overflow: auto; margin: 0; }
+.qa-ln { display: inline-block; width: 44px; color: #55677f; user-select: none; text-align: right; margin-right: 14px; }
+.qa-table-wrap { overflow-x: auto; margin: 8px 0; }
+.qa-table { border-collapse: collapse; font-size: .86rem; min-width: 50%; }
+.qa-table th, .qa-table td { border: 1px solid #2b3c56; padding: 5px 10px; text-align: left; vertical-align: top; }
+.qa-table th { background: rgba(79, 140, 255, 0.1); color: #c7d7ee; }
+.qa-hr { border: 0; border-top: 1px solid #2b3c56; margin: 12px 0; }

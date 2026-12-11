@@ -2,7 +2,7 @@
   "name": "local-coding-agent",
   "displayName": "Yang Coding",
   "description": "Yang Coding — 로컬 코딩 모델(Rust + llama.cpp)로 자연어 채팅을 통해 코딩하는 에이전트",
-  "version": "0.12.1",
+  "version": "0.12.4",
   "publisher": "local",
   "license": "UNLICENSED",
   "private": true,
@@ -85,6 +85,15 @@
         "command": "localAgent.openSettings",
         "title": "Yang Coding: 설정 열기",
         "icon": "$(gear)"
+      },
+      {
+        "command": "localAgent.connectAgents",
+        "title": "Yang Coding: 외부 AI 연결 (Claude · Codex · Antigravity)",
+        "icon": "$(plug)"
+      },
+      {
+        "command": "localAgent.disconnectAgents",
+        "title": "Yang Coding: 외부 AI 연결 해제"
       }
     ],
     "menus": {
@@ -95,19 +104,24 @@
           "group": "navigation@0"
         },
         {
-          "command": "localAgent.showLog",
+          "command": "localAgent.connectAgents",
           "when": "view == localAgent.chat",
           "group": "navigation@1"
         },
         {
-          "command": "localAgent.newChat",
+          "command": "localAgent.showLog",
           "when": "view == localAgent.chat",
           "group": "navigation@2"
         },
         {
-          "command": "localAgent.openSettings",
+          "command": "localAgent.newChat",
           "when": "view == localAgent.chat",
           "group": "navigation@3"
+        },
+        {
+          "command": "localAgent.openSettings",
+          "when": "view == localAgent.chat",
+          "group": "navigation@4"
         }
       ],
       "editor/context": [
@@ -260,6 +274,11 @@
             ],
             "default": "summary",
             "description": "대화가 컨텍스트 한도를 넘을 때 압축 방법. 같은 파일의 예전 READ 결과 정리는 항상 먼저 합니다. 직접 압축: /compact"
+          },
+          "localAgent.keepAwake": {
+            "type": "boolean",
+            "default": true,
+            "description": "에이전트가 작업하는 동안 이 PC 가 잠들지 않게 합니다 (화면은 꺼져도 됨 · 작업이 끝나면 자동 해제). 에이전트는 이 PC 의 확장 안에서 돌기 때문에 PC 가 잠들면 작업이 멈춥니다. macOS 는 노트북 뚜껑을 닫으면 여전히 잠듭니다."
           },
           "localAgent.refinePrompt": {
             "type": "string",

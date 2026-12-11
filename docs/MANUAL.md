@@ -119,13 +119,26 @@ scripts/agent.sh start
 | 메뉴 | 내용 |
 |---|---|
 | Yang Coding | 원격 프로젝트 등록·색인 상태 · 아키텍처·코딩 규칙 보기 · **작업 전달**(특정 PC의 IDE에 작업 보내기) · 규칙 |
+| 코드 질문 | 색인된 프로젝트의 코드·구조와 Yang Coding 자체(하네스 규칙·엔진 컨텍스트 크기 등)를 자연어로 묻고 답하기. 답의 파일 경로를 누르면 원문, 답마다 프롬프트·캐시 토큰 / 컨텍스트 창 표시. 파일은 고치지 않음 (4.5) |
 | 원격 접속 | Tailscale 경로 상태 · 최근 원격 접속 기록 |
 | 접속 토큰 | 기기별 토큰 발급(한 번만 표시, 서버엔 해시만) · 폐기 · 기본 토큰 재발급 · **MCP 설정 문구 복사** |
 | 플러그인 | VS Code · IntelliJ · Android Studio 최신 설치 파일 다운로드 |
 
 ### 4.4 MCP — 다른 AI의 서브 에이전트로 쓰기
 
-| 클라이언트 | 설정 |
+**쉬운 방법 — 플러그인 메뉴**: VS Code는 Yang Coding 채팅 창 제목줄의 🔌 버튼(명령 팔레트 `Yang Coding: 외부 AI 연결`), IntelliJ는 도구 창 제목줄의 🔌 버튼 또는 **Tools → Yang Coding → 외부 AI 연결**.
+Claude Code · Codex · Google Antigravity 중 고르면 플러그인이 지금 쓰는 서버 주소(로컬 `127.0.0.1:8010/mcp` / 원격은 서버 주소 + 토큰)로 등록한다. 각 AI의 새 세션부터 `yang` 도구가 보인다. 해제는 `외부 AI 연결 해제`.
+
+| 클라이언트 | 메뉴가 쓰는 곳 |
+|---|---|
+| Claude Code | `claude mcp add -s user --transport http yang <url> [--header "Authorization: Bearer <토큰>"]` (CLI가 없으면 `~/.claude.json`) |
+| Codex | `~/.codex/config.toml` → `[mcp_servers.yang]` `url` · `http_headers` · `tool_timeout_sec = 1800` |
+| Google Antigravity | `~/.gemini/config/mcp_config.json` → `mcpServers.yang.serverUrl` · `headers` · `timeoutSeconds` |
+
+바꾸기 전 파일은 `<파일>.yang-bak`으로 한 번 남기고, 토큰이 들어가므로 권한 600으로 쓴다.
+**두 창으로 쓰기**: IDE에 Claude(또는 Codex · Antigravity) 창과 Yang Coding 창을 같이 띄우고, Claude에게 `ide_task`로 맡기라고 하면 Yang 창이 작업을 받아(승인 1회) 고치고 하네스로 검증한다. 로컬 모드에서도 작업을 받는다.
+
+| 클라이언트 | 직접 설정 |
 |---|---|
 | Claude Code (같은 맥) | `claude mcp add --transport http yang http://127.0.0.1:8010/mcp` |
 | Claude Code (다른 PC) | `claude mcp add --transport http yang http://<맥>.ts.net:18010/mcp --header "Authorization: Bearer <토큰>"` |
@@ -142,6 +155,16 @@ scripts/agent.sh start
 - `task`는 영어로, 대상 파일·기대 결과·제약을 구체적으로 쓴다. 답 언어는 `answer_language`(기본 `en`).
 - 모델은 한 번에 요청 하나다. **IDE 대화 요청이 대기 중인 MCP 요청보다 먼저** 처리되고, MCP는 대기 순번을 진행 알림으로 받는다.
 - MCP 호출은 작업 로그(`data/ide_logs/`)에 남는다.
+
+### 4.5 코드 질문 (웹)
+
+웹 관리 화면 **코드 질문**에서 프로젝트를 고르고 묻는다. 예) "프로젝트 구조는?", "하네스는 어떤 기준으로 검증해?", "컨텍스트 크기는?"
+
+- 서버(`POST /api/ask`)가 IDE와 같은 검색(`/api/context`: n-gram + 용어집 + LLM 검색어 확장)으로 관련 코드를 찾고, 프롬프트를
+  **시스템 정보**(엔진 설정 · `harness/spec/README.md` · 계획서 9-2~9-4) → **프로젝트**(색인 상태 · 규칙 · 아키텍처 문서 · 폴더 구조 · 상위 파일 원문 2개 · 검색 조각 · 작업 기록) → 대화 이력(최근 8개) → 질문 순서로 만든다.
+- 답은 최대 3,000토큰, 스트리밍. 대화는 브라우저에 프로젝트별로 저장된다 (**새 대화**로 비움).
+- 색인된 프로젝트만 고를 수 있다. 답이 오래된 코드를 말하면 IDE에서 프로젝트를 다시 색인한다.
+- 원격 토큰 요청에는 열려 있지 않다 (로컬 · 본인 Tailscale 계정만).
 
 ## 5. 원격 PC에서 쓰기 (Tailscale 권장)
 
@@ -197,6 +220,7 @@ scripts/nas.sh backup | status | disconnect
 | `GET /api/engine/status` · `POST /api/engine/start|stop` · `GET /api/models` | 엔진 (모델은 하나) |
 | `POST /api/llm/generate` | 생성 중계 (일반 · NDJSON 스트림) |
 | `POST /api/context` | 검색 결과 + 규칙 + 아키텍처 + 작업 기록 (`hits[].source/content/score`) |
+| `POST /api/ask` · `GET /api/ask/file` | 웹 코드 질문 (NDJSON 스트림) · 색인된 파일 원문 |
 | `GET /api/index/status` | 색인 상태 · 진행률 |
 | `POST /api/remote/index` · `GET /api/remote/projects` · `DELETE /api/remote/projects/{name}` · `GET /api/remote/pending` | 원격 프로젝트 등록 · 전체/부분 색인 · 삭제 |
 | `/api/remote/work/agents` · `/api/remote/work/tasks/*` | 작업 전달 큐 (claim · heartbeat · cancel · resume) |

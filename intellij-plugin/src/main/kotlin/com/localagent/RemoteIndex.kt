@@ -9,7 +9,7 @@ import kotlin.io.path.isRegularFile
 import kotlin.io.path.name
 import kotlin.io.path.relativeTo
 
-/** 원격 모드: 이 PC 의 프로젝트 파일을 서버(맥)로 올려 벡터화 (VS Code remoteIndex.ts 와 동일 규칙). */
+/** 원격 모드: 이 PC 의 프로젝트 파일을 서버(맥)로 올려 n-gram 색인 (VS Code remoteIndex.ts 와 동일 규칙). */
 object RemoteIndex {
     private val EXCLUDED = setOf(
         "vendor", "third_party", "thirdparty", "external", "llama_cpp", "llama.cpp", "ggml", "deps", // 외부 라이브러리 (업로드 한도를 앱 코드에 쓰도록)
@@ -58,6 +58,11 @@ object RemoteIndex {
         return out
     }
     private const val REINDEX_AFTER_MS = 6 * 3600_000L
+
+    /** 이번 세션에서 색인이 'ready' 였던 프로젝트 — 이후 백그라운드 갱신(indexing) 중에는 기다리지 않고 기존 색인으로 바로 시작 */
+    private val readyOnce = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    fun markReady(project: String) { readyOnce += project }
+    fun wasReady(project: String): Boolean = project in readyOnce
     private val indexedAt = ConcurrentHashMap<String, Long>()
 
     fun projectName(root: Path): String = root.fileName.toString()
@@ -130,6 +135,7 @@ object RemoteIndex {
             val st = fetchStatus(project)
             val sec = ((System.currentTimeMillis() - t0) / 1000L).coerceAtLeast(0L)
             if (st?.state == "ready") {
+                markReady(project)
                 onProgress(formatProgress(st, sec), false)
                 log?.line("[원격 색인] $project: 완료 (${st.files}개 파일 · ${sec}s)")
                 return "ready"
@@ -177,7 +183,7 @@ object RemoteIndex {
         val res = Clients.post("/api/remote/index", mapOf("project" to project, "files" to files, "arch" to arch, "client_path" to root.toString()), 600)
         indexedAt[project] = System.currentTimeMillis()
         val profile = res.getAsJsonObject("project")?.get("profile")?.asString?.ifBlank { null } ?: "감지 안 됨"
-        log.line("[원격 색인] 서버에서 벡터화 시작 · 프로필 $profile · ${"%.1f".format((System.currentTimeMillis() - t0) / 1000.0)}s")
+        log.line("[원격 색인] 서버에서 n-gram 색인 시작 · 프로필 $profile · ${"%.1f".format((System.currentTimeMillis() - t0) / 1000.0)}s")
     }
 
     /** 웹 관리 페이지에서 '원격 PC 경로'로 등록한 프로젝트(PC 대기)를 이 PC 에서 찾아 올린다. */

@@ -35,6 +35,7 @@ data class EditorContext(
 )
 
 // 대화 예산은 엔진 컨텍스트에 맞춰 정한다 (Clients.contextCharBudget: 32K → 45k자 · 64K 이상 → 110k자 ≈ 3.5만 토큰)
+private const val SUMMARY_MAX_TOKENS = 2500  // 대화 압축 요약 길이 상한 (1500 은 요약이 잘렸다, 2026-12-08)
 private const val COMPACT_TARGET = 0.6         // 넘치면 예산의 60% 까지 한 번에 (자주 조금씩 줄이면 엔진 KV 재사용이 깨짐)
 
 private fun indent(s: String, max: Int = 40): String {
@@ -322,22 +323,35 @@ $tree"""
         fun size() = system.length + synchronized(history) { Compress.chars(history) }
         if (!force && size() <= budget) return false
         val before = size()
-        val saved = synchronized(history) { Compress.dropStaleReads(history) }
-        if (saved > 0) log.line("[대화 압축] 예전 READ 결과 정리 −${"%,d".format(saved)}자")
-        if (!force && size() <= budget * COMPACT_TARGET) return true
+        // 1) 예전 READ 결과 지우기는 복사본에 먼저 해 본다 — 그것만으로 충분하면 요약 없이 끝낸다.
+        //    요약이 필요하면 원본 그대로 요약을 부탁한다: 앞부분이 엔진 KV 캐시와 같아 요약 요청이 1초 안에 시작된다
+        //    (먼저 지우면 대화 중간이 바뀌어 1만 토큰 넘게 다시 읽음, 2026-12-08 실측 압축 1회 22초). VS Code agent.ts 와 같게.
         val snapshot = synchronized(history) { history.toList() }
+        val trimmed = snapshot.toMutableList()
+        val saved = Compress.dropStaleReads(trimmed)
+        fun useTrimmed() = synchronized(history) {
+            history.clear(); history.addAll(trimmed)
+            log.line("[대화 압축] 예전 READ 결과 정리 −${"%,d".format(saved)}자")
+        }
+        if (!force && system.length + Compress.chars(trimmed) <= budget * COMPACT_TARGET) {
+            useTrimmed()
+            return true
+        }
+        var summarized = false
         if ((AgentSettings.current.compressMode == "summary" || force) && snapshot.size >= 3 && !cancelled.get()) {
             val t0 = System.currentTimeMillis()
             emit(mapOf("type" to "notice", "level" to "info", "text" to "🗜️ 대화 압축 중 — 지금까지 작업을 모델이 요약합니다 (${"%,d".format(before)}자 → 목표 ${"%,d".format((budget * COMPACT_TARGET).toInt())}자 이하)…"))
             try {
                 val (text, _) = Clients.stream(listOf(ChatMessage("system", system)) + snapshot + ChatMessage("user", Compress.SUMMARY_PROMPT),
-                    1500, 0.2, streamHandle, { cancelled.get() }, think = false) { }
+                    SUMMARY_MAX_TOKENS, 0.2, streamHandle, { cancelled.get() }, think = false) { }
                 if (text.trim().length > 80) {
                     synchronized(history) {
                         val rebuilt = Compress.rebuildWithSummary(history, text, turnRequest)
                         history.clear(); history.addAll(rebuilt)
                         if (turnRequest != null) turnRequest = history.first()
+                        Compress.dropStaleReads(history) // 요약 뒤 남은 최근 메시지 안의 낡은 READ 도 정리
                     }
+                    summarized = true
                     log.line("[대화 압축] 모델 요약으로 교체: ${"%,d".format(before)}자 → ${"%,d".format(size())}자 (${(System.currentTimeMillis() - t0) / 1000}s)\n${text.trim().take(1500)}")
                     emit(mapOf("type" to "notice", "level" to "info", "text" to "🗜️ 압축 완료: ${"%,d".format(before)}자 → ${"%,d".format(size())}자 (${(System.currentTimeMillis() - t0) / 1000}초)"))
                     if (size() <= budget) return true
@@ -347,6 +361,8 @@ $tree"""
                 log.line("[대화 압축] 모델 요약 실패 → 규칙으로 줄입니다: ${e.message}", "error")
             }
         }
+        // 요약을 안 했거나 실패/부족: READ 정리본으로 바꾸고 규칙으로 줄인다
+        if (!summarized && saved > 0) useTrimmed()
         return compactHistory(system.length, stateNote) || saved > 0
     }
 
@@ -427,6 +443,8 @@ $tree"""
         cancelled.set(false)
         val checkpoint = Checkpoint().also { lastCheckpoint = it }
         emit(mapOf("type" to "busy", "busy" to true))
+        // 작업 중에는 이 PC 가 잠들지 않게 (화면은 꺼져도 됨) — 에이전트 루프가 여기서 돌기 때문
+        val releaseAwake: () -> Unit = if (AgentSettings.current.keepAwake) KeepAwake.acquire { log.line(it, "error") } else ({ })
         val started = System.currentTimeMillis()
         var steps = 0
         var outcome = "완료"
@@ -486,6 +504,10 @@ $tree"""
                                 }
                             }
                         }
+                        st?.state == "indexing" && RemoteIndex.wasReady(projName) -> {
+                            // 이미 색인된 프로젝트의 백그라운드 갱신 중 → 기다리지 않고 기존 색인으로 바로 시작
+                            log.line("[원격 색인] $projName: 백그라운드 갱신 중 — 기존 색인으로 바로 시작")
+                        }
                         st?.state == "indexing" -> {
                             val idxId = "idx-${System.currentTimeMillis()}"
                             RemoteIndex.waitUntilReady(
@@ -498,6 +520,7 @@ $tree"""
                         }
                         st?.state == "ready" -> {
                             // 이미 색인됨 → 대기 없이 6시간 주기 백그라운드 갱신만
+                            RemoteIndex.markReady(projName)
                             com.intellij.openapi.application.ApplicationManager.getApplication().executeOnPooledThread {
                                 runCatching { RemoteIndex.ensure(root, log) }.onFailure { log.line("[원격 색인] 실패: ${it.message}", "error") }
                             }
@@ -1060,6 +1083,7 @@ $tree"""
             emit(mapOf("type" to "notice", "level" to if (cancelled.get()) "info" else "error",
                 "text" to if (cancelled.get()) "중단했습니다." else (e.message ?: e.toString())))
         } finally {
+            releaseAwake()
             if (cancelled.get()) outcome = "중단"
             directionState.running = false
             directionState.filesRead = checkpoint.readPaths.take(20)

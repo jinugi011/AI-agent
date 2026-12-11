@@ -6,6 +6,7 @@ import * as vscode from 'vscode';
 import { OutputAgentLog } from './agentLog';
 import { syncPendingProjects } from './remoteIndex';
 import { ChatViewProvider } from './chatView';
+import { connectAgents, disconnectAgents } from './mcpConnect';
 import { backend, getDefaultServer, initClients, isRemote, SECRET_CF_ID, SECRET_CF_SECRET, SECRET_TOKEN, serverUrl, setDefaultServer, setSecret } from './clients';
 import { OriginalContentProvider, stopAllServers } from './tools';
 
@@ -170,6 +171,8 @@ export async function activate(ctx: vscode.ExtensionContext) {
       isRemote() ? vscode.window.showWarningMessage('원격 모드입니다. 백엔드는 서버(맥)에서 실행됩니다.') : startBackend(ctx, true)),
     vscode.commands.registerCommand('localAgent.configureRemote', configureRemote),
     vscode.commands.registerCommand('localAgent.changeServer', changeServer),
+    vscode.commands.registerCommand('localAgent.connectAgents', connectAgents),
+    vscode.commands.registerCommand('localAgent.disconnectAgents', disconnectAgents),
     vscode.commands.registerCommand('localAgent.openAdmin', () => {
       const u = serverUrl() || vscode.workspace.getConfiguration('localAgent').get<string>('backendUrl', 'http://127.0.0.1:8010');
       return vscode.env.openExternal(vscode.Uri.parse(u));

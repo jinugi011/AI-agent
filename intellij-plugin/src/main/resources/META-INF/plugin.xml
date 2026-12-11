@@ -26,5 +26,12 @@
       <add-to-group group-id="EditorPopupMenu" anchor="last"/>
       <keyboard-shortcut keymap="$default" first-keystroke="meta shift L"/>
     </action>
+    <group id="LocalAgent.ToolsMenu" text="Yang Coding" popup="true">
+      <add-to-group group-id="ToolsMenu" anchor="last"/>
+      <action id="LocalAgent.ConnectAgents" class="com.localagent.ConnectAgentsAction"
+              text="외부 AI 연결 (Claude · Codex · Antigravity)" description="Claude Code · Codex · Antigravity 에 Yang Coding 을 MCP 서브 에이전트로 등록"/>
+      <action id="LocalAgent.DisconnectAgents" class="com.localagent.DisconnectAgentsAction"
+              text="외부 AI 연결 해제" description="외부 AI 에서 Yang Coding MCP 등록을 지운다"/>
+    </group>
   </actions>
 </idea-plugin>

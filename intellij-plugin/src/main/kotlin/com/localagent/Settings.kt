@@ -29,6 +29,7 @@ class AgentSettings : PersistentStateComponent<AgentSettings.Data> {
         var temperature: Double = 0.35, // 코드 검색·EDIT 정확도와 반복 방지 균형값 (0.3 미만은 반복 루프 위험)
         var harnessVerify: Boolean = true, // 하네스 ③: 수정 전 기준선 → 끝내기 전 검사·관련 테스트 (새로 생긴 오류만)
         var harnessRuleReview: Boolean = true, // 하네스 ④: 지침(guideline) 규칙이 있으면 끝날 때 한 번 위반 검토
+        var keepAwake: Boolean = true, // 작업 중에는 이 PC 잠자기 방지 (화면은 꺼져도 됨)
         var pinSystemPrompt: Boolean = true, // 성능: 같은 대화에서 시스템 프롬프트 유지 + 바뀐 섹션만 이번 메시지에 추가
         var compressMode: String = "summary", // 대화 압축: summary(모델 요약) · trim(잘라내기)
         var refinePrompt: String = "button", // 요청 다듬기: button · always · off
@@ -127,6 +128,7 @@ class AgentConfigurable : Configurable {
     private val maxSteps = com.intellij.ui.JBIntSpinner(30, 1, 100)
     private val harnessVerify = javax.swing.JCheckBox("검증: 수정 전 기준선을 재고 끝내기 전에 검사·관련 테스트 (새로 생긴 오류만 최대 3번 돌려줌)")
     private val harnessRuleReview = javax.swing.JCheckBox("규칙 검토: 지침 규칙이 있으면 끝날 때 바뀐 부분이 지침을 어기는지 한 번 확인")
+    private val keepAwake = javax.swing.JCheckBox("작업 중에는 이 PC 가 잠들지 않게 (화면은 꺼져도 됨 · 작업이 끝나면 자동 해제)")
     private val pinSystemPrompt = javax.swing.JCheckBox("성능: 같은 대화에서 시스템 프롬프트 유지 (바뀐 폴더 구조·git·코딩 방법만 이번 요청에 추가 · 이어지는 요청이 빨라짐)")
     private val refinePrompt = combo(
         Opt("button", "button — ✨ 다듬기 버튼을 누를 때만 요청 정리"),
@@ -219,6 +221,8 @@ class AgentConfigurable : Configurable {
             .addTooltip("바꾼 파일에 해당하는 검사(tsc·Gradle·dart analyze 등)·require_check 규칙·짝 테스트를 첫 수정 직전과 끝내기 전에 돌려, 원래 있던 오류는 빼고 새로 생긴 것만 에이전트에게 돌려줍니다.")
             .addComponentToRightColumn(harnessRuleReview)
             .addTooltip("/rule 로 추가한 지침(guideline)이 있을 때만 동작합니다. 모델 호출이 한 번 늘어납니다.")
+            .addComponentToRightColumn(keepAwake)
+            .addTooltip("에이전트는 이 PC 의 IDE 안에서 돌기 때문에 PC 가 잠들면 작업이 멈춥니다. macOS 는 노트북 뚜껑을 닫으면 여전히 잠듭니다.")
             .addComponentToRightColumn(pinSystemPrompt)
             .addTooltip("켜면 이어지는 요청에서 엔진이 대화 앞부분을 재사용해 빨라집니다. 끄면(기본) 매 요청마다 최신 폴더 구조·git 정보로 다시 만듭니다 (이전 방식).")
             .addLabeledComponent("요청 다듬기", refinePrompt)
@@ -261,6 +265,7 @@ class AgentConfigurable : Configurable {
             maxSteps.number != s.maxSteps || harnessVerify.isSelected != s.harnessVerify || harnessRuleReview.isSelected != s.harnessRuleReview || maxTokens.number != s.maxTokens || temp() != s.temperature ||
             tIdle.number != s.timeoutIdle || tGen.number != s.timeoutGeneration || tTurn.number != s.timeoutTurnMinutes ||
             tRetries.number != s.timeoutRetries || tRequest.number != s.timeoutRequest ||
+            keepAwake.isSelected != s.keepAwake ||
             pinSystemPrompt.isSelected != s.pinSystemPrompt || refinePrompt.value() != s.refinePrompt
     }
 
@@ -283,6 +288,7 @@ class AgentConfigurable : Configurable {
         s.harnessRuleReview = harnessRuleReview.isSelected
         s.maxTokens = maxTokens.number
         s.temperature = temp()
+        s.keepAwake = keepAwake.isSelected
         s.pinSystemPrompt = pinSystemPrompt.isSelected
         s.refinePrompt = refinePrompt.value()
         s.timeoutIdle = tIdle.number.let { if (it in 0..19) 20 else it }
@@ -311,6 +317,7 @@ class AgentConfigurable : Configurable {
         harnessRuleReview.isSelected = s.harnessRuleReview
         maxTokens.number = s.maxTokens.coerceIn(256, 32768)
         temperature.text = s.temperature.toString()
+        keepAwake.isSelected = s.keepAwake
         pinSystemPrompt.isSelected = s.pinSystemPrompt
         refinePrompt.select(s.refinePrompt)
         tIdle.number = s.timeoutIdle; tGen.number = s.timeoutGeneration; tTurn.number = s.timeoutTurnMinutes

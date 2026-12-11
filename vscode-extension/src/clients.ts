@@ -120,6 +120,12 @@ function cfg() {
   };
 }
 
+/** 외부 AI(Claude Code · Codex · Antigravity)에 등록할 MCP 주소와 토큰 — 지금 이 플러그인이 쓰는 서버와 같다 */
+export function mcpTarget(): { url: string; token: string } {
+  const c = cfg();
+  return { url: `${c.backend}/mcp`, token: c.remote ? (secretCache.get(SECRET_TOKEN) ?? '') : '' };
+}
+
 /** 원격 모드 인증 헤더 */
 function authHeaders(): Record<string, string> {
   if (!isRemote()) return {};
@@ -207,10 +213,11 @@ let engineCtx = 0;
 export function engineContextTokens(): number { return engineCtx; }
 
 /** 대화 기록 예산 (글자): 엔진 컨텍스트에서 출력·생각·시스템 몫(2만 토큰)을 빼고 코드 기준 2.5자/토큰.
- *  최소 45k(예전 값) · 최대 110k(≈3.5만 토큰: 실측 6만 토큰까지 27 tok/s, 10만 토큰은 16 tok/s 로 느려져 상한을 둠) */
+ *  최소 45k(예전 값) · 최대 220k(≈7.5만 토큰). 예전 상한 110k 는 27B 모델 실측(10만 토큰 16 tok/s) 기준이었다.
+ *  Qwen4(llama-server)는 9.5만 토큰에서도 43~58 tok/s 이고, 110k 로는 128K 컨텍스트의 30% 만 쓰고 압축이 2분마다 돌았다 (2026-12-08). */
 export function contextCharBudget(ctx = engineCtx): number {
   if (!ctx) return 45_000;
-  return Math.max(45_000, Math.min(110_000, Math.round((ctx - 20_000) * 2.5)));
+  return Math.max(45_000, Math.min(220_000, Math.round((ctx - 20_000) * 2.5)));
 }
 
 export const engine = {

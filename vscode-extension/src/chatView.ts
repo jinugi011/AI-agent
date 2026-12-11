@@ -63,7 +63,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     );
     const root = vscode.workspace.workspaceFolders?.[0]?.uri;
     if (root) ctx.subscriptions.push(new RemoteInbox({
-      target: () => isRemote() && vscode.workspace.workspaceFolders?.[0]?.uri.fsPath === root.fsPath ? { project: remoteProjectName(root), workspace: root.fsPath } : undefined,
+      // 로컬 모드도 받는다: 같은 맥의 Claude Code · Codex · Antigravity 가 MCP ide_task 로 이 창에 작업을 보낸다
+      target: () => vscode.workspace.workspaceFolders?.[0]?.uri.fsPath === root.fsPath ? { project: remoteProjectName(root), workspace: root.fsPath } : undefined,
       busy: () => this.session.running || !!this.workflowAbort,
       approve: async (text, signal) => {
         await vscode.commands.executeCommand('localAgent.chat.focus');

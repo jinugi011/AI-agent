@@ -148,7 +148,7 @@ class RemoteWorkInbox(
 
     private fun tick() {
         if (closed) return
-        if (!Clients.remote) { requestStop(); maintainActive(); return }
+        // 로컬 모드도 받는다: 같은 맥의 Claude Code · Codex · Antigravity 가 MCP ide_task 로 이 창에 작업을 보낸다
         runCatching { Clients.post("/api/remote/work/agents", mapOf("id" to id, "key" to key,
             "project" to RemoteIndex.projectName(root), "workspace" to root.toString(),
             "protocol_version" to 2,

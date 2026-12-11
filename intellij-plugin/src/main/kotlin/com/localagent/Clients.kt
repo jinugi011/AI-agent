@@ -64,6 +64,10 @@ object Clients {
     val remote: Boolean get() = AgentSettings.current.mode == "remote"
     private val backendBase: String get() = (if (remote) DefaultServer.effective() else AgentSettings.current.backendUrl).trimEnd('/')
 
+    /** 외부 AI(Claude Code · Codex · Antigravity)에 등록할 MCP 주소와 토큰 — 지금 이 플러그인이 쓰는 서버와 같다 */
+    fun mcpTarget(): McpConfig.Target =
+        McpConfig.Target("$backendBase/mcp", if (remote) AgentSecrets.get(AgentSecrets.TOKEN)?.trim().orEmpty() else "")
+
     /** 원격 모드 인증 헤더 (토큰은 IntelliJ PasswordSafe = macOS 키체인에 보관) */
     private fun authHeaders(): Map<String, String> {
         if (!remote) return emptyMap()
@@ -147,9 +151,10 @@ object Clients {
     @Volatile var engineCtx = 0
 
     /** 대화 기록 예산 (글자): 엔진 컨텍스트에서 출력·생각·시스템 몫(2만 토큰)을 빼고 코드 기준 2.5자/토큰.
-     *  최소 45k(예전 값) · 최대 110k(≈3.5만 토큰: 실측 6만 토큰까지 27 tok/s, 10만 토큰은 16 tok/s 로 느려져 상한을 둠) — VS Code clients.ts 와 같게 */
+     *  최소 45k(예전 값) · 최대 220k(≈7.5만 토큰). 예전 상한 110k 는 27B 모델 실측(10만 토큰 16 tok/s) 기준이었다.
+     *  Qwen4(llama-server)는 9.5만 토큰에서도 43~58 tok/s 이고, 110k 로는 압축이 2분마다 돌았다 (2026-12-08) — VS Code clients.ts 와 같게 */
     fun contextCharBudget(ctx: Int = engineCtx): Int =
-        if (ctx <= 0) 45_000 else ((ctx - 20_000) * 2.5).toInt().coerceIn(45_000, 110_000)
+        if (ctx <= 0) 45_000 else ((ctx - 20_000) * 2.5).toInt().coerceIn(45_000, 220_000)
 
     /** 스트리밍 생성. cancel 핸들의 스트림을 닫으면 연결이 끊겨 엔진도 생성을 멈춘다. */
     fun stream(

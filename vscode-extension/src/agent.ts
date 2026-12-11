@@ -5,13 +5,14 @@ import * as vscode from 'vscode';
 import { AGENT_WORKFLOW_RULES, ApprovalKind, autoFixRequest, errorLocations, requestGuidance, shouldAskApproval, rememberable, similar, TurnVerification, VerificationResult, VerificationStatus, announcesAction, wantsChange, unclosedBlock, markdownOnlyFiles, REFINE_SYSTEM, refineUserMessage, cleanRefined } from './agentWorkflow';
 import { folderTree, gitNow, gitStable } from './workspace';
 import { backend, ChatMessage, contextCharBudget, engine, isRemote, refreshServerTimeouts, retryableError, timeouts } from './clients';
-import { ensureRemoteIndex, fetchIndexStatus, remoteProjectName, syncPendingProjects, waitForIndexReady } from './remoteIndex';
+import { ensureRemoteIndex, fetchIndexStatus, markIndexReady, remoteProjectName, syncPendingProjects, waitForIndexReady, wasIndexReady } from './remoteIndex';
 import { describeCall, parseToolCalls, stripToolBlocks, ToolCall, toolDocs } from './protocol';
 import { DEBUG_RULES } from './debugkit';
 import { envSummary, runDepsAction, runTests } from './debugRunner';
 import { depsFollowUp, relatedTests } from './devkit';
 import { findRepetition } from './repetition';
 import { dropStaleReads, historyChars, rebuildWithSummary, SUMMARY_PROMPT } from './compress';
+import { acquireKeepAwake } from './keepAwake';
 import * as fs from 'fs';
 import { Checkpoint, cleanRel, executeTool, findUsages, OriginalContentProvider, preflightWrite, readText, resolveInRoot, ToolHost, UiEvent } from './tools';
 import { changedDefinitions, impactNote } from './harness/impact';
@@ -91,6 +92,7 @@ function attachmentBlock(atts: Attachment[], paths: Map<string, string>): string
 
 const READ_ONLY = new Set(['read', 'list', 'grep', 'find', 'outline', 'symbol', 'refs', 'search', 'check']);
 // 대화 예산은 엔진 컨텍스트에 맞춰 정한다 (clients.contextCharBudget: 32K → 45k자 · 64K 이상 → 110k자 ≈ 3.5만 토큰)
+const SUMMARY_MAX_TOKENS = 2500;     // 대화 압축 요약 길이 상한 (1500 은 요약이 잘렸다, 2026-12-08)
 const COMPACT_TARGET = 0.6;          // 넘치면 예산의 60% 까지 한 번에 줄인다 (자주 조금씩 줄이면 엔진 KV 재사용이 깨짐)
 
 // 시스템 프롬프트는 대화 중 바뀌지 않는 내용만 담는다 → 엔진 KV 캐시 재사용으로 다음 요청이 빨라짐.
@@ -368,9 +370,18 @@ export class AgentSession {
     const size = () => system.length + historyChars(this.history);
     if (!force && size() <= budget) return false;
     const before = size();
-    const saved = dropStaleReads(this.history);
-    if (saved) this.log.line(`[대화 압축] 예전 READ 결과 정리 −${saved.toLocaleString()}자`, 'info');
-    if (!force && size() <= budget * COMPACT_TARGET) return true;
+    // 1) 예전 READ 결과 지우기는 복사본에 먼저 해 본다 — 그것만으로 충분하면 요약 없이 끝낸다.
+    //    요약이 필요하면 원본 그대로 요약을 부탁한다: 앞부분이 엔진 KV 캐시와 같아 요약 요청이 1초 안에 시작된다
+    //    (먼저 지우면 대화 중간이 바뀌어 1만 토큰 넘게 다시 읽음, 2026-12-08 실측 압축 1회 22초).
+    const trimmed = [...this.history];
+    const saved = dropStaleReads(trimmed);
+    const trimmedSize = system.length + historyChars(trimmed);
+    if (!force && trimmedSize <= budget * COMPACT_TARGET) {
+      this.history = trimmed;
+      this.log.line(`[대화 압축] 예전 READ 결과 정리 −${saved.toLocaleString()}자`, 'info');
+      return true;
+    }
+    let summarized = false;
     const mode = vscode.workspace.getConfiguration('localAgent').get<string>('compressMode', 'summary');
     if ((mode === 'summary' || force) && this.history.length >= 3 && !signal.aborted) {
       const t0 = Date.now();
@@ -378,10 +389,12 @@ export class AgentSession {
       try {
         let think = 0;
         const { text } = await engine.stream([{ role: 'system', content: system }, ...this.history, { role: 'user', content: SUMMARY_PROMPT }],
-          { maxTokens: 1500, temperature: 0.2, signal, think: false }, () => { think++; });
+          { maxTokens: SUMMARY_MAX_TOKENS, temperature: 0.2, signal, think: false }, () => { think++; });
         if (text.trim().length > 80) {
           this.history = rebuildWithSummary(this.history, text, this.turnRequest);
           if (this.turnRequest) this.turnRequest = this.history[0];
+          summarized = true;
+          dropStaleReads(this.history); // 요약 뒤 남은 최근 메시지 안의 낡은 READ 도 정리 (어차피 이번에 새로 읽힘)
           this.log.line(`[대화 압축] 모델 요약으로 교체: ${before.toLocaleString()}자 → ${size().toLocaleString()}자 (${((Date.now() - t0) / 1000).toFixed(0)}s)\n${text.trim().slice(0, 1500)}`, 'info');
           this.emit({ type: 'notice', level: 'info', text: `🗜️ 압축 완료: ${before.toLocaleString()}자 → ${size().toLocaleString()}자 (${((Date.now() - t0) / 1000).toFixed(0)}초)` });
           if (size() <= budget) return true;
@@ -390,6 +403,11 @@ export class AgentSession {
         if (signal.aborted) throw e;
         this.log.line(`[대화 압축] 모델 요약 실패 → 규칙으로 줄입니다: ${e?.message ?? e}`, 'error');
       }
+    }
+    // 요약을 안 했거나 실패/부족: READ 정리본으로 바꾸고 규칙으로 줄인다
+    if (!summarized && saved) {
+      this.history = trimmed;
+      this.log.line(`[대화 압축] 예전 READ 결과 정리 −${saved.toLocaleString()}자`, 'info');
     }
     return this.compactHistory(system.length, stateNote) || saved > 0;
   }
@@ -463,6 +481,9 @@ export class AgentSession {
     this.approvalsAlways.delete('target'); // '이번 요청에선 묻지 않기'는 요청 하나에만
     this.approvalsAlways.delete('deps');
     this.emit({ type: 'busy', busy: true });
+    // 작업 중에는 이 PC 가 잠들지 않게 (화면은 꺼져도 됨) — 에이전트 루프가 여기서 돌기 때문
+    const releaseAwake = vscode.workspace.getConfiguration('localAgent').get<boolean>('keepAwake', true)
+      ? acquireKeepAwake((m) => this.log.line(m, 'error')) : () => undefined;
     const started = Date.now();
     let steps = 0;
     let outcome = '완료';
@@ -536,6 +557,9 @@ export class AgentSession {
                 });
               }
             }
+          } else if (st?.state === 'indexing' && wasIndexReady(projName)) {
+            // 이미 색인된 프로젝트의 백그라운드 갱신 중 → 기다리지 않고 기존 색인으로 바로 시작
+            this.log.line(`[원격 색인] ${projName}: 백그라운드 갱신 중 — 기존 색인으로 바로 시작`, 'info');
           } else if (st?.state === 'indexing') {
             const idxId = `idx-${Date.now()}`;
             await waitForIndexReady(projName, {
@@ -546,6 +570,7 @@ export class AgentSession {
             });
           } else if (st?.state === 'ready') {
             // 이미 색인됨 → 대기 없이 6시간 주기 백그라운드 갱신만
+            markIndexReady(projName);
             ensureRemoteIndex(root, this.log).catch((e) => this.log.line(`[원격 색인] 실패: ${e.message}`, 'error'));
           } else if (!st) {
             await ensureRemoteIndex(root, this.log).catch((e) => this.log.line(`[원격 색인] 실패: ${e.message}`, 'error'));
@@ -1157,6 +1182,7 @@ export class AgentSession {
         this.emit({ type: 'notice', level: 'error', text: e?.message ?? String(e) });
       }
     } finally {
+      releaseAwake();
       if (abort.signal.aborted) outcome = '중단';
       this.directionState.running = false;
       this.directionState.filesRead = [...checkpoint.readPaths].slice(0, 20);

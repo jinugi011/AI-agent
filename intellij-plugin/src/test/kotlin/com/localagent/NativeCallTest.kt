@@ -150,8 +150,8 @@ class ContextBudgetTest {
     fun followsEngineCtx() {
         assertEquals(45_000, Clients.contextCharBudget(0))
         assertEquals(45_000, Clients.contextCharBudget(32768))
-        assertEquals(110_000, Clients.contextCharBudget(65536))
-        assertEquals(110_000, Clients.contextCharBudget(131072))
+        assertEquals(113_840, Clients.contextCharBudget(65536))
+        assertEquals(220_000, Clients.contextCharBudget(131072))
         assertEquals(72_880, Clients.contextCharBudget(49152))
     }
 }

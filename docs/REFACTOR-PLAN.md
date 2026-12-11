@@ -39,9 +39,6 @@
 | Phase 2 (기능 삭제) | **완료** (2026-12-07). 백엔드 `pytest` 75개 · VS Code `npm test` 102개 · `gradlew test` 70개 통과. 플러그인 0.11.0 (VS Code · IntelliJ · Android Studio). 계획과 다른 점은 Phase 2 결과 참고 |
 | 하네스·제약 재작성 (Phase H) | **구현 완료** (9-10). VS Code 0.10.0 · IntelliJ/Android Studio 0.10.0 빌드, `npm test` 103개 · `gradlew test` 72개 · 백엔드 135개 통과, `eval/harness_cases` 6개를 두 플러그인 모두 통과 |
 | Phase 3 (Rust 서버 골격·엔진 연결) | **완료** (2026-12-07). `cargo test` 15개 · 백엔드 `pytest` 75개. Python 백엔드를 끈 상태에서 플러그인 클라이언트(`out/clients.js`)가 로컬(:18091)·원격(:8010, gzip) 모두 스트리밍. 예전 `engine/`(브리지·FFI 크레이트) 삭제 |
-| Phase 4·5 (원격 이식 · n-gram · MCP · 튜닝) | **완료** (2026-12-07~08). Python 프록시 삭제, 검색 `gEHS` hit@6 96% · `gEHS_Mobile` 95% · `babecare` 100% |
-| Phase 6 (전환과 정리) | **완료** (2026-12-08). 상태 폴더 `data/` 이전 · `backend/` 삭제 · 설치 스크립트·문서·평가 정리 · 플러그인 0.12.1. 새 PC 설치 검증은 남음 |
-| Phase 7 (Python 런타임 제거 · MLX 재검토) | **완료** (2026-12-08). 운영 스크립트의 `python3` 9곳을 `plutil`로 교체 → 운영에 Python 불필요. MLX는 n-gram 표를 GPU 밖에 둘 방법이 아직 없어 llama.cpp 유지 |
 
 ### 0-1. 언어를 바꿔서 빨라지는 것과 그렇지 않은 것
 
@@ -325,14 +322,12 @@ llama-server -m models/Qwen4-35B-A3B-GGUF/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00
 
 ### Phase 0 — 준비와 기준치 측정 (0.5일)
 
-- [x] 현재 커밋되지 않은 변경(backend/app/config.py, preferences.py, sysadmin.py, vector_store.py, engine/ollama_bridge.py, intellij-plugin 빌드 산출물 등)을 정리해 커밋하고 `pre-refactor` 태그를 단다.
-- [x] `refactor/rust-mlx` 브랜치를 만든다.
-- [x] 기준치를 측정해 `docs/refactor-baseline.md`에 기록한다: `coding_eval.py` 통과 건수, `rag_eval.py` 점수(Qdrant + 임베딩 기준, 골든셋 4개 모두 — n-gram 교체의 비교 기준), 짧은 요청과 긴 요청 각각의 TTFT·tok/s, 백엔드 기동 시간, 원격 색인 시간(gehs 7,294파일 기준), 메모리 사용량.
-- [ ] ~~남기는 엔드포인트(2-1)의 요청·응답 골든 파일을 저장한다.~~ **생략** (2026-12-08): Python 백엔드를 지워 더는 만들 수 없다. 호환성은 Phase 3~4에서 플러그인 실사용(로컬·원격·Tailscale 경로, `remote-e2e.js`)과 `cargo test`로 확인했다.
+- [ ] 현재 커밋되지 않은 변경(backend/app/config.py, preferences.py, sysadmin.py, vector_store.py, engine/ollama_bridge.py, intellij-plugin 빌드 산출물 등)을 정리해 커밋하고 `pre-refactor` 태그를 단다.
+- [ ] `refactor/rust-mlx` 브랜치를 만든다.
+- [ ] 기준치를 측정해 `docs/refactor-baseline.md`에 기록한다: `coding_eval.py` 통과 건수, `rag_eval.py` 점수(Qdrant + 임베딩 기준, 골든셋 4개 모두 — n-gram 교체의 비교 기준), 짧은 요청과 긴 요청 각각의 TTFT·tok/s, 백엔드 기동 시간, 원격 색인 시간(gehs 7,294파일 기준), 메모리 사용량.
+- [ ] 남기는 엔드포인트(2-1)의 요청·응답 골든 파일을 저장한다.
 
 **완료 기준**: 기준치 문서와 골든 파일이 커밋되어 있다.
-
-→ 2026-12-08: `pre-refactor` 태그(76cff20) · 브랜치 · 기준치 문서는 있었으나 리팩토링 결과 전체가 커밋되지 않은 상태였다. Phase 7 뒤에 한 번에 커밋했다. `intellij-plugin/build-android/`(빌드 산출물)는 git 추적에서 뺐다(파일은 그대로, `/api/downloads`가 사용).
 
 ### Phase 1 — 추론 엔진 검증 (1일) — 완료 (2026-12-07)
 
@@ -409,74 +404,38 @@ Rust로 옮길 범위를 줄이고, 삭제만으로 생기는 문제를 먼저 �
 
 **완료 기준**: 남기는 엔드포인트 전부가 골든 비교 테스트를 통과하고, `rag_eval.py` hit@6가 Qdrant 기준보다 5%p 넘게 떨어지지 않으며, Qdrant가 삭제되어 있다.
 
-#### Phase 4 결과 — 계획과 다른 점 (2026-12-07)
-
-모든 4-1 ~ 4-8 이식을 완료했다. Tailscale 원격 경로(`:18010`)에서 토큰 인증(`/api/health`, `/api/context`, `/api/llm/generate` 스트리밍, `/api/remote/work/tasks`, `/api/remote/index`, `/api/index/status`)과 외부 미인증 요청 `401` 거절을 확인했다. Claude Code에 `http://127.0.0.1:8010/mcp`를 등록해 `Connected` 상태와 `search_code`, `code_task(patch)` 5/5 통과(`coding_cases.json`), `ide_task`, IDE 우선순위 큐(IDE 요청이 대기 중인 MCP 요청을 앞질러 먼저 완료), `yang-server mcp`(stdio)까지 검증했다. 웹 관리 화면의 토큰 페이지(`TokenManager.jsx`)에 클라이언트별 MCP 설정 문구 복사 UI를 추가했고, VS Code·IntelliJ(Swing 포함) 플러그인에 `/api/index/status` 첫 실행 흐름과 "색인 없이 시작" 버튼을 넣었다.
-
-| 항목 | 계획 | 실제 | 이유 |
-|---|---|---|---|
-| FTS5 형식 | 일반 FTS5 (`ngram-1`) | **contentless FTS5 (`content=''`, `contentless_delete=1`, 형식 `ngram-2`)** | 본문은 `chunks` 테이블에만 저장해 DB 크기와 쓰기 시간을 절반 이하로 줄임 |
-| 원본 파일 저장 | 청크만 저장 | **`sources` 테이블에 파일 원문도 함께 저장** | MCP `code_task(patch)`가 모델 출력(`FILE` 블록)을 정확한 원본과 비교해 unified diff를 만들기 위해 필요 |
-| Python 프록시 (`proxy.rs`) | Phase 4 끝까지 유지 | **삭제** | 남길 API 전체를 Rust로 이식 완료해 Python 백엔드(:8011) 중계가 불필요 |
-| `ide_task` 오프라인 처리 | `queued`로 남기고 `get_task`가 안내 | **즉시 오류 반환 + `code_task` 대안 안내** | 원격 작업 큐는 온라인 IDE 세션(`agent_id`)과 90초 리스에 묶여 있다. IDE가 꺼진 상태에서 `queued`로 두면 상위 에이전트가 무의미하게 대기하다 `disconnected` 되므로 즉시 알려 `code_task`로 전환하게 하는 편이 명확하다 |
-| 웹 터미널 (WebSocket) | 미결정 | **옮기지 않음** | SSH(Tailscale 사설망)로 대체 가능하고 보안 표면을 줄이기 위해 제외 |
-| 검색 품질 (Phase 4 직후 → Phase 5 튜닝) | `gEHS` Qdrant 대비 -5%p 이내 | Phase 4 직후 `gEHS` hit@6 **83%** → Phase 5 튜닝 후 **`gEHS` 96% · `gEHS_Mobile` 95% · `babecare` 100%** | 문서 감점 강화·원본/확장 가중치 분리·자동 용어집 적용으로 대폭 상승 |
-
 ### Phase 5 — 성능 튜닝과 검증 (2일)
 
-- [x] 5-2 프롬프트 순서 적용 후 같은 프로젝트에서 연속 요청 시 TTFT 측정 (`-ub 512` 채택, 캐시 적중 TTFT 1.0~1.4s).
-- [x] `gEHS_Mobile` 검색 품질 튜닝: 코드 수정 요청에서 문서(`.md`, `docs/`) 감점 강화(`-0.08` → `-0.38`, `.yang/`·`.cxx/` `-0.45`), 원본 질문 식별자와 확장 영어 식별자 가중치 분리 (`search_hits_with_extra`).
-- [x] 용어집 자동 생성: `arch::analyze` 및 `POST /api/arch/{project}/glossary`에서 `glossary/<project>.json`을 자동 생성·저장 (`gehs` 47개, `gehs_mobile` 48개, `babecare` 38개).
-- [x] 골든셋 보강 및 측정: `gEHS_Mobile.jsonl`(20문항), `babecare.jsonl`(10문항), `EXAMPLE.jsonl`(8문항), `YANGShopping.jsonl`(8문항) 보강 후 `eval/rag_eval.py`로 3가지 모드(끔 / 용어집만 / 용어집+LLM) 비교 측정.
-- [x] 원격 색인 시간·검색 지연·기동 시간·메모리 측정 및 `docs/refactor-baseline.md` "이후" 섹션 갱신.
-  - 서버 기동(모델 로드 제외): **24.2 ms** (목표 1초 이내)
-  - 전체 n-gram 색인: `gehs`(14,243청크) **2.1s**, `gehs_mobile`(2,088청크) **0.2s**
-  - 상주 메모리 RSS: `yang-server` **12.7 MB** (llama-server 25.4GB 별도)
-  - 검색어 확장 결정: `gEHS_Mobile`에서 LLM 확장이 hit@6를 60% → **95%**(+35%p)로 끌어올리고 지연은 콜드 0.67s / 캐시 75ms이므로 **용어집 + LLM 확장 기본값 유지**.
+- [ ] 5-2 프롬프트 순서 적용 후 같은 프로젝트에서 연속 요청 시 TTFT 측정 (캐시 적중 확인).
+- [ ] Phase 1에서 정한 비트·컨텍스트를 기준으로 top_k, 검색 청크 수, 프롬프트 캐시 개수를 조정한다. 컨텍스트 16k 안에 ①~⑥이 들어가는지 확인한다.
+- [ ] 원격 색인 시간 측정 (gehs 7,294파일, gehs_mobile 627파일). 임베딩 계산이 없어지므로 크게 줄어야 한다.
+- [ ] 검색 지연 측정: 용어집만 쓴 경우와 LLM 검색어 확장을 쓴 경우의 `/api/context` 응답 시간과 `rag_eval.py` 점수를 비교해 기본값을 정한다.
+- [ ] 결과를 `docs/refactor-baseline.md`에 "이후" 열로 추가한다.
+
+**목표치** (Phase 0 측정 후 확정):
+
+| 항목 | 목표 |
+|---|---|
+| `coding_eval.py` 통과 건수 | 기준치 이상 |
+| 같은 프로젝트 두 번째 요청 TTFT | 기준치의 50% 이하 |
+| 서버 기동 (모델 로드 제외) | 1초 이내 |
+| 원격 전체 색인 (7,294파일) | 기준치의 20% 이하 (임베딩 계산 없음) |
+| `/api/context` 검색 (LLM 확장 제외) | 50ms 이내 |
+| 서버 상주 메모리 (모델 제외) | 기준치의 30% 이하 |
 
 ### Phase 6 — 전환과 정리 (1일)
 
-- [x] `backend/` 삭제 (2026-12-08, 사용자 확인). `backend/eval/` → `eval/`, `backend/data/agent_state/` → `data/` 이전 (서비스 중지 → 이동 → `server-mode.sh reload`). Python 코드는 태그 `pre-refactor`와 git 기록에 남아 있다.
-- [x] 코드·스크립트 기본 경로를 `data/`로 변경: `server/src/config.rs`, `scripts/*.sh`, 플러그인 빌드(`write-server.js`, `build.gradle.kts`)의 `backend/data/agent_state` 대체 경로 삭제. `.gitignore` 정리.
-- [x] `install.sh`를 Rust 단일 서버 + `data/` 구조로 다시 작성: Python venv·Qdrant·Docker·이미지/옛 모델 단계 삭제, Qwen4 GGUF(`UD-Q4_K_XL` + `mmproj-F16` + `engram Q8_0`) 다운로드와 `agent.env`의 `ENGINE_MODEL_PATH` 기록, 웹 관리 화면 `npm run build`, 예전 `backend/data/agent_state`가 있으면 `data/`로 이동. 예전 옵션(`--vision`·`--skip-docker`·`--imagegen`)은 받아서 무시.
-- [x] `scripts/` 정리: `nas.sh`의 문서 RAG(`/api/nas/docs`, 삭제된 API) 제거 → 백업 전용, 백업 경로를 `AGENT_STATE_DIR` 기준으로. `server-mode.sh`·`remote-setup.sh`·`tailscale.sh`·`tunnel.sh`·`ddns.sh`의 "백엔드·Docker" 문구를 Yang 서버 기준으로. launchd 이름(`com.localagent.engine`·`com.localagent.watchdog`) 유지, `server-mode.sh on`이 `com.localagent.backend.plist(.disabled)`를 지운다.
-- [x] `eval/` 정리: `coding_eval.py`를 삭제된 Python `app.coding_agent` 대신 **MCP `code_task`(patch)** 로 다시 작성 → 5/5 통과 (2026-12-08). `engine_bench.py` 코퍼스를 git 태그 `pre-refactor`에서 읽도록 변경 (`backend/` 삭제 뒤에도 같은 입력).
-- [x] `README.md`, `docs/MANUAL.md` 다시 작성 (Rust `yang-server`, n-gram 색인, MCP, 원격·보안, 평가). 리팩토링 전 매뉴얼은 태그 `pre-refactor`에.
-- [x] 플러그인 0.12.1 빌드: VS Code `.vsix` (`npm test` 102개) · IntelliJ `.zip` · Android Studio `.zip` (`gradlew test` 각 73개). `cargo test` 통과. 기본 서버 주소는 `YANG_SERVER_URL`로 넣음 (`data/tailscale_url`이 아직 없어서).
-- [x] 구버전 `.vsix` 정리 (0.12.0 · 0.12.1만 남김).
+- [ ] `backend/` 삭제 (단, `backend/eval/`은 `eval/`로 옮겨 유지).
+- [ ] `install.sh`, `scripts/dev.sh`, `scripts/service.sh`, `scripts/watchdog.sh`, `scripts/remote-setup.sh`를 새 구조(바이너리 1개 + Homebrew llama-server)에 맞게 수정. Python 엔진 브리지와 Qdrant(Docker) 설치·기동 단계 삭제.
+- [ ] 쓰지 않는 스크립트 검토: `nas.sh`(NAS 문서 기능 삭제), `ddns.sh`, `tunnel.sh`, `tailscale.sh`는 원격 접속에 쓰이므로 확인 후 결정.
+- [ ] `README.md`, `docs/MANUAL.md` 갱신.
+- [ ] 플러그인 버전을 올려 배포 (VS Code 0.10.0, IntelliJ 동일). `vscode-extension/`의 오래된 `.vsix` 45개는 최신 2개만 남기고 정리.
 
 **완료 기준**: 새 PC에서 `install.sh` → `local-agent start`로 기동되고, 원격 PC 플러그인이 등록·색인·코딩·작업 전달을 모두 수행한다.
-
-#### Phase 6 결과 (2026-12-08)
-
-- 이전 후 확인: launchd 로그 경로 `data/`, 색인 `gehs` 14,303청크 · `gehs_mobile` 2,088 · `babecare` 182 모두 `ready`, `/api/context` 검색 정상, `watchdog.sh status` 전부 정상(Tailscale 원격 경로 포함), 토큰 없는 원격 요청 401, `rag_eval.py gEHS_Mobile` hit@6 95% (Phase 5와 같음), `coding_eval.py` 5/5.
-- `data/`에 남은 예전 기능 파일(`art/`, `imagegen.log`, `mcp_servers.json`, `repos.json`, `repomap/`, `jobs/`, `plugin-backups/`, `backup*`, `qdrant-export/` 등)은 지우지 않았다. 쓰지 않으므로 필요 없으면 정리한다.
-- 남은 확인: **새 PC에서 `install.sh` 실행**과 원격 PC 플러그인 0.12.1 실사용 (완료 기준).
 
 ### Phase 7 — (선택) Python 런타임 제거
 
 - MLX 쪽에서 n-gram 표를 GPU 밖에 둘 수 있게 되면 MLX 전환을 다시 검토한다 (4장). 속도·품질이 `engine_bench.py`·`model_eval.py` 기준치 이상일 때만 바꾼다.
-
-#### Phase 7 결과 (2026-12-08)
-
-**① Python 런타임 제거 — 완료.** 운영 경로(서버·설치·서비스 스크립트)에는 이제 Python이 필요 없다.
-
-| 위치 | 전 | 후 |
-|---|---|---|
-| 서버·엔진 | (Phase 3~6에서 Rust로 이식, `backend/` 삭제) | `yang-server` + llama-server |
-| `install.sh` | Python venv · pip · `hf` (venv) | Python 없음, `hf`는 Homebrew `huggingface-cli` |
-| `scripts/tailscale.sh` · `tunnel.sh` · `watchdog.sh` · `remote-setup.sh` | `python3 -c` 로 JSON 파싱 (9곳) | macOS 기본 `plutil -extract` (`jget` 함수). 토큰·Tailscale 주소·계정·로그인 상태·Cloudflare 터널 id |
-| `eval/*.py` | — | 개발용 평가만 `python3` 표준 라이브러리 (`coding_eval.py`의 수락 테스트는 pytest 필요) |
-
-- 확인: `watchdog.sh status` 전부 정상(원격 경로 이름을 `plutil`로 얻음), `tailscale.sh token` · `status`(주소·로그인·접속 확인) 정상.
-- 함께 고친 것: `tailscale.sh status`가 이 맥에서 보낸 토큰 없는 요청이 200이면 "차단되지 않음"으로 잘못 알렸다. 이 맥의 요청에는 소유자 Tailscale 계정이 붙고, 소유자는 설계상 토큰 없이 허용된다(5-3). 이제 소유자 계정이면 그렇게 표시하고, 다른 계정은 여전히 401이다(`Tailscale-User-Login`에 다른 계정을 넣은 요청 401 확인).
-
-**② MLX 재검토 — 조건 미충족, llama.cpp 유지.**
-
-- Phase 1에서 실패한 버전이 이미 `mlx-vlm` 0.8.3(2026-12-04, "Fix Qwen4 checkpoint loading and n-gram memory residency" #2901 포함)이었다. 그 뒤 나온 0.8.4(12-07)에는 Qwen4 n-gram 표 관련 변경이 없다.
-- `mlx-lm`은 Qwen4가 아직 릴리스에 없고(PR #2141 브랜치), 그 브랜치도 n-gram 표 전체를 메모리에 올린다는 측정이 있다(최대 약 32.4GB).
-- llama.cpp의 `-ot per_layer_token_embd=CPU`(표를 GPU 밖 mmap에 두기)에 해당하는 MLX 옵션은 찾지 못했다.
-- 그래서 모델(35GB)을 다시 받아 측정하지 않았다. 다시 볼 조건: mlx-vlm/mlx-lm 릴리스 노트에 Qwen4 n-gram 표 외부 저장(mmap·CPU) 옵션이 생기고, 36GB 맥에서 권장 한도(28.7GB) 안에 들어간다는 보고가 있을 때. 그때 `engine_bench.py` · `model_eval.py` · `coding_eval.py`로 GGUF 기준치(41 tok/s · 5/5 · 5/5)와 비교한다.
 
 ### 일정 요약
 

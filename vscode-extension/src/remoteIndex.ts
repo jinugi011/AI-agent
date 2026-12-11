@@ -1,4 +1,4 @@
-/** 원격 모드: 이 PC 의 워크스페이스 파일을 서버(맥)로 올려 벡터화 (요구사항 8: 프로젝트 연결 시 코딩 방법 벡터화). */
+/** 원격 모드: 이 PC 의 워크스페이스 파일을 서버(맥)로 올려 n-gram 색인 (요구사항 8: 프로젝트 연결 시 코딩 방법 색인). */
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { AgentLog } from './agent';
@@ -53,6 +53,11 @@ export function orderForIndex(rels: string[]): string[] {
   return out;
 }
 const REINDEX_AFTER_MS = 6 * 3600_000;
+
+/** 이번 세션에서 색인이 'ready' 였던 프로젝트 — 이후 백그라운드 갱신(indexing) 중에는 기다리지 않고 기존 색인으로 바로 시작한다 */
+const readyOnce = new Set<string>();
+export function markIndexReady(project: string): void { readyOnce.add(project); }
+export function wasIndexReady(project: string): boolean { return readyOnce.has(project); }
 
 const indexedAt = new Map<string, number>();
 
@@ -127,6 +132,7 @@ export async function waitForIndexReady(
     const st = await fetchStatus(project);
     const sec = Math.max(0, Math.round((Date.now() - t0) / 1000));
     if (st?.state === 'ready') {
+      markIndexReady(project);
       opts.onProgress(formatIndexProgress(st, sec), false);
       opts.log?.line(`[원격 색인] ${project}: 완료 (${st.files ?? 0}개 파일 · ${sec}s)`, 'info');
       return 'ready';
@@ -179,7 +185,7 @@ export async function ensureRemoteIndex(root: vscode.Uri, log: AgentLog, force =
   log.line(`[원격 색인] ${project}: 파일 ${files.length}개 / 후보 ${rels.length}개 (${(total / 1e6).toFixed(1)}MB) 업로드 중…`, 'info');
   const res = await backend.post('/api/remote/index', { project, files, arch, client_path: root.fsPath }, 600_000);
   indexedAt.set(project, Date.now());
-  log.line(`[원격 색인] 서버에서 벡터화 시작 · 프로필 ${res.project?.profile || '감지 안 됨'} · ${((Date.now() - t0) / 1000).toFixed(1)}s`, 'info');
+  log.line(`[원격 색인] 서버에서 n-gram 색인 시작 · 프로필 ${res.project?.profile || '감지 안 됨'} · ${((Date.now() - t0) / 1000).toFixed(1)}s`, 'info');
 }
 
 

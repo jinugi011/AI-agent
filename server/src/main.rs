@@ -6,6 +6,7 @@
 //! llama-server 는 자식 프로세스로 띄우고 지킨다 (engine/supervisor.rs).
 mod api;
 mod arch;
+mod ask;
 mod auth;
 mod config;
 mod context;
@@ -180,6 +181,7 @@ pub fn app(state: AppState) -> Router {
         .merge(worklog::router())
         .merge(arch::router())
         .merge(context::router())
+        .merge(ask::router())
         .merge(vision::router())
         .merge(remote::router())
         .merge(mcp::router())
