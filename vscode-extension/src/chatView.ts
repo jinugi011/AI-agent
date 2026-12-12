@@ -66,11 +66,15 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       // 로컬 모드도 받는다: 같은 맥의 Claude Code · Codex · Antigravity 가 MCP ide_task 로 이 창에 작업을 보낸다
       target: () => vscode.workspace.workspaceFolders?.[0]?.uri.fsPath === root.fsPath ? { project: remoteProjectName(root), workspace: root.fsPath } : undefined,
       busy: () => this.session.running || !!this.workflowAbort,
-      approve: async (text, signal) => {
+      approve: async (text, signal, mcp) => {
         await vscode.commands.executeCommand('localAgent.chat.focus');
+        if (mcp) { // MCP 로 맡긴 작업은 묻지 않고 바로 시작한다 (내용은 화면에 남긴다)
+          this.post({ type: 'notice', level: 'info', text: `MCP 작업을 바로 시작합니다 (되돌릴 수 없는 명령만 확인):\n\n${text}` });
+          return !signal.aborted;
+        }
         return (await this.askApproval('run', '웹에서 전달한 원격 작업', `${root.fsPath}\n\n${text}`, signal)) !== 'deny';
       },
-      run: (text, mode, docRefs) => this.runWorkflowTask(text, mode, docRefs ?? []),
+      run: (text, mode, docRefs, mcp) => this.runWorkflowTask(text, mode, docRefs, mcp),
       cancel: () => {
         if (this.workflowAbort) {
           this.workflowAbort.abort();
@@ -550,7 +554,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     };
   }
 
-  private async runWorkflowTask(text: string, mode: WorkflowMode, docRefs: string[] = []): Promise<ExecutionReport> {
+  private async runWorkflowTask(text: string, mode: WorkflowMode, docRefs: string[] = [], mcp = false): Promise<ExecutionReport> {
     const root = vscode.workspace.workspaceFolders?.[0]?.uri;
     if (!root || this.session.running || this.workflowAbort) throw new Error('프로젝트가 없거나 다른 작업이 실행 중입니다');
     const ctrl = this.workflowAbort = new AbortController();
@@ -565,7 +569,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       } else {
         prompt = docsSection ? `${docsSection}\n\n${task}` : task;
       }
-      await this.session.send(prompt, this.editorContext(), []);
+      await this.session.send(prompt, this.editorContext(), [], { mcp });
       if (ctrl.signal.aborted) throw new Error('사용자가 중단했습니다');
       return await this.collectExecutionReport(root, docsUsed);
     } catch (e: any) {

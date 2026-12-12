@@ -101,6 +101,7 @@ class AgentSession(
     private val writeOk = mutableSetOf<String>() // 쓰기 확인을 마친 작업 폴더
     private val recentRequests = mutableListOf<String>() // 검색어 재작성용 (같은 대화의 이전 요청)
     private val alwaysAllowed = mutableSetOf<String>()
+    @Volatile private var mcpTask = false // 이번 요청이 MCP 로 맡긴 작업인지 (danger 만 묻는다)
     private var lastEnvText = "" // 이 대화에 이미 넣은 [개발 환경] (바뀔 때만 다시 넣는다)
     @Volatile private var lastSystem = ""
     @Volatile private var lastSystemKey = "" // 시스템 프롬프트를 고정한 조건 (작업 폴더 · 디버그)
@@ -212,7 +213,10 @@ class AgentSession(
     private fun approve(kind: String, title: String, detail: String): Boolean {
         val s = AgentSettings.current
         val mode = when (kind) { "edit" -> s.approveEdits; "files" -> s.approveFileOps; "index", "install", "deps", "target", "danger", "protect", "rule" -> "ask"; else -> s.approveCommands }
-        if (!AgentWorkflow.shouldAskApproval(kind, mode == "auto", kind in alwaysAllowed)) return true
+        if (!AgentWorkflow.shouldAskApproval(kind, mode == "auto", kind in alwaysAllowed, mcpTask)) {
+            if (mcpTask && AgentWorkflow.shouldAskApproval(kind, mode == "auto", kind in alwaysAllowed)) log.line("[MCP 자동 승인] $title")
+            return true
+        }
         log.line("[승인 대기] $title")
         val answer = requestApproval(kind, title, detail)
         log.line("[승인] " + (mapOf("allow" to "허용", "always" to "항상 허용", "deny" to "거부")[answer] ?: answer), if (answer == "deny") "error" else "info")
@@ -429,8 +433,9 @@ $tree"""
         return executeTool(call, host(root, Checkpoint(), autoApprove = true))
     }
 
-    fun send(userText: String, editor: EditorContext, attachments: List<Attachment> = emptyList(), debug: Boolean = false, ask: Boolean = false) {
+    fun send(userText: String, editor: EditorContext, attachments: List<Attachment> = emptyList(), debug: Boolean = false, ask: Boolean = false, mcp: Boolean = false) {
         if (running) return
+        mcpTask = mcp
         val repair = !ask && AgentWorkflow.autoFixRequest(userText)
         // "계속" 같은 짧은 요청: 무엇을 이어서 할지 모델이 잊지 않게 직전 요청을 함께 넣는다
         val contRe = Regex("^\\s*(계속|이어서|진행|마저|continue|go on)", RegexOption.IGNORE_CASE)
@@ -1084,6 +1089,7 @@ $tree"""
                 "text" to if (cancelled.get()) "중단했습니다." else (e.message ?: e.toString())))
         } finally {
             releaseAwake()
+            mcpTask = false
             if (cancelled.get()) outcome = "중단"
             directionState.running = false
             directionState.filesRead = checkpoint.readPaths.take(20)

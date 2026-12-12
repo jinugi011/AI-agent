@@ -105,7 +105,7 @@ scripts/agent.sh start
    새로 생긴 오류만 실패로 계산, 최대 3회 수정 후 남은 실패는 그대로 보고).
 4. 오류 로그를 붙여 넣어 고치는 기능은 플러그인에만 있다 (서버·웹에서는 삭제됨).
 
-승인 설정: `approveEdits`(auto/ask) · `approveCommands` · `approveFileOps`. 패키지·SDK 설치 명령은 항상 매번 승인받는다.
+승인 설정: `approveEdits`(auto/ask) · `approveCommands` · `approveFileOps`. 패키지·SDK 설치 명령은 항상 매번 승인받는다. 단, MCP `ide_task`로 받은 작업은 되돌릴 수 없는 명령(`rm -rf`, `git reset --hard`, `git restore`, `git push --force` 등)만 묻고 나머지는 바로 실행한다.
 
 ### 4.2 규칙 (선호 · 제약 · 가이드라인)
 
@@ -136,7 +136,7 @@ Claude Code · Codex · Google Antigravity 중 고르면 플러그인이 지금 
 | Google Antigravity | `~/.gemini/config/mcp_config.json` → `mcpServers.yang.serverUrl` · `headers` · `timeoutSeconds` |
 
 바꾸기 전 파일은 `<파일>.yang-bak`으로 한 번 남기고, 토큰이 들어가므로 권한 600으로 쓴다.
-**두 창으로 쓰기**: IDE에 Claude(또는 Codex · Antigravity) 창과 Yang Coding 창을 같이 띄우고, Claude에게 `ide_task`로 맡기라고 하면 Yang 창이 작업을 받아(승인 1회) 고치고 하네스로 검증한다. 로컬 모드에서도 작업을 받는다.
+**두 창으로 쓰기**: IDE에 Claude(또는 Codex · Antigravity) 창과 Yang Coding 창을 같이 띄우고, Claude에게 `ide_task`로 맡기라고 하면 Yang 창이 작업을 받아(승인 없이 바로 시작) 고치고 하네스로 검증한다. 로컬 모드에서도 작업을 받는다.
 
 | 클라이언트 | 직접 설정 |
 |---|---|
@@ -203,16 +203,7 @@ scripts/remote-setup.sh          # (선택) SSH · 정전 후 자동 재시작
 | 본인 계정 | `data/tailscale_users.txt`의 Tailscale 계정(100.64.0.0/10에서 온 요청)은 토큰 없이 로컬과 같은 권한. 토큰으로는 토큰 관리 불가 |
 | 기록 | 원격 요청마다 사용자·IP·경로·결과를 `data/remote_access.log`에 기록 |
 
-## 6. 백업 (NAS)
-
-```bash
-scripts/nas.sh connect smb://<계정>@<NAS IP>/<공유폴더>   # 연결 + 30분마다 점검, 매일 04시 이후 data/ 백업 (14일 보관)
-scripts/nas.sh backup | status | disconnect
-```
-
-색인(`data/index/`)은 원본 코드가 있으면 다시 만들 수 있으므로, 백업에서 꼭 필요한 것은 `agent.env` · 토큰 · `rules/` · `glossary/` · `arch/` · `worklog/`이다.
-
-## 7. API 요약 (`:8010`)
+## 6. API 요약 (`:8010`)
 
 | 경로 | 설명 |
 |---|---|
@@ -232,7 +223,7 @@ scripts/nas.sh backup | status | disconnect
 
 `:18091`(로컬 전용): `/health` · `/generate`(NDJSON) · `/vision` · `/sleep` — 예전 엔진 브리지와 같은 형식.
 
-## 8. 평가
+## 7. 평가
 
 ```bash
 python3 eval/rag_eval.py gEHS [--no-expand | --no-llm] [--top 8]   # 검색 품질 (golden/*.jsonl)
@@ -243,7 +234,7 @@ python3 eval/model_eval.py --api engine --url http://127.0.0.1:18091
 
 `eval/harness_cases/`는 두 플러그인의 하네스 합격 케이스다 (플러그인 테스트가 사용).
 
-## 9. 문제 해결
+## 8. 문제 해결
 
 | 증상 | 확인 |
 |---|---|

@@ -10,11 +10,13 @@ test('되돌릴 수 없는 명령은 위험으로 판별', () => {
     'git checkout -- src/a.ts', 'git checkout .', 'git checkout -f main', 'git stash drop', 'git stash clear', 'git push --force',
     'git push -f origin main', 'git push origin --delete feat', 'git branch -D feat', 'git rebase -i HEAD~3', 'rm -rf src',
     'rm -r build', 'sudo rm -f a', 'rmdir /s /q src', 'del /s /q *.java', 'Remove-Item -Recurse -Force src', 'find . -name "*.ts" -delete',
-    'git -C sub clean -fd', 'mysql -e "DROP TABLE users"', 'git switch --discard-changes main'])
+    'git -C sub clean -fd', 'mysql -e "DROP TABLE users"', 'git switch --discard-changes main',
+    'git restore .', 'git restore src/a.ts', 'git restore --source=HEAD~1 a.ts', 'git restore --staged --worktree a.ts', 'git restore -SW a.ts', 'git -C sub restore .', 'npm test && git restore .', 'git restore --staged a.ts && git restore a.ts'])
     assert.ok(destructiveCommand(c), c);
   for (const c of ['git status', 'git diff', 'git commit -m "clean code"', 'git checkout -b feat', 'git checkout main', 'git restore --staged a.ts',
     'git push', 'git stash', 'git stash list', 'npm run clean', 'mvn clean install', './gradlew clean build', 'rm a.txt', 'echo "rm -rf"x',
-    'git log --grep=clean', 'git branch -a'])
+    'git log --grep=clean', 'git branch -a',
+    'git restore -S a.ts', 'git restore --staged .', 'git commit -m "fix restore bug"', 'git checkout -b restore', 'npm run restore', 'dotnet restore'])
     assert.equal(destructiveCommand(c), '', c);
   assert.ok(cleansIgnored('git clean -fdx') && cleansIgnored('git clean -fX') && !cleansIgnored('git clean -fd'));
 });

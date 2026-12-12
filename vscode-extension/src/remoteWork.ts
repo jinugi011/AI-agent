@@ -1,6 +1,7 @@
 import { randomBytes } from 'crypto';
 import { hostname } from 'os';
 import { backend, timeouts } from './clients';
+import { isMcpTask } from './agentWorkflow';
 import { ExecutionReport, WorkflowMode } from './workflow';
 
 /** Session-scoped identity prevents another open project from claiming this IDE's task. */
@@ -15,8 +16,8 @@ export class RemoteInbox {
   constructor(private readonly host: {
     target: () => { project: string; workspace: string } | undefined;
     busy: () => boolean;
-    run: (text: string, mode: WorkflowMode, docRefs?: string[]) => Promise<ExecutionReport | void>;
-    approve: (text: string, signal: AbortSignal) => Promise<boolean>;
+    run: (text: string, mode: WorkflowMode, docRefs: string[], mcp: boolean) => Promise<ExecutionReport | void>;
+    approve: (text: string, signal: AbortSignal, mcp: boolean) => Promise<boolean>;
     cancel: () => void;
     notice: (text: string) => void;
   }) {
@@ -76,8 +77,9 @@ export class RemoteInbox {
         const report = (status: string, detail: string, execReport?: ExecutionReport) => {
           active.report = { status, detail: detail.slice(0, 2000), ...(execReport ? { report: execReport } : {}) };
         };
+        const mcp = isMcpTask(task.source_run_id);
         try {
-          if (this.disposed || this.host.target()?.workspace !== target.workspace || !await this.host.approve(task.task, active.abort.signal)) {
+          if (this.disposed || this.host.target()?.workspace !== target.workspace || !await this.host.approve(task.task, active.abort.signal, mcp)) {
             report(active.stopRequested ? 'cancelled' : 'rejected', '원격 IDE에서 작업 시작을 취소했습니다'); return;
           }
           if (active.stopRequested || this.disposed || this.host.busy()) { report('cancelled', '작업을 시작하지 않았습니다'); return; }
@@ -86,7 +88,7 @@ export class RemoteInbox {
           const text = task.attempt > 0 ? `[명시적 재개] 먼저 현재 파일·git diff·.yang/harness 진행률을 읽고 이미 완료한 변경이나 외부 명령을 무조건 반복하지 마세요. 남은 작업부터 이어서 수행하세요.\n\n${task.task}` : task.task;
           const docRefs: string[] = Array.isArray(task.doc_refs) ? task.doc_refs.map(String) : [];
           active.executing = true;
-          const execReport = await this.host.run(text, task.mode, docRefs);
+          const execReport = await this.host.run(text, task.mode, docRefs, mcp);
           const changedN = execReport?.changed_files?.length ?? 0;
           const added = execReport?.changed_files?.reduce((n, f) => n + f.added, 0) ?? 0;
           const removed = execReport?.changed_files?.reduce((n, f) => n + f.removed, 0) ?? 0;

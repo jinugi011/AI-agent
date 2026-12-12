@@ -11,10 +11,12 @@ class SafetyTest {
     fun destructiveCommands() {
         for (c in listOf("git clean -fd", "git clean -fdx", "cd a && git clean -f", "git reset --hard", "git checkout -- src/a.ts", "git checkout .",
             "git stash drop", "git push --force", "git push -f origin main", "git branch -D feat", "git rebase -i HEAD~3", "rm -rf src", "rm -r build",
-            "rmdir /s /q src", "Remove-Item -Recurse -Force src", "find . -name x -delete", "git -C sub clean -fd", "git switch --discard-changes main"))
+            "rmdir /s /q src", "Remove-Item -Recurse -Force src", "find . -name x -delete", "git -C sub clean -fd", "git switch --discard-changes main",
+            "git restore .", "git restore src/a.ts", "git restore --source=HEAD~1 a.ts", "git restore --staged --worktree a.ts", "git restore -SW a.ts", "git -C sub restore .", "npm test && git restore .", "git restore --staged a.ts && git restore a.ts"))
             assertTrue(c, AgentWorkflow.destructiveCommand(c).isNotEmpty())
         for (c in listOf("git status", "git commit -m \"clean code\"", "git checkout -b feat", "git checkout main", "git restore --staged a.ts", "git push",
-            "git stash", "npm run clean", "mvn clean install", "./gradlew clean build", "rm a.txt", "git log --grep=clean"))
+            "git stash", "npm run clean", "mvn clean install", "./gradlew clean build", "rm a.txt", "git log --grep=clean",
+            "git restore -S a.ts", "git restore --staged .", "git commit -m \"fix restore bug\"", "git checkout -b restore", "npm run restore", "dotnet restore"))
             assertEquals(c, "", AgentWorkflow.destructiveCommand(c))
         assertTrue(AgentWorkflow.cleansIgnored("git clean -fdx"))
         assertFalse(AgentWorkflow.cleansIgnored("git clean -fd"))

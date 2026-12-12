@@ -273,6 +273,7 @@ export class AgentSession {
   }
 
   private skipIndex = false;
+  private mcpTask = false; // 이번 요청이 MCP 로 맡긴 작업인지 (danger 만 묻는다)
 
   skipIndexWait() {
     this.skipIndex = true;
@@ -344,7 +345,10 @@ export class AgentSession {
 
   private async approve(kind: ApprovalKind, title: string, detail: string): Promise<boolean> {
     const setting = kind === 'index' || kind === 'install' || kind === 'deps' || kind === 'target' || kind === 'danger' || kind === 'protect' || kind === 'rule' ? 'ask' : vscode.workspace.getConfiguration('localAgent').get<string>(kind === 'edit' ? 'approveEdits' : kind === 'files' ? 'approveFileOps' : 'approveCommands') ?? (kind === 'files' ? 'ask' : undefined);
-    if (!shouldAskApproval(kind, setting === 'auto', this.approvalsAlways.has(kind))) return true;
+    if (!shouldAskApproval(kind, setting === 'auto', this.approvalsAlways.has(kind), this.mcpTask)) {
+      if (this.mcpTask && shouldAskApproval(kind, setting === 'auto', this.approvalsAlways.has(kind))) this.log.line(`[MCP 자동 승인] ${title}`, 'info');
+      return true;
+    }
     this.log.line(`[승인 대기] ${title}`, 'info');
     const answer = await this.requestApproval(kind, title, detail, this.abort?.signal);
     this.log.line(`[승인] ${{ allow: '허용', always: '항상 허용', deny: '거부' }[answer]}`, answer === 'deny' ? 'error' : 'info');
@@ -467,8 +471,9 @@ export class AgentSession {
     return true;
   }
 
-  async send(userText: string, editor: EditorContext, attachments: Attachment[] = [], opts: { debug?: boolean; ask?: boolean } = {}): Promise<void> {
+  async send(userText: string, editor: EditorContext, attachments: Attachment[] = [], opts: { debug?: boolean; ask?: boolean; mcp?: boolean } = {}): Promise<void> {
     if (this.running) return;
+    this.mcpTask = !!opts.mcp;
     const repair = !opts.ask && autoFixRequest(userText);
     // "계속" 같은 짧은 요청: 무엇을 이어서 할지 모델이 잊지 않게 직전 요청을 함께 넣는다
     const CONT_RE = /^\s*(계속|이어서|진행|마저|continue|go on)/i;
@@ -509,7 +514,7 @@ export class AgentSession {
       if (this.history.length === 0) this.emit({ type: 'notice', level: 'info', text: `작업 폴더: ${root.fsPath} — 파일은 이 폴더에 만들어집니다` });
       if (mismatch && !opts.ask) {
         this.log.line(`[작업 폴더 확인] 요청의 '${mismatch}' ≠ 열린 폴더 ${root.fsPath}`, 'error');
-        const ok = 'deny' !== await this.requestApproval('files', `작업 폴더 확인: ${remoteProjectName(root)}`,
+        const ok = this.mcpTask || 'deny' !== await this.requestApproval('files', `작업 폴더 확인: ${remoteProjectName(root)}`,
           `요청에 '${mismatch}' 가 있지만 지금 VS Code 에 열린 작업 폴더는 ${root.fsPath} 입니다. 파일은 이 폴더에 써집니다.\n` +
           `계속할까요? (다른 프로젝트에 쓰려면 '거부' 후 파일 → 폴더 열기로 그 폴더를 여세요)`, abort.signal);
         if (!ok) {
@@ -1183,6 +1188,7 @@ export class AgentSession {
       }
     } finally {
       releaseAwake();
+      this.mcpTask = false;
       if (abort.signal.aborted) outcome = '중단';
       this.directionState.running = false;
       this.directionState.filesRead = [...checkpoint.readPaths].slice(0, 20);

@@ -4,7 +4,14 @@ export type ApprovalKind = 'edit' | 'run' | 'files' | 'index' | 'install' | 'dep
 /** 매번 묻는 승인: 설치 · 되돌릴 수 없는 명령 · 보호 파일(규칙) · 규칙 저장 — 자동 허용·'항상 허용'과 무관 */
 const ALWAYS_ASK = new Set<ApprovalKind>(['install', 'danger', 'protect', 'rule']);
 
-export function shouldAskApproval(kind: ApprovalKind, automatic: boolean, remembered: boolean): boolean {
+/** MCP ide_task 로 받은 작업인지 (서버가 source_run_id 에 'mcp:<클라이언트>' 를 넣는다). 웹에서 보낸 작업은 아님 */
+export function isMcpTask(sourceRunId: unknown): boolean {
+  return typeof sourceRunId === 'string' && sourceRunId.startsWith('mcp:');
+}
+
+/** mcp: MCP 로 맡긴 작업은 되돌릴 수 없는 명령(danger)만 묻고 나머지는 바로 실행한다 */
+export function shouldAskApproval(kind: ApprovalKind, automatic: boolean, remembered: boolean, mcp = false): boolean {
+  if (mcp) return kind === 'danger';
   return ALWAYS_ASK.has(kind) || (!automatic && !remembered);
 }
 
@@ -18,6 +25,8 @@ const DANGER_RULES: [RegExp, string][] = [
   [/\bgit\b[^;&|\n]*?\sclean\b/, 'git clean — 커밋하지 않은 새 파일을 영구 삭제합니다'],
   [/\bgit\b[^;&|\n]*?\sreset\b[^;&|\n]*--(?:hard|merge|keep)\b/, 'git reset --hard — 커밋하지 않은 수정 사항을 모두 버립니다'],
   [/\bgit\b[^;&|\n]*?\scheckout\b[^;&|\n]*(?:\s--(?:\s|$)|\s\.(?:\s|$)|\s-f\b|--force|--theirs|--ours)/, 'git checkout -- / . — 파일의 수정 사항을 버립니다'],
+  // --staged 만 쓰면 스테이징만 풀고 파일은 그대로라 제외
+  [/\bgit\b(?:\s+(?:-[Cc]\s+(?:"[^"]*"|'[^']*'|\S+)|-\S+))*\s+restore\b(?:(?=[^;&|\n]*\s(?:--worktree\b|-[SWqp]*W))|(?![^;&|\n]*\s(?:--staged\b|-[SWqp]*S)))/, 'git restore — 파일의 수정 사항을 버립니다'],
   [/\bgit\b[^;&|\n]*?\sswitch\b[^;&|\n]*(?:\s-f\b|--force|--discard-changes)/, 'git switch --discard-changes — 수정 사항을 버립니다'],
   [/\bgit\b[^;&|\n]*?\sstash\s+(?:drop|clear)\b/, 'git stash drop/clear — 보관한 작업을 삭제합니다'],
   [/\bgit\b[^;&|\n]*?\spush\b[^;&|\n]*(?:\s-f\b|--force|--mirror|--delete|\s-d\b|\s:\S)/, 'git push --force/--delete — 원격 이력을 덮어쓰거나 지웁니다'],

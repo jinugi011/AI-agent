@@ -427,7 +427,7 @@ Rust로 옮길 범위를 줄이고, 삭제만으로 생기는 문제를 먼저 �
 
 - [ ] `backend/` 삭제 (단, `backend/eval/`은 `eval/`로 옮겨 유지).
 - [ ] `install.sh`, `scripts/dev.sh`, `scripts/service.sh`, `scripts/watchdog.sh`, `scripts/remote-setup.sh`를 새 구조(바이너리 1개 + Homebrew llama-server)에 맞게 수정. Python 엔진 브리지와 Qdrant(Docker) 설치·기동 단계 삭제.
-- [ ] 쓰지 않는 스크립트 검토: `nas.sh`(NAS 문서 기능 삭제), `ddns.sh`, `tunnel.sh`, `tailscale.sh`는 원격 접속에 쓰이므로 확인 후 결정.
+- [ ] 쓰지 않는 스크립트 검토: `nas.sh`는 2026-12-12 삭제 (NAS 고장, 백업 기능 제거). `ddns.sh`, `tunnel.sh`, `tailscale.sh`는 원격 접속에 쓰이므로 확인 후 결정.
 - [ ] `README.md`, `docs/MANUAL.md` 갱신.
 - [ ] 플러그인 버전을 올려 배포 (VS Code 0.10.0, IntelliJ 동일). `vscode-extension/`의 오래된 `.vsix` 45개는 최신 2개만 남기고 정리.
 

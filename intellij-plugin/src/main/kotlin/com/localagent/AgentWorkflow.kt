@@ -24,7 +24,13 @@ object AgentWorkflow {
 
     /** install · danger(되돌릴 수 없는 명령) · protect(보호 규칙 파일) · rule(규칙 저장)은 자동 허용·'항상 허용'과 무관하게 매번 묻는다 */
     private val ALWAYS_ASK = setOf("install", "danger", "protect", "rule")
-    fun shouldAskApproval(kind: String, automatic: Boolean, remembered: Boolean) = kind in ALWAYS_ASK || (!automatic && !remembered)
+
+    /** MCP ide_task 로 받은 작업인지 (서버가 source_run_id 에 'mcp:<클라이언트>' 를 넣는다). 웹에서 보낸 작업은 아님 */
+    fun isMcpTask(sourceRunId: String?) = sourceRunId?.startsWith("mcp:") == true
+
+    /** mcp: MCP 로 맡긴 작업은 되돌릴 수 없는 명령(danger)만 묻고 나머지는 바로 실행한다 */
+    fun shouldAskApproval(kind: String, automatic: Boolean, remembered: Boolean, mcp: Boolean = false) =
+        if (mcp) kind == "danger" else kind in ALWAYS_ASK || (!automatic && !remembered)
 
     /** '항상 허용'으로 기억하면 안 되는 승인 */
     fun rememberable(kind: String) = kind !in ALWAYS_ASK
@@ -34,6 +40,8 @@ object AgentWorkflow {
         Regex("""\bgit\b[^;&|\n]*?\sclean\b""") to "git clean — 커밋하지 않은 새 파일을 영구 삭제합니다",
         Regex("""\bgit\b[^;&|\n]*?\sreset\b[^;&|\n]*--(?:hard|merge|keep)\b""") to "git reset --hard — 커밋하지 않은 수정 사항을 모두 버립니다",
         Regex("""\bgit\b[^;&|\n]*?\scheckout\b[^;&|\n]*(?:\s--(?:\s|$)|\s\.(?:\s|$)|\s-f\b|--force|--theirs|--ours)""") to "git checkout -- / . — 파일의 수정 사항을 버립니다",
+        // --staged 만 쓰면 스테이징만 풀고 파일은 그대로라 제외
+        Regex("""\bgit\b(?:\s+(?:-[Cc]\s+(?:"[^"]*"|'[^']*'|\S+)|-\S+))*\s+restore\b(?:(?=[^;&|\n]*\s(?:--worktree\b|-[SWqp]*W))|(?![^;&|\n]*\s(?:--staged\b|-[SWqp]*S)))""") to "git restore — 파일의 수정 사항을 버립니다",
         Regex("""\bgit\b[^;&|\n]*?\sswitch\b[^;&|\n]*(?:\s-f\b|--force|--discard-changes)""") to "git switch --discard-changes — 수정 사항을 버립니다",
         Regex("""\bgit\b[^;&|\n]*?\sstash\s+(?:drop|clear)\b""") to "git stash drop/clear — 보관한 작업을 삭제합니다",
         Regex("""\bgit\b[^;&|\n]*?\spush\b[^;&|\n]*(?:\s-f\b|--force|--mirror|--delete|\s-d\b|\s:\S)""") to "git push --force/--delete — 원격 이력을 덮어쓰거나 지웁니다",

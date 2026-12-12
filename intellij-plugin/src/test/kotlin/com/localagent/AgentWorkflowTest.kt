@@ -12,6 +12,16 @@ class AgentWorkflowTest {
         assertTrue(AgentWorkflow.shouldAskApproval("run", false, false))
     }
 
+    @Test fun mcpTasksAskOnlyForIrreversibleCommands() {
+        listOf("edit", "run", "files", "index", "install", "deps", "target", "protect", "rule").forEach {
+            assertFalse(it, AgentWorkflow.shouldAskApproval(it, false, false, mcp = true))
+            assertTrue(it, AgentWorkflow.shouldAskApproval(it, false, false))
+        }
+        listOf(false, true).forEach { a -> listOf(false, true).forEach { r -> assertTrue(AgentWorkflow.shouldAskApproval("danger", a, r, mcp = true)) } }
+        assertTrue(AgentWorkflow.isMcpTask("mcp:claude-code"))
+        listOf("", null, "web", "run-mcp:1").forEach { assertFalse(AgentWorkflow.isMcpTask(it)) }
+    }
+
     @Test fun errorLogsAutomaticallyRequestRepair() {
         listOf("TypeError: Cannot read properties of undefined", "ModuleNotFoundError: No module named requests", "error TS2307: Cannot find module", "FAILURE: Build failed with an exception.", "Traceback (most recent call last):", "npm ERR! code ENOENT", "command not found: flutter", "오류 메시지: 인증 실패").forEach { assertTrue(it, AgentWorkflow.autoFixRequest(it)) }
         listOf("로그인 화면을 만들어줘", "TypeError: undefined 원인만 설명해줘", "수정하지 말고 ModuleNotFoundError: requests 분석만 해줘").forEach { assertFalse(it, AgentWorkflow.autoFixRequest(it)) }

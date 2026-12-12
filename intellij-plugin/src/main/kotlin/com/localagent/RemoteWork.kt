@@ -91,8 +91,8 @@ object Workflow {
 class RemoteWorkInbox(
     private val root: Path,
     private val busy: () -> Boolean,
-    private val approve: (String, () -> Boolean) -> Boolean,
-    private val run: (String, String, List<String>) -> Map<String, Any>?,
+    private val approve: (String, Boolean, () -> Boolean) -> Boolean,
+    private val run: (String, String, List<String>, Boolean) -> Map<String, Any>?,
     private val cancel: () -> Unit,
     private val notice: (String) -> Unit,
 ) : AutoCloseable {
@@ -163,11 +163,12 @@ class RemoteWorkInbox(
                 val task = item.asJsonObject
                 val current = Execution(task.get("id").asString, task.get("lease_token").asString)
                 active = current
+                val mcp = AgentWorkflow.isMcpTask(task.get("source_run_id")?.takeIf { !it.isJsonNull }?.asString)
                 fun report(status: String, detail: String, execReport: Map<String, Any>? = null) {
                     current.report = Triple(status, detail.take(2000), execReport)
                 }
                 try {
-                    if (closed || !approve(task.get("task").asString, { closed || current.stopping })) { report(if (current.stopping) "cancelled" else "rejected", "원격 IDE에서 작업 시작을 취소했습니다"); return@Thread }
+                    if (closed || !approve(task.get("task").asString, mcp, { closed || current.stopping })) { report(if (current.stopping) "cancelled" else "rejected", "원격 IDE에서 작업 시작을 취소했습니다"); return@Thread }
                     if (closed || current.stopping || busy()) { report("cancelled", "작업을 시작하지 않았습니다"); return@Thread }
                     Clients.post("/api/remote/work/tasks/${current.id}", mapOf("key" to key, "lease_token" to current.lease, "status" to "running", "detail" to "선택한 원격 PC에서 에이전트 실행 중"), 5)
                     if (closed || current.stopping) { report("cancelled", "실행 시작 전 중단했습니다"); return@Thread }
@@ -176,7 +177,7 @@ class RemoteWorkInbox(
                     val mode = task.get("mode")?.takeIf { !it.isJsonNull }?.asString ?: "harness"
                     val docRefs = task.getAsJsonArray("doc_refs")?.mapNotNull { it.takeIf { !it.isJsonNull }?.asString } ?: emptyList()
                     current.executing = true
-                    val execReport = run(text, mode, docRefs)
+                    val execReport = run(text, mode, docRefs, mcp)
                     @Suppress("UNCHECKED_CAST")
                     val changedFiles = execReport?.get("changed_files") as? List<Map<String, Any>> ?: emptyList()
                     val added = changedFiles.sumOf { (it["added"] as? Number)?.toInt() ?: 0 }

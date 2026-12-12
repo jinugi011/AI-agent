@@ -114,8 +114,13 @@ class ChatPanel(private val project: Project) : Disposable {
         }, 5, 600, TimeUnit.SECONDS)
         projectRoot(project)?.let { root ->
             remoteInbox = RemoteWorkInbox(root, { session.running || workflowRunning.get() },
-                { text, cancelled -> askCancellableApproval("run", "웹에서 전달한 원격 작업", "$root\n\n$text", cancelled) != "deny" },
-                { text, mode, docRefs -> runWorkflowTask(text, mode, docRefs) },
+                { text, mcp, cancelled ->
+                    if (mcp) { // MCP 로 맡긴 작업은 묻지 않고 바로 시작한다 (내용은 화면에 남긴다)
+                        post(mapOf("type" to "notice", "level" to "info", "text" to "MCP 작업을 바로 시작합니다 (되돌릴 수 없는 명령만 확인):\n\n$text"))
+                        !cancelled()
+                    } else askCancellableApproval("run", "웹에서 전달한 원격 작업", "$root\n\n$text", cancelled) != "deny"
+                },
+                { text, mode, docRefs, mcp -> runWorkflowTask(text, mode, docRefs, mcp) },
                 { if (workflowRunning.get()) { workflowCancelled.set(true); session.stop(); approvals.values.forEach { it.complete("deny") } } }, ::notice)
         }
     }
@@ -724,7 +729,7 @@ class ChatPanel(private val project: Project) : Disposable {
         )
     }
 
-    private fun runWorkflowTask(text: String, mode: String, docRefs: List<String> = emptyList()): Map<String, Any> {
+    private fun runWorkflowTask(text: String, mode: String, docRefs: List<String> = emptyList(), mcp: Boolean = false): Map<String, Any> {
         if (session.running || !workflowRunning.compareAndSet(false, true)) error("다른 작업이 실행 중입니다")
         workflowCancelled.set(false)
         post(mapOf("type" to "busy", "busy" to true))
@@ -737,7 +742,7 @@ class ChatPanel(private val project: Project) : Disposable {
                 "change" -> Workflow.changePrompt(task, docsSection)
                 else -> if (docsSection.isNotBlank()) "$docsSection\n\n$task" else task
             }
-            session.send(prompt, editorContext())
+            session.send(prompt, editorContext(), mcp = mcp)
             if (workflowCancelled.get()) error("사용자가 중단했습니다")
             return collectExecutionReport(root, docsUsed)
         } finally { workflowRunning.set(false); post(mapOf("type" to "busy", "busy" to false)) }

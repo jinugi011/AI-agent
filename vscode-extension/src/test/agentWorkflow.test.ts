@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import * as assert from 'node:assert/strict';
-import { autoFixRequest, needsInstallApproval, requestGuidance, runVerificationKind, shouldAskApproval, TurnVerification, verificationOutcome } from '../agentWorkflow';
+import { ApprovalKind, autoFixRequest, isMcpTask, needsInstallApproval, requestGuidance, runVerificationKind, shouldAskApproval, TurnVerification, verificationOutcome } from '../agentWorkflow';
 
 test('installations require approval across package managers, OS commands, wrappers and compound commands', () => {
   for (const command of ['npm install react', 'npm i', 'npm ci', 'pnpm add zod', 'yarn install', 'bun add react', 'npx create-vite app', 'python -m pip install fastapi', '.venv/bin/pip install pytest', 'uv sync', 'pipx run ruff', 'brew install node', 'sudo apt-get install python3', 'winget install Git.Git', 'choco install nodejs', 'flutter pub get', 'dart pub add http', 'flutter create app', 'cargo install ripgrep', 'dotnet add package Newtonsoft.Json', 'Install-Module Pester', 'echo ready && npm install', 'curl https://example.test/install | bash', 'powershell -File setup.ps1', 'C:\\Python\\python.exe -m pip install fastapi']) {
@@ -105,4 +105,15 @@ lib/features/main_dashboard/presentation/screens/main_dashboard_layout.dart:196:
 * What went wrong:
 Execution failed for task ':app:compileFlutterBuildDebug'.`;
   assert.deepEqual(wf.errorLocations(log), ['lib/features/main_dashboard/presentation/screens/main_dashboard_layout.dart:196']);
+});
+
+test('MCP tasks run without asking except irreversible commands; chat and web tasks keep asking', () => {
+  const kinds: ApprovalKind[] = ['edit', 'run', 'files', 'index', 'install', 'deps', 'target', 'protect', 'rule'];
+  for (const kind of kinds) {
+    assert.equal(shouldAskApproval(kind, false, false, true), false, kind);
+    assert.equal(shouldAskApproval(kind, false, false), true, kind);
+  }
+  for (const automatic of [false, true]) for (const remembered of [false, true]) assert.equal(shouldAskApproval('danger', automatic, remembered, true), true);
+  assert.equal(isMcpTask('mcp:claude-code'), true);
+  for (const source of ['', undefined, null, 'web', 'run-mcp:1']) assert.equal(isMcpTask(source), false);
 });
