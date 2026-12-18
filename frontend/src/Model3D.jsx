@@ -99,7 +99,7 @@ export default function Model3D({ apiBase }) {
           {from === 'image' ? (
             <label className="field"><span>더할 설명 (선택)</span>
               <textarea rows={3} maxLength={500} value={form.prompt} onChange={set('prompt')} placeholder="예: 도포에 금색 자수, 또렷한 이목구비, 검집에 용 문양" />
-              <small>적으면 그림을 글대로 다듬은 뒤 3D 로 만듭니다 (조금 더 걸림). 비우면 그림 그대로 만듭니다.</small></label>
+              <small>적으면 그림을 글대로 다듬은 뒤 3D 로 만듭니다 (5분쯤 더 걸림). 꼭 지킬 부분은 '허리 트임은 그대로'처럼 함께 적어 주세요. 비우면 그림 그대로 만듭니다.</small></label>
           ) : (
             <label className="field"><span>무엇을 만들까요 (영어로 쓰면 더 정확합니다)</span>
               <textarea rows={4} maxLength={2000} value={form.prompt} onChange={set('prompt')}
