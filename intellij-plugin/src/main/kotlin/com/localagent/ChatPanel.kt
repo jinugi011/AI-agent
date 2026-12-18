@@ -615,7 +615,7 @@ class ChatPanel(private val project: Project) : Disposable {
 
     private fun make3d(c: Model3D.Cmd, image: RawImage?) {
         if (image == null && c.text.isEmpty()) return notice(Model3D.HELP)
-        val body = if (image != null) mapOf("image_base64" to image.data, "name" to c.text.ifEmpty { image.name.substringBeforeLast('.') }) else mapOf("prompt" to c.text)
+        val body = if (image != null) mapOf("image_base64" to image.data, "name" to c.text.ifEmpty { image.name.substringBeforeLast('.') }, "prompt" to c.extra) else mapOf("prompt" to listOf(c.text, c.extra).filter { it.isNotEmpty() }.joinToString(", "))
         val j = Clients.post("/api/model3d/jobs", body + mapOf("kind" to c.kind, "up_to" to c.upTo, "rig_detail" to c.bones, "detail" to c.detail, "source" to "ide") + (if (c.texture > 0) mapOf("texture_size" to c.texture) else emptyMap()), 120)
         spareImage = null
         post(mapOf("type" to "attachments-used"))

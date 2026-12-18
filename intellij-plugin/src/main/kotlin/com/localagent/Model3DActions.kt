@@ -49,6 +49,7 @@ class Make3DDialog(project: Project, private val imageName: String?) : DialogWra
     private val bones = ComboBox(Model3D.BONES.map { it.second }.toTypedArray())
     private val name = JBTextField(imageName?.substringBeforeLast('.') ?: "", 30)
     private val prompt = JBTextArea(4, 40).apply { lineWrap = true; wrapStyleWord = true; emptyText.text = "a stylised knight, silver armour, soft 3D render" }
+    private val extra = JBTextArea(3, 40).apply { lineWrap = true; wrapStyleWord = true; emptyText.text = "예: 도포에 금색 자수, 또렷한 이목구비" }
     private val steps = linkedMapOf("리깅까지" to "rigged", "동작까지" to "animated", "정리까지 (게임용 모델 + 텍스처)" to "finished", "모델만 (가장 빠름)" to "model")
 
     init {
@@ -70,7 +71,7 @@ class Make3DDialog(project: Project, private val imageName: String?) : DialogWra
     }
 
     override fun createCenterPanel(): JComponent = FormBuilder.createFormBuilder()
-        .also { if (imageName == null) it.addLabeledComponent("무엇을 만들까요? (영어로 쓰면 더 정확합니다)", JBScrollPane(prompt), true) else it.addLabeledComponent("이름", name) }
+        .also { if (imageName == null) it.addLabeledComponent("무엇을 만들까요? (영어로 쓰면 더 정확합니다)", JBScrollPane(prompt), true) else it.addLabeledComponent("이름", name).addLabeledComponent("그림에 더할 설명 (선택 · 비우면 그림 그대로)", JBScrollPane(extra), true) }
         .addLabeledComponent("종류", kind)
         .addLabeledComponent("어디까지", upTo)
         .addLabeledComponent("정밀도", detail)
@@ -84,5 +85,5 @@ class Make3DDialog(project: Project, private val imageName: String?) : DialogWra
 
     fun command() = Model3D.Cmd("make", if (kind.selectedIndex == 1) "prop" else "character", steps[upTo.selectedItem] ?: "",
         (if (imageName == null) prompt.text else name.text).trim(), if (rigs()) Model3D.BONES[bones.selectedIndex].first else "",
-        if (detail.isEnabled) Model3D.details(kind.selectedIndex == 0)[detail.selectedIndex].first else "", if (texture.isEnabled) Model3D.TEXTURE[texture.selectedIndex].first else 0)
+        if (detail.isEnabled) Model3D.details(kind.selectedIndex == 0)[detail.selectedIndex].first else "", if (texture.isEnabled) Model3D.TEXTURE[texture.selectedIndex].first else 0, if (imageName == null) "" else extra.text.trim())
 }

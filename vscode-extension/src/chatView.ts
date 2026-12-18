@@ -756,7 +756,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       ? { title, prompt: '모델 이름', value: image.name.replace(/\.[^.]+$/, '') }
       : { title, prompt: '무엇을 만들까요? (영어로 쓰면 더 정확합니다)', placeHolder: 'a stylised knight, silver armour, soft 3D render', validateInput: (v) => (v.trim() ? undefined : '설명을 적으세요') });
     if (text === undefined) return;
-    await this.make3d({ action: 'make', kind: kind.id, upTo: upTo.id, text: text.trim(), bones, ...fine }, image);
+    const extra = image ? await vscode.window.showInputBox({ title, prompt: '그림에 더할 설명 (선택 · 비우면 그림 그대로)', placeHolder: '예: 도포에 금색 자수, 또렷한 이목구비' }) : '';
+    if (extra === undefined) return;
+    await this.make3d({ action: 'make', kind: kind.id, upTo: upTo.id, text: text.trim(), bones, extra: extra.trim(), ...fine }, image);
   }
 
   private async askDetail(title: string, character: boolean): Promise<{ detail: string; texture: number } | undefined> {
@@ -774,8 +776,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     const say = (text: string) => this.post({ type: 'notice', level: 'info', text });
     if (!image && !c.text) return say(HELP_3D);
     const body = image
-      ? { image_base64: image.data, name: c.text || image.name.replace(/\.[^.]+$/, '') }
-      : { prompt: c.text };
+      ? { image_base64: image.data, name: c.text || image.name.replace(/\.[^.]+$/, ''), prompt: c.extra ?? '' }
+      : { prompt: [c.text, c.extra].filter(Boolean).join(', ') };
     const j = await backend.post<Job3D>('/api/model3d/jobs', { ...body, kind: c.kind, up_to: c.upTo, rig_detail: c.bones ?? '', detail: c.detail ?? '', ...(c.texture ? { texture_size: c.texture } : {}), source: 'ide' }, 120_000);
     this.spareImage = undefined;
     this.post({ type: 'attachments-used' });

@@ -783,10 +783,12 @@ impl Studio {
     }
 
     pub fn submit(self: &Arc<Self>, req: JobReq) -> Result<Value, String> {
-        let from_text = !req.prompt.trim().is_empty();
+        // 그림과 글을 함께 주면 그림을 글대로 다듬은 뒤 만든다
+        let edit = !req.prompt.trim().is_empty() && !req.image_id.is_empty();
+        let from_text = !req.prompt.trim().is_empty() && !edit;
         let more = !req.from_job.is_empty();
         if [from_text, more, !req.image_id.is_empty()].iter().filter(|x| **x).count() != 1 {
-            return Err("give exactly one of a picture, a description or a job to continue".into());
+            return Err("give a picture (with an optional description of changes), a description, or a job to continue".into());
         }
         let mut req = req;
         let mut made = Map::new();
@@ -845,6 +847,9 @@ impl Studio {
             if !is_hex32(&req.image_id) {
                 return Err("image_id is invalid".into());
             }
+            if edit {
+                steps.insert(0, "picture");
+            }
             Some(std::fs::read(self.uploads().join(format!("{}.png", req.image_id))).map_err(|_| "unknown image_id (upload the image again)".to_string())?)
         };
         let rig_detail = bones_of(&req.rig_detail)?;
@@ -853,7 +858,7 @@ impl Studio {
             return Err(format!("AssetFurnace is not installed at {}", self.dir.display()));
         }
         let parts = self.parts();
-        if from_text && parts["picture"] != true {
+        if (from_text || edit) && parts["picture"] != true {
             return Err("the picture engine (FLUX.2) is not installed yet".into());
         }
         if parts["model3d"] != true {
@@ -924,10 +929,17 @@ impl Studio {
         }
         let job = self.jobs.lock().unwrap().iter().find(|j| j.id == id).cloned().ok_or("job not found")?;
         let motion = if job.steps.contains(&"animated") { Some(self.pick_move(&req.motion).await?) } else { None };
-        let prompt = if !req.prompt.trim().is_empty() { Some(self.compose(req).await?) } else { None };
+        let edited = match image {
+            Some(i) if !req.prompt.trim().is_empty() => Some(self.redraw(id, i, &req.prompt).await?),
+            _ => None,
+        };
+        let image = edited.as_deref().or(image);
+        // 그림이 이미 있으면 스튜디오에는 그리기를 시키지 않는다
+        let steps: Vec<&str> = job.steps.iter().copied().filter(|s| image.is_none() || *s != "picture").collect();
+        let prompt = if image.is_none() && !req.prompt.trim().is_empty() { Some(self.compose(req).await?) } else { None };
         let mut seed = [0u8; 4];
         let _ = getrandom::fill(&mut seed);
-        let mut form = chain_form(req, &job.title, &job.steps, u32::from_le_bytes(seed) >> 8, motion.as_deref(), prompt.as_deref())?;
+        let mut form = chain_form(req, &job.title, &steps, u32::from_le_bytes(seed) >> 8, motion.as_deref(), prompt.as_deref())?;
         if let Some(f) = form.iter_mut().find(|f| f.0 == "made") {
             f.1 = json!(made).to_string();
         }
@@ -1000,6 +1012,43 @@ impl Studio {
             Err(e) => tracing::warn!("[3D] 미리보기 실패: {e}"),
         }
         Ok(())
+    }
+
+    /// 그림을 글대로 다듬는다 (studio_edit.py). 멈추면 바로 끝낸다
+    async fn redraw(&self, id: &str, image: &[u8], words: &str) -> Result<Vec<u8>, String> {
+        let dir = std::path::absolute(self.uploads()).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let (from, to) = (dir.join(format!("{id}.in.png")), dir.join(format!("{id}.out.png")));
+        std::fs::write(&from, image).map_err(|e| e.to_string())?;
+        self.edit(id, |j| {
+            j.status = "running";
+            j.message = "글에 맞춰 그림을 다듬는 중".into();
+            j.run = json!({"current": "picture"});
+        });
+        let seed = u32::from_str_radix(&random_hex()[..6], 16).unwrap_or(1).to_string();
+        let mut run = std::pin::pin!(Command::new(self.dir.join(".venv/bin/python"))
+            .args(["-c", include_str!("studio_edit.py")]).arg(&from).arg(&to).args([words, &seed])
+            .current_dir(&self.dir).stdin(Stdio::null()).kill_on_drop(true).output());
+        let t0 = Instant::now();
+        let out = loop {
+            match tokio::time::timeout(Duration::from_secs(1), &mut run).await {
+                Ok(o) => break o.map_err(|e| e.to_string()),
+                Err(_) if self.cancelled(id) => break Err("cancelled".into()),
+                Err(_) if t0.elapsed() > Duration::from_secs(900) => break Err("그림을 다듬는 시간이 너무 오래 걸려 멈췄습니다".into()),
+                Err(_) => {}
+            }
+        };
+        let picture = out.and_then(|o| {
+            std::fs::read(&to).ok().filter(|_| o.status.success()).ok_or_else(|| {
+                let text = [o.stderr, o.stdout].concat();
+                let text = String::from_utf8_lossy(&text);
+                format!("그림을 다듬지 못했습니다: {}", take(text.trim().lines().last().unwrap_or(""), 200))
+            })
+        });
+        for f in [from, to.with_extension("ref.png"), to] {
+            let _ = std::fs::remove_file(f);
+        }
+        picture
     }
 
     /// 설명 뒤에 3D 로 만들기 좋은 그림이 되는 말(자세·배경)을 붙인다 — 스튜디오 화면과 같은 문구

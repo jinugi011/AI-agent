@@ -63,7 +63,6 @@ export default function Model3D({ apiBase }) {
     act(async () => {
       const body = { ...form };
       if (from === 'image') {
-        delete body.prompt;
         body.image_id = (await call('/api/model3d/images', { method: 'POST', body: file })).image_id;
         body.name = form.name || file.name.replace(/\.[^.]+$/, '');
       }
@@ -96,6 +95,11 @@ export default function Model3D({ apiBase }) {
               {thumb ? <img src={thumb} alt="고른 그림" /> : <span>그림을 끌어다 놓거나, 눌러서 고르거나, 붙여넣으세요</span>}
               <small>{file ? file.name : '전신이 보이고 팔이 몸에서 떨어진 그림이 가장 잘 됩니다'}</small>
             </label>
+          ) : null}
+          {from === 'image' ? (
+            <label className="field"><span>더할 설명 (선택)</span>
+              <textarea rows={3} maxLength={500} value={form.prompt} onChange={set('prompt')} placeholder="예: 도포에 금색 자수, 또렷한 이목구비, 검집에 용 문양" />
+              <small>적으면 그림을 글대로 다듬은 뒤 3D 로 만듭니다 (조금 더 걸림). 비우면 그림 그대로 만듭니다.</small></label>
           ) : (
             <label className="field"><span>무엇을 만들까요 (영어로 쓰면 더 정확합니다)</span>
               <textarea rows={4} maxLength={2000} value={form.prompt} onChange={set('prompt')}

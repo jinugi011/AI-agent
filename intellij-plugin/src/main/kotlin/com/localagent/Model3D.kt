@@ -4,7 +4,7 @@ import com.google.gson.JsonObject
 
 /** /3d 명령: 그림이나 글로 3D 모델 만들기 (서버의 /api/model3d). VS Code 는 model3d.ts */
 object Model3D {
-    data class Cmd(val action: String = "make", val kind: String = "character", val upTo: String = "", val text: String = "", val bones: String = "", val detail: String = "", val texture: Int = 0)
+    data class Cmd(val action: String = "make", val kind: String = "character", val upTo: String = "", val text: String = "", val bones: String = "", val detail: String = "", val texture: Int = 0, val extra: String = "")
 
     val IMAGES = setOf("png", "jpg", "jpeg", "webp")
     private val ACTIONS = mapOf("상태" to "status", "status" to "status", "취소" to "cancel", "cancel" to "cancel", "뷰어" to "viewer", "viewer" to "viewer",
@@ -15,6 +15,7 @@ object Model3D {
 
     const val HELP = """**3D 모델 만들기** (Qwen4 가 꺼집니다. 다시 코딩하려면 `/model start`)
 - 그림을 첨부하고 `/3d 이름` · 또는 `/3d 그림` 으로 파일 고르기
+- `/3d 이름 | 도포에 금색 자수` → 그림을 글대로 다듬은 뒤 만들기
 - `/3d a small red dragon toy` → 글로 만들기 (영어가 더 정확)
 - 앞에 붙이는 말: `물건`(사람형이 아닌 것) · `모델만` `정리` `리깅` `동작`(어디까지) — 예) `/3d 동작 기수` · `/3d 물건 나무 상자`
 - `/3d 상태` · `/3d 취소` · `/3d 저장 [폴더]` 프로젝트에 GLB 저장 · `/3d 뷰어` 브라우저로 보기"""
@@ -32,7 +33,9 @@ object Model3D {
                 words.removeAt(0)
             }
         }
-        return cmd.copy(text = words.joinToString(" "))
+        val text = words.joinToString(" ")
+        if (cmd.action == "save" || '|' !in text) return cmd.copy(text = text)
+        return cmd.copy(text = text.substringBefore('|').trim(), extra = text.substringAfter('|').trim())
     }
 
     private fun JsonObject.text(k: String): String = get(k)?.takeIf { it.isJsonPrimitive }?.asString ?: ""

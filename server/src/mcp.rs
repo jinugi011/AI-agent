@@ -105,12 +105,12 @@ fn tools() -> Value {
         },
         {
             "name": "model3d_create",
-            "description": "Turn ONE image, or a text description, into a textured 3D model (GLB) on this Mac, and for humanoid characters add a skeleton (rig) and optionally an animation. Runs in the background for roughly 15-25+ minutes and returns a job id; poll model3d_status. The local coding model is switched off while it runs (code_task and ide_task fail) and stays off afterwards until the user turns it on (admin page or /model start in the IDE). Best input: one subject, full body, arms away from the body (A-pose), plain background. When the user pastes or drops a picture into the chat, use that picture: pass the file path shown with the attachment as image_path if you run on the same Mac, otherwise upload that file (POST the raw bytes to /api/model3d/images on this server, same auth as /mcp) and pass image_id. If you can see the picture but have no file for it, ask the user for the file path or point them to the web page ('3D 만들기' on this server); do not redraw or describe it instead. Without a picture, pass description and the picture is drawn first.",
+            "description": "Turn ONE image, or a text description, into a textured 3D model (GLB) on this Mac, and for humanoid characters add a skeleton (rig) and optionally an animation. Runs in the background for roughly 15-25+ minutes and returns a job id; poll model3d_status. The local coding model is switched off while it runs (code_task and ide_task fail) and stays off afterwards until the user turns it on (admin page or /model start in the IDE). Best input: one subject, full body, arms away from the body (A-pose), plain background. When the user pastes or drops a picture into the chat, use that picture: pass the file path shown with the attachment as image_path if you run on the same Mac, otherwise upload that file (POST the raw bytes to /api/model3d/images on this server, same auth as /mcp) and pass image_id. If you can see the picture but have no file for it, ask the user for the file path or point them to the web page ('3D 만들기' on this server); do not redraw or describe it instead. Without a picture, pass description and the picture is drawn first. Pass both only when the user asks for extra details or changes.",
             "inputSchema": {"type": "object", "properties": {
                 "image_path": {"type": "string", "description": "Absolute path of a PNG/JPG/WebP on the server Mac"},
                 "image_id": {"type": "string", "description": "Id returned by POST /api/model3d/images"},
                 "image_base64": {"type": "string"},
-                "description": {"type": "string", "description": "Instead of a picture: what to make, in English (look and materials, not a scene). Pose and background wording is added"},
+                "description": {"type": "string", "description": "In English. Without a picture: what to make (look and materials, not a scene); pose and background wording is added. With a picture: what to add or change in it (e.g. 'gold embroidery on the robe, sharper facial features, longer sword'); the picture is redrawn with these details first (about a minute), keeping the subject and pose. Leave it out to use the picture exactly as it is"},
                 "name": {"type": "string", "description": "Short name for the model"},
                 "kind": {"type": "string", "enum": ["character", "prop"], "default": "character", "description": "character = humanoid (can be rigged); prop = anything else, including animals"},
                 "up_to": {"type": "string", "enum": ["model", "finished", "rigged", "animated"], "description": "Last step: model (raw textured 3D), finished (game-ready mesh and texture), rigged, animated. Default: rigged for character, finished for prop"},
@@ -498,10 +498,11 @@ async fn model3d_create(s: &AppState, a: &Value, client: &str, local: bool) -> R
     req.prompt = arg_str(a, "description");
     req.source = format!("mcp:{client}");
     req.from_job.clear();
-    if [!path.is_empty(), !b64.is_empty(), !req.image_id.is_empty(), !req.prompt.is_empty()].iter().filter(|x| **x).count() != 1 {
-        return Err("give exactly one of image_path, image_id, image_base64, description".into());
+    let images = [!path.is_empty(), !b64.is_empty(), !req.image_id.is_empty()].iter().filter(|x| **x).count();
+    if images > 1 || (images == 0 && req.prompt.is_empty()) {
+        return Err("give one of image_path, image_id, image_base64 (with an optional description of changes), or a description alone".into());
     }
-    if req.image_id.is_empty() && req.prompt.is_empty() {
+    if images == 1 && req.image_id.is_empty() {
         let data = if !path.is_empty() {
             if !local {
                 return Err("image_path only works on the server Mac. From another computer, upload the file first: curl --data-binary @image.png <this server>/api/model3d/images (same Authorization header as /mcp), then pass image_id.".into());

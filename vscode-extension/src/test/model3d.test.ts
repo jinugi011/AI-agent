@@ -10,6 +10,7 @@ test('/3d 명령 읽기', () => {
   assert.deepEqual(parse3d('저장 assets/models'), { action: 'save', kind: 'character', upTo: '', text: 'assets/models' });
   assert.deepEqual(parse3d('그림 물건 컵'), { action: 'pick', kind: 'prop', upTo: '', text: '컵' });
   assert.deepEqual(parse3d(''), { action: 'make', kind: 'character', upTo: '', text: '' });
+  assert.deepEqual(parse3d('동작 기수 | 금색 자수'), { action: 'make', kind: 'character', upTo: 'animated', text: '기수', extra: '금색 자수' });
   assert.equal(parse3d('constructor').text, 'constructor');
 });
 

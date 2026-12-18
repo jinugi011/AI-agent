@@ -1,6 +1,6 @@
 /** /3d 명령: 그림이나 글로 3D 모델 만들기 (서버의 /api/model3d). vscode 를 쓰지 않는 부분만 둔다. IntelliJ 는 Model3D.kt */
 
-export interface Cmd3D { action: 'make' | 'pick' | 'status' | 'cancel' | 'viewer' | 'save'; kind: 'character' | 'prop'; upTo: string; text: string; bones?: string; detail?: string; texture?: number }
+export interface Cmd3D { action: 'make' | 'pick' | 'status' | 'cancel' | 'viewer' | 'save'; kind: 'character' | 'prop'; upTo: string; text: string; bones?: string; detail?: string; texture?: number; extra?: string }
 export interface Job3D {
   id: string; title: string; steps: string[]; status: 'preparing' | 'running' | 'done' | 'error' | 'cancelled';
   message: string; error: string; current?: string | null; percent?: number | null; downloads: Record<string, string>; elapsed: number; note?: string | null; kind?: string; source?: string; rig_detail?: string;
@@ -15,6 +15,7 @@ const ORDER = ['animated', 'rigged', 'finished', 'model'];
 
 export const HELP_3D = `**3D 모델 만들기** (Qwen4 가 꺼집니다. 다시 코딩하려면 \`/model start\`)
 - 그림을 첨부하고 \`/3d 이름\` · 또는 \`/3d 그림\` 으로 파일 고르기
+- \`/3d 이름 | 도포에 금색 자수\` → 그림을 글대로 다듬은 뒤 만들기
 - \`/3d a small red dragon toy\` → 글로 만들기 (영어가 더 정확)
 - 앞에 붙이는 말: \`물건\`(사람형이 아닌 것) · \`모델만\` \`정리\` \`리깅\` \`동작\`(어디까지) — 예) \`/3d 동작 기수\` · \`/3d 물건 나무 상자\`
 - \`/3d 상태\` · \`/3d 취소\` · \`/3d 저장 [폴더]\` 프로젝트에 GLB 저장 · \`/3d 뷰어\` 브라우저로 보기`;
@@ -35,6 +36,8 @@ export function parse3d(arg: string): Cmd3D {
     }
   }
   out.text = words.join(' ');
+  const bar = out.text.indexOf('|');
+  if (bar >= 0 && out.action !== 'save') { out.extra = out.text.slice(bar + 1).trim(); out.text = out.text.slice(0, bar).trim(); }
   return out;
 }
 
