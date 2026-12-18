@@ -124,6 +124,16 @@ object Clients {
     fun post(path: String, body: Any, timeoutSec: Long = 30) = call(backendBase + path, "POST", body, timeoutSec)
     fun put(path: String, body: Any, timeoutSec: Long = 30) = call(backendBase + path, "PUT", body, timeoutSec)
     fun del(path: String, timeoutSec: Long = 30) = call(backendBase + path, "DELETE", null, timeoutSec)
+    /** 파일 내려받기 (3D 모델) */
+    fun bytes(path: String, timeoutSec: Long = 300): ByteArray {
+        val b = HttpRequest.newBuilder(URI.create(backendBase + path)).timeout(Duration.ofSeconds(timeoutSec)).GET()
+        authHeaders().forEach { (k, v) -> b.header(k, v) }
+        val res = http.send(b.build(), HttpResponse.BodyHandlers.ofByteArray())
+        if (res.statusCode() >= 400) throw HttpError(res.statusCode(), "내려받기 실패 (HTTP ${res.statusCode()})")
+        return res.body()
+    }
+    /** 웹 관리 페이지 주소 */
+    fun page(menu: String) = "$backendBase/#$menu"
     fun backendAlive(): Boolean = runCatching { get("/api/health", if (remote) 8 else 2) }
         .onSuccess { lastBackendError = "" }
         .onFailure { lastBackendError = if ((it as? HttpError)?.status == 401) "API 토큰이 없거나 틀립니다" else (it.message ?: it.toString()) }
@@ -145,6 +155,7 @@ object Clients {
         }
         return runCatching { call(AgentSettings.current.engineUrl.trimEnd('/') + "/health", "GET", null, 2, auth = false) }.getOrNull()
             ?.takeIf { it.get("model")?.takeIf { m -> m.isJsonObject }?.asJsonObject?.has("model_name") == true }
+            ?.takeIf { it.get("held")?.isJsonNull != false } // held: 사람이 꺼 두었거나 3D 작업 중
     }
 
     /** 마지막으로 확인한 엔진 컨텍스트 길이 (토큰) — 대화 압축 예산을 여기에 맞춘다 */

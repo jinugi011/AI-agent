@@ -542,6 +542,13 @@ impl Engine {
         Ok(res["text"].as_str().unwrap_or("").to_string())
     }
 
+    /// 끄고 켜지지 않게 잠근다. force 가 아니면 진행 중인 요청이 끝나기를 기다린다
+    pub async fn hold(&self, why: &'static str, force: bool) {
+        let _g = if force { None } else { Some(self.lock.lock().await) };
+        self.sup.set_hold(Some(why));
+        self.sup.stop().await;
+    }
+
     /// 메모리 반납 (/sleep): 진행 중인 요청이 끝나기를 기다렸다가 내린다
     pub async fn sleep(&self) {
         let _g = self.lock.lock().await;

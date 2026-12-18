@@ -1383,6 +1383,12 @@ export class AgentSession {
       this.emit({ type: 'assistant-delta', id, text: s });
       this.emit({ type: 'assistant-end', id });
     };
+    // 3D 작업 중이거나 직접 꺼 둔 상태면 그 이유를 말한다 (켜 달라는 말이면 아래에서 켠다)
+    const held: string | undefined = await backend.get('/api/engine/status', 5000).then((s: any) => s.held || undefined, () => undefined);
+    if (held && (isRemote() || !/(시작|켜|실행|로드|start|run|load)/.test(t))) {
+      say(isRemote() ? held : `${held}\n여기서 켜려면 \`/model start\` 를 입력하세요.`);
+      return;
+    }
     if (isRemote()) {
       say((await backend.alive())
         ? '원격 서버(맥)의 코딩 엔진이 꺼져 있습니다. 서버에서 `local-agent start` 를 실행하거나 서버 모드(`scripts/server-mode.sh on`)를 켜 두세요.'

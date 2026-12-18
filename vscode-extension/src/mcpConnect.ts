@@ -1,11 +1,12 @@
 /** 메뉴: 외부 AI 에이전트(Claude Code · Codex · Antigravity)를 Yang MCP 서버에 연결/해제 */
 import * as path from 'path';
 import * as vscode from 'vscode';
-import { mcpTarget } from './clients';
-import { AgentClient, connect, disconnect, isConnected, isInstalled, usagePrompt } from './mcpConfig';
+import { backend, isRemote, mcpTarget } from './clients';
+import { AgentClient, McpTarget, connect, disconnect, isConnected, isInstalled, usagePrompt } from './mcpConfig';
 
 const CLIENTS: { id: AgentClient; label: string; where: string }[] = [
   { id: 'claude', label: 'Claude Code', where: 'claude mcp add -s user (사용자 전체)' },
+  { id: 'claude-desktop', label: 'Claude 앱 (데스크톱)', where: 'claude_desktop_config.json (서버가 있는 맥에서만)' },
   { id: 'codex', label: 'Codex', where: '~/.codex/config.toml' },
   { id: 'antigravity', label: 'Google Antigravity', where: '~/.gemini/config/mcp_config.json' },
 ];
@@ -33,7 +34,7 @@ function projectName(): string {
 }
 
 export async function connectAgents() {
-  const t = mcpTarget();
+  const t: McpTarget = mcpTarget();
   if (!/^https?:\/\//.test(t.url)) {
     vscode.window.showErrorMessage('서버 주소가 없습니다. 먼저 로컬 모드로 쓰거나 원격 서버 주소·토큰을 설정하세요.');
     return;
@@ -44,6 +45,9 @@ export async function connectAgents() {
     placeHolder: '연결할 AI를 고르세요 (이미 연결된 것은 새 주소·토큰으로 갱신)',
   });
   if (!picked?.length) return;
+  if (picked.some((p) => p.id === 'claude-desktop') && !isRemote()) {
+    t.stdio = await backend.get('/api/engine/status', 5000).then((s: any) => s.server_binary || undefined, () => undefined);
+  }
   const done: string[] = [];
   const failed: string[] = [];
   for (const p of picked) {

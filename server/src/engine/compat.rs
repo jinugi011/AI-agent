@@ -32,7 +32,7 @@ pub fn health_body(engine: &Engine) -> Result<Value, Value> {
     };
     let loaded = sup.is_running();
     Ok(json!({
-        "status": "ok", "model": info, "coder_loaded": loaded, "backend": "llamaserver",
+        "status": "ok", "held": sup.held(), "model": info, "coder_loaded": loaded, "backend": "llamaserver",
         "vision": {"available": info["vision"], "loaded": loaded, "idle_unload_seconds": 0,
                    "model_path": info["model_path"], "mmproj_path": sup.mmproj_path(), "n_ctx": info["n_ctx"]},
     }))

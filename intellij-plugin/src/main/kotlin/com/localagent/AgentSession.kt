@@ -1283,6 +1283,11 @@ $tree"""
 
     /** 엔진이 꺼져 있을 때 엔진 시작·상태 요청은 규칙 기반으로 처리. */
     private fun handleOffline(text: String) {
+        // 3D 작업 중이거나 직접 꺼 둔 상태면 그 이유를 말한다 (켜 달라는 말이면 아래에서 켠다)
+        val held = runCatching { Clients.get("/api/engine/status", 5).get("held")?.takeIf { it.isJsonPrimitive }?.asString }.getOrNull()
+        if (!held.isNullOrEmpty() && (Clients.remote || !Regex("시작|켜|실행|로드|start|run|load").containsMatchIn(text.lowercase()))) {
+            return say(if (Clients.remote) held else "$held\n여기서 켜려면 `/model start` 를 입력하세요.")
+        }
         if (Clients.remote) {
             say(if (Clients.backendAlive())
                 "원격 서버(맥)의 코딩 엔진이 꺼져 있습니다. 서버에서 `local-agent start` 를 실행하거나 서버 모드(`scripts/server-mode.sh on`)를 켜 두세요."

@@ -196,6 +196,14 @@ export const backend = {
     request<T>(cfg().backend, path, { method: 'PUT', body: JSON.stringify(body), timeoutMs }),
   del: <T = any>(path: string, timeoutMs?: number) =>
     request<T>(cfg().backend, path, { method: 'DELETE', timeoutMs }),
+  /** 파일 내려받기 (3D 모델) */
+  async bytes(path: string, timeoutMs = 300_000): Promise<Uint8Array> {
+    const res = await fetch(`${cfg().backend}${path}`, { headers: authHeaders(), signal: AbortSignal.timeout(timeoutMs) });
+    if (!res.ok) throw new HttpError(res.status, `내려받기 실패 (HTTP ${res.status})`);
+    return new Uint8Array(await res.arrayBuffer());
+  },
+  /** 웹 관리 페이지 주소 */
+  page: (menu: string) => `${cfg().backend}/#${menu}`,
   async alive(): Promise<boolean> {
     try {
       await request(cfg().backend, '/api/health', { timeoutMs: isRemote() ? 8000 : 2000 });
@@ -232,7 +240,7 @@ export const engine = {
       const data: any = await request(cfg().engine, '/health', { timeoutMs: 2000 });
       if (data?.model?.n_ctx) engineCtx = Number(data.model.n_ctx) || engineCtx;
       // 같은 포트의 다른 서버를 엔진으로 착각하지 않도록 모델 정보 확인
-      return data?.model?.model_name ? data : null;
+      return data?.model?.model_name && !data.held ? data : null; // held: 사람이 꺼 두었거나 3D 작업 중
     } catch {
       return null;
     }

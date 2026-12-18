@@ -15,6 +15,7 @@ use tokio::sync::mpsc;
 
 use crate::engine::compat::{health_body, log_result, ndjson, ndjson_response, spawn_generate};
 use crate::engine::{Ev, GenReq, Sink};
+use crate::studio::Mode;
 use crate::AppState;
 
 /// 토큰을 이만큼 모아 한 줄로 보낸다: 원격(Tailscale) 패킷 수가 1/5~1/10 로 준다
@@ -72,7 +73,8 @@ async fn engine_status(State(s): State<AppState>) -> Json<Value> {
     let h = health_body(&s.engine).ok();
     let online = h.is_some() && sup.is_running();
     Json(json!({
-        "success": true, "online": online, "managed": true,
+        "success": true, "online": online, "managed": true, "mode": s.studio.mode(), "held": sup.held(),
+        "server_binary": std::env::current_exe().ok(), // Claude 데스크톱 앱 등록(stdio)용
         "model": h.as_ref().map(|h| h["model"].clone()),
         "vision": h.as_ref().map(|h| h["vision"].clone()).unwrap_or(json!({"available": false, "loaded": false})),
         "url": s.cfg.engine_url(), "binary": sup.cfg.ls_bin, "binary_exists": Path::new(&sup.cfg.ls_bin).is_file(),
@@ -83,17 +85,22 @@ async fn engine_status(State(s): State<AppState>) -> Json<Value> {
 async fn engine_start(State(s): State<AppState>) -> Response {
     let sup = &s.engine.sup;
     let was = sup.is_running();
-    match sup.ensure(Duration::from_secs(600)).await {
+    match s.studio.switch(Mode::Coding, false).await {
         Ok(()) => Json(json!({"success": true, "status": if was { "already-running" } else { "started" }, "model": sup.model_info()}))
             .into_response(),
         Err(e) => detail(StatusCode::BAD_REQUEST, e),
     }
 }
 
-async fn engine_stop(State(s): State<AppState>) -> Json<Value> {
+/// 끈 채로 둔다: 다시 켤 때까지 코딩 요청이 와도 저절로 켜지지 않는다
+async fn engine_stop(State(s): State<AppState>) -> Response {
     let was = s.engine.sup.is_running();
-    s.engine.sleep().await;
-    Json(json!({"success": true, "status": if was { "stopped" } else { "not-running" }}))
+    if s.studio.mode() == Mode::Coding {
+        if let Err(e) = s.studio.switch(Mode::Off, false).await {
+            return detail(StatusCode::CONFLICT, e);
+        }
+    }
+    Json(json!({"success": true, "status": if was { "stopped" } else { "not-running" }})).into_response()
 }
 
 /// Python LLMRequest 와 같은 기본값 (원격 PC 의 IDE 플러그인용 LLM 중계)

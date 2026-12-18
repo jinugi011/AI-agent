@@ -102,6 +102,55 @@ fn tools() -> Value {
             "description": "Status and result of an ide_task: queued | running | done | failed | cancelled | disconnected, plus the IDE's report (summary, changed files, test results).",
             "inputSchema": {"type": "object", "properties": {"task_id": {"type": "string"}}, "required": ["task_id"]},
             "annotations": {"readOnlyHint": true}
+        },
+        {
+            "name": "model3d_create",
+            "description": "Turn ONE image, or a text description, into a textured 3D model (GLB) on this Mac, and for humanoid characters add a skeleton (rig) and optionally an animation. Runs in the background for roughly 15-25+ minutes and returns a job id; poll model3d_status. The local coding model is switched off while it runs (code_task and ide_task fail) and stays off afterwards until the user turns it on (admin page or /model start in the IDE). Best input: one subject, full body, arms away from the body (A-pose), plain background. When the user pastes or drops a picture into the chat, use that picture: pass the file path shown with the attachment as image_path if you run on the same Mac, otherwise upload that file (POST the raw bytes to /api/model3d/images on this server, same auth as /mcp) and pass image_id. If you can see the picture but have no file for it, ask the user for the file path or point them to the web page ('3D 만들기' on this server); do not redraw or describe it instead. Without a picture, pass description and the picture is drawn first.",
+            "inputSchema": {"type": "object", "properties": {
+                "image_path": {"type": "string", "description": "Absolute path of a PNG/JPG/WebP on the server Mac"},
+                "image_id": {"type": "string", "description": "Id returned by POST /api/model3d/images"},
+                "image_base64": {"type": "string"},
+                "description": {"type": "string", "description": "Instead of a picture: what to make, in English (look and materials, not a scene). Pose and background wording is added"},
+                "name": {"type": "string", "description": "Short name for the model"},
+                "kind": {"type": "string", "enum": ["character", "prop"], "default": "character", "description": "character = humanoid (can be rigged); prop = anything else, including animals"},
+                "up_to": {"type": "string", "enum": ["model", "finished", "rigged", "animated"], "description": "Last step: model (raw textured 3D), finished (game-ready mesh and texture), rigged, animated. Default: rigged for character, finished for prop"},
+                "move": {"type": "string", "description": "Animation for up_to=animated: idle, walk, run, sprint, jump, wave, punch, kick, dance, sit, sneak, cheer, roll, hit_react, death, zombie_walk, fight_stance (default idle)"},
+                "detail": {"type": "string", "enum": ["light", "game", "more"], "default": "game", "description": "About 10k / 20k / 40k triangles"},
+                "height_m": {"type": "number", "description": "Real height in metres (default 1.8 for a character)"},
+                "bone_names": {"type": "string", "enum": ["numbered", "unity"], "default": "numbered"},
+                "rig_detail": {"type": "string", "enum": ["full", "knuckles", "body"], "description": "Finger bones: full = every finger joint (about 52 bones), knuckles = one bone per finger (about 32), body = no fingers (about 22, for mobile or distant characters). Default full. Can be changed later without rigging again"}
+            }}
+        },
+        {
+            "name": "model3d_continue",
+            "description": "Continue a finished 3D job, whoever made it (you, the user on the web page or in the IDE): clean it up, rig it, or add/replace an animation, reusing the files already made (minutes, not a new model). Example: the user says 'make the one I just made walk' -> model3d_list, then model3d_continue with that job_id and move='walk'. Returns a new job id; poll model3d_status. Rigging and animation work on characters only.",
+            "inputSchema": {"type": "object", "properties": {
+                "job_id": {"type": "string", "description": "From model3d_list"},
+                "up_to": {"type": "string", "enum": ["finished", "rigged", "animated"], "description": "Default: animated when move is given, otherwise the next step"},
+                "move": {"type": "string", "description": "idle, walk, run, sprint, jump, wave, punch, kick, dance, sit, sneak, cheer, roll, hit_react, death, zombie_walk, fight_stance"},
+                "bone_names": {"type": "string", "enum": ["numbered", "unity"]},
+                "rig_detail": {"type": "string", "enum": ["full", "knuckles", "body"], "description": "Finger bones: full = every finger joint (about 52 bones), knuckles = one bone per finger (about 32), body = no fingers (about 22, for mobile or distant characters). Given alone for an already rigged job, it changes that job's files at once, without a new job"}
+            }, "required": ["job_id"]}
+        },
+        {
+            "name": "model3d_list",
+            "description": "The 20 most recent 3D jobs, newest first, including those the user started on the web page or in the IDE: id, name, who started it, steps, status, files on the Mac and download URLs. Use it to find 'the model I just made' and to see whether a job is running (only one runs at a time).",
+            "inputSchema": {"type": "object", "properties": {}},
+            "annotations": {"readOnlyHint": true}
+        },
+        {
+            "name": "model3d_status",
+            "description": "Progress or result of a 3D job: current step, file paths on the Mac, download URLs (same server and auth as /mcp) and, when done, a preview picture from four sides. Without job_id: the latest job.",
+            "inputSchema": {"type": "object", "properties": {
+                "job_id": {"type": "string"},
+                "wait_seconds": {"type": "integer", "minimum": 0, "maximum": 1800, "default": 0}
+            }},
+            "annotations": {"readOnlyHint": true}
+        },
+        {
+            "name": "model3d_cancel",
+            "description": "Stop a running 3D job. Files finished so far are kept.",
+            "inputSchema": {"type": "object", "properties": {"job_id": {"type": "string"}}, "required": ["job_id"]}
         }
     ])
 }
@@ -439,7 +488,93 @@ async fn ide_task(s: &AppState, a: &Value, client: &str, progress: &Progress) ->
     Ok(format!("Sent to {label}.\n{}", describe_task(&cur)))
 }
 
-async fn call_tool(s: &AppState, name: &str, a: &Value, client: &str, progress: &Progress) -> Value {
+/// 그림을 받아 3D 작업을 시작한다. local: 이 맥에서 온 요청 (파일 경로는 이때만 읽는다)
+async fn model3d_create(s: &AppState, a: &Value, client: &str, local: bool) -> Result<String, String> {
+    let mut req: crate::studio::JobReq = serde_json::from_value(a.clone()).map_err(|e| format!("bad arguments: {e}"))?;
+    let (path, b64) = (arg_str(a, "image_path"), arg_str(a, "image_base64"));
+    req.prompt = arg_str(a, "description");
+    req.source = format!("mcp:{client}");
+    req.from_job.clear();
+    if [!path.is_empty(), !b64.is_empty(), !req.image_id.is_empty(), !req.prompt.is_empty()].iter().filter(|x| **x).count() != 1 {
+        return Err("give exactly one of image_path, image_id, image_base64, description".into());
+    }
+    if req.image_id.is_empty() && req.prompt.is_empty() {
+        let data = if !path.is_empty() {
+            if !local {
+                return Err("image_path only works on the server Mac. From another computer, upload the file first: curl --data-binary @image.png <this server>/api/model3d/images (same Authorization header as /mcp), then pass image_id.".into());
+            }
+            let meta = tokio::fs::metadata(&path).await.map_err(|e| format!("{path}: {e}"))?;
+            if !meta.is_file() || meta.len() > 25 * 1024 * 1024 {
+                return Err("image_path must be a file of at most 25 MB".into());
+            }
+            tokio::fs::read(&path).await.map_err(|e| format!("{path}: {e}"))?
+        } else {
+            use base64::Engine as _;
+            let raw = b64.split_once("base64,").map(|x| x.1).unwrap_or(&b64);
+            base64::engine::general_purpose::STANDARD.decode(raw.trim()).map_err(|e| format!("image_base64: {e}"))?
+        };
+        if req.name.is_empty() {
+            req.name = std::path::Path::new(&path).file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        }
+        let st = s.studio.clone();
+        req.image_id = tokio::task::spawn_blocking(move || st.save_image(&data)).await.map_err(|e| e.to_string())??;
+    }
+    started(s.studio.submit(req))
+}
+
+fn started(r: Result<Value, String>) -> Result<String, String> {
+    let j = r.map_err(|e| if e.starts_with("another 3D job") { format!("{e}. Wait for it with model3d_status (wait_seconds), then try again; do not cancel it unless the user asks.") } else { e })?;
+    Ok(format!("Started 3D job {} (steps: {}).\nPoll model3d_status with this job_id. The user sees the progress in the IDE chat and on the web page.", j["id"].as_str().unwrap_or(""), j["steps"]))
+}
+
+async fn model3d_continue(s: &AppState, a: &Value, client: &str) -> Result<String, String> {
+    let req = crate::studio::JobReq {
+        from_job: arg_str(a, "job_id"),
+        up_to: arg_str(a, "up_to"),
+        motion: arg_str(a, "move"),
+        bone_names: arg_str(a, "bone_names"),
+        rig_detail: arg_str(a, "rig_detail"),
+        source: format!("mcp:{client}"),
+        ..Default::default()
+    };
+    if req.from_job.is_empty() {
+        return Err("job_id is required (see model3d_list)".into());
+    }
+    let rigged = s.studio.job(&req.from_job).is_some_and(|j| j["files"]["rigged"].is_string());
+    if rigged && !req.rig_detail.is_empty() && req.up_to.is_empty() && req.motion.is_empty() && req.bone_names.is_empty() {
+        let j = s.studio.set_bones(&req.from_job, &req.rig_detail).await?;
+        return Ok(format!("Done, no new job needed. The files of this job now have the chosen bones:\n{}", serde_json::to_string_pretty(&j).unwrap_or_default()));
+    }
+    started(s.studio.submit(req))
+}
+
+async fn model3d_status(s: &AppState, a: &Value, progress: &Progress) -> Result<Value, String> {
+    let get = |id: &str| s.studio.job(id).ok_or_else(|| "no such 3D job (only the last 20 are kept; files stay in image-to-3dlab/output)".to_string());
+    let mut j = get(&arg_str(a, "job_id"))?;
+    let id = j["id"].as_str().unwrap_or("").to_string();
+    let wait = a["wait_seconds"].as_u64().unwrap_or(0).min(1800);
+    let (t0, mut last) = (Instant::now(), String::new());
+    while matches!(j["status"].as_str(), Some("preparing" | "running")) && t0.elapsed().as_secs() < wait {
+        let line = format!("{} · {}", j["current"].as_str().unwrap_or("preparing"), j["message"].as_str().unwrap_or(""));
+        if line != last {
+            progress.send(&line);
+            last = line;
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        j = get(&id)?;
+    }
+    let mut content = vec![json!({"type": "text", "text": serde_json::to_string_pretty(&j).unwrap_or_default()})];
+    if let Some(png) = s.studio.preview_bytes(&id) {
+        use base64::Engine as _;
+        content.push(json!({"type": "image", "mimeType": "image/png", "data": base64::engine::general_purpose::STANDARD.encode(png)}));
+    }
+    Ok(json!({"content": content, "isError": j["status"] == "error"}))
+}
+
+async fn call_tool(s: &AppState, name: &str, a: &Value, client: &str, progress: &Progress, local: bool) -> Value {
+    if name == "model3d_status" {
+        return model3d_status(s, a, progress).await.unwrap_or_else(|e| text_result(e, true));
+    }
     let r: Result<String, String> = match name {
         "list_projects" => Ok(serde_json::to_string_pretty(&list_projects(s)).unwrap_or_default()),
         "index_status" => project_of(s, a).map(|p| {
@@ -450,6 +585,10 @@ async fn call_tool(s: &AppState, name: &str, a: &Value, client: &str, progress: 
         "code_task" => code_task(s, a, client, progress).await,
         "ide_task" => ide_task(s, a, client, progress).await,
         "get_task" => s.tasks.get(&arg_str(a, "task_id")).map(|t| describe_task(&t)).map_err(|e| e.1),
+        "model3d_create" => model3d_create(s, a, client, local).await,
+        "model3d_continue" => model3d_continue(s, a, client).await,
+        "model3d_list" => Ok(serde_json::to_string_pretty(&s.studio.jobs_public()).unwrap_or_default()),
+        "model3d_cancel" => s.studio.cancel(&arg_str(a, "job_id")).await.map(|_| "Cancelling. Files finished so far are kept.".to_string()),
         other => Err(format!("unknown tool '{other}'")),
     };
     match r {
@@ -467,7 +606,7 @@ fn rpc_err(id: &Value, code: i64, msg: &str) -> Value {
 }
 
 /// JSON-RPC 한 건. 알림(id 없음)은 None.
-pub async fn handle(s: &AppState, msg: &Value, client: &str, progress: &Progress) -> Option<Value> {
+pub async fn handle(s: &AppState, msg: &Value, client: &str, progress: &Progress, local: bool) -> Option<Value> {
     let id = msg.get("id").cloned();
     let method = msg["method"].as_str().unwrap_or("");
     let Some(id) = id else { return None };
@@ -480,7 +619,7 @@ pub async fn handle(s: &AppState, msg: &Value, client: &str, progress: &Progress
                 "protocolVersion": v,
                 "capabilities": {"tools": {"listChanged": false}},
                 "serverInfo": {"name": "yang-coding", "title": "Yang Coding (local Qwen coding model)", "version": env!("CARGO_PKG_VERSION")},
-                "instructions": "Local coding sub-agent on the user's Mac. Use search_code to find code, code_task to get a patch from the local model (you apply it), ide_task to let the IDE agent edit and verify files. Write tasks in English."
+                "instructions": "Local coding sub-agent on the user's Mac. Use search_code to find code, code_task to get a patch from the local model (you apply it), ide_task to let the IDE agent edit and verify files. model3d_create turns a picture from the chat (or a description) into a textured, rigged 3D model (the coding model is off while it runs); model3d_list shows every 3D job including the user's own, and model3d_continue adds rigging or an animation to one of them. Write tasks in English."
             }))
         }
         "ping" => ok(&id, json!({})),
@@ -488,7 +627,7 @@ pub async fn handle(s: &AppState, msg: &Value, client: &str, progress: &Progress
         "tools/call" => {
             let name = params["name"].as_str().unwrap_or("");
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
-            ok(&id, call_tool(s, name, &args, client, progress).await)
+            ok(&id, call_tool(s, name, &args, client, progress, local).await)
         }
         "resources/list" => ok(&id, json!({"resources": []})),
         "prompts/list" => ok(&id, json!({"prompts": []})),
@@ -507,12 +646,13 @@ async fn http(State(s): State<AppState>, h: HeaderMap, b: axum::body::Bytes) -> 
         return (StatusCode::BAD_REQUEST, Json(rpc_err(&Value::Null, -32700, "parse error"))).into_response();
     };
     let client = client_name(&h);
+    let local = !crate::auth::is_remote(&h);
     let wants_sse = h.get("accept").and_then(|v| v.to_str().ok()).is_some_and(|a| a.contains("text/event-stream"));
     // 여러 건 (2025-03-26 배치)
     if let Some(batch) = msg.as_array() {
         let mut out = Vec::new();
         for m in batch {
-            if let Some(r) = handle(&s, m, &client, &Progress::none()).await {
+            if let Some(r) = handle(&s, m, &client, &Progress::none(), local).await {
                 out.push(r);
             }
         }
@@ -523,7 +663,7 @@ async fn http(State(s): State<AppState>, h: HeaderMap, b: axum::body::Bytes) -> 
         let (tx, rx) = mpsc::unbounded_channel::<Value>();
         let progress = Progress { tx: Some(tx.clone()), token, n: Default::default() };
         tokio::spawn(async move {
-            if let Some(r) = handle(&s, &msg, &client, &progress).await {
+            if let Some(r) = handle(&s, &msg, &client, &progress, local).await {
                 let _ = tx.send(r);
             }
         });
@@ -531,7 +671,7 @@ async fn http(State(s): State<AppState>, h: HeaderMap, b: axum::body::Bytes) -> 
             .map(|v| Ok::<_, Infallible>(Event::default().event("message").data(v.to_string())));
         return Sse::new(stream).keep_alive(axum::response::sse::KeepAlive::new().interval(Duration::from_secs(15))).into_response();
     }
-    match handle(&s, &msg, &client, &Progress::none()).await {
+    match handle(&s, &msg, &client, &Progress::none(), local).await {
         Some(r) => Json(r).into_response(),
         None => StatusCode::ACCEPTED.into_response(),
     }

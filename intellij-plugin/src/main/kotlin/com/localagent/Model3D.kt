@@ -1,0 +1,90 @@
+package com.localagent
+
+import com.google.gson.JsonObject
+
+/** /3d 명령: 그림이나 글로 3D 모델 만들기 (서버의 /api/model3d). VS Code 는 model3d.ts */
+object Model3D {
+    data class Cmd(val action: String = "make", val kind: String = "character", val upTo: String = "", val text: String = "", val bones: String = "")
+
+    val IMAGES = setOf("png", "jpg", "jpeg", "webp")
+    private val ACTIONS = mapOf("상태" to "status", "status" to "status", "취소" to "cancel", "cancel" to "cancel", "뷰어" to "viewer", "viewer" to "viewer",
+        "저장" to "save", "save" to "save", "그림" to "pick", "파일" to "pick", "pick" to "pick")
+    private val UP_TO = mapOf("모델만" to "model", "정리" to "finished", "리깅" to "rigged", "동작" to "animated")
+    private val STEP = mapOf("picture" to "그림", "model" to "3D·텍스처", "finished" to "정리", "rigged" to "리깅", "animated" to "동작")
+    private val STATUS = mapOf("preparing" to "준비 중", "running" to "만드는 중", "done" to "완료", "error" to "실패", "cancelled" to "취소됨")
+
+    const val HELP = """**3D 모델 만들기** (Qwen4 가 꺼집니다. 다시 코딩하려면 `/model start`)
+- 그림을 첨부하고 `/3d 이름` · 또는 `/3d 그림` 으로 파일 고르기
+- `/3d a small red dragon toy` → 글로 만들기 (영어가 더 정확)
+- 앞에 붙이는 말: `물건`(사람형이 아닌 것) · `모델만` `정리` `리깅` `동작`(어디까지) — 예) `/3d 동작 기수` · `/3d 물건 나무 상자`
+- `/3d 상태` · `/3d 취소` · `/3d 저장 [폴더]` 프로젝트에 GLB 저장 · `/3d 뷰어` 브라우저로 보기"""
+
+    fun parse(arg: String): Cmd {
+        val words = arg.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }.toMutableList()
+        var cmd = Cmd()
+        // 상태·취소·뷰어는 그 말만 있을 때만 명령으로 본다 (글로 만들기의 설명과 섞이지 않게)
+        val first = ACTIONS[words.firstOrNull()?.lowercase()]
+        if (first != null && (first == "save" || first == "pick" || words.size == 1)) { cmd = cmd.copy(action = first); words.removeAt(0) }
+        if (cmd.action == "make" || cmd.action == "pick") {
+            while (words.isNotEmpty()) {
+                val w = words[0]
+                cmd = if (w == "물건") cmd.copy(kind = "prop") else cmd.copy(upTo = UP_TO[w] ?: break)
+                words.removeAt(0)
+            }
+        }
+        return cmd.copy(text = words.joinToString(" "))
+    }
+
+    private fun JsonObject.text(k: String): String = get(k)?.takeIf { it.isJsonPrimitive }?.asString ?: ""
+    fun id(j: JsonObject) = j.text("id")
+    fun title(j: JsonObject) = j.text("title")
+    fun status(j: JsonObject) = j.text("status")
+    fun step(j: JsonObject) = j.text("current")
+    fun active(j: JsonObject) = status(j) == "preparing" || status(j) == "running"
+
+    val MOVES = listOf("idle" to "대기", "walk" to "걷기", "run" to "달리기", "jump" to "점프", "punch" to "주먹", "kick" to "발차기", "dance" to "춤",
+        "wave" to "손 흔들기", "sit" to "앉기", "sneak" to "살금살금", "cheer" to "환호", "roll" to "구르기", "death" to "쓰러짐")
+
+    /** 리깅 정밀도: 값 → 표시 */
+    val BONES = listOf("full" to "정밀 — 손가락 마디까지 (뼈 약 52개)", "knuckles" to "보통 — 손가락마다 1개 (약 32개)", "body" to "간단 — 손가락 없이 (약 22개)")
+
+    /** 이어서 할 수 있는 일: 표시 → up_to */
+    fun more(j: JsonObject): List<Pair<String, String>> {
+        val d = j.getAsJsonObject("downloads")
+        if (active(j) || d == null || !d.has("model")) return emptyList()
+        val person = j.text("kind") != "prop"
+        return buildList {
+            if (person) add((if (d.has("animated")) "다른 동작 넣기" else "동작 넣기") to "animated")
+            if (person && !d.has("rigged")) add("리깅하기" to "rigged")
+            if (d.has("rigged") && j.has("rig_detail")) add("리깅 정밀도 바꾸기 (뼈 개수)" to "bones")
+            if (!d.has("finished") && !d.has("rigged")) add("정리하기 (게임용으로 면 줄이기)" to "finished")
+        }
+    }
+
+    /** 누가 시작했나 */
+    fun starter(j: JsonObject): String {
+        val s = j.text("source")
+        return if (s.startsWith("mcp:")) (if (s.contains("claude", ignoreCase = true)) "Claude" else "외부 AI") else if (s == "web") "웹 화면" else ""
+    }
+
+    /** 가장 많이 진행된 결과 파일: 단계와 주소 */
+    fun result(j: JsonObject): Pair<String, String>? {
+        val d = j.getAsJsonObject("downloads") ?: return null
+        return listOf("animated", "rigged", "finished", "model").firstOrNull { d.has(it) }?.let { it to d.get(it).asString }
+    }
+
+    fun describe(j: JsonObject): String {
+        val sec = j.get("elapsed")?.asDouble?.toInt() ?: 0
+        val done = j.getAsJsonObject("downloads")
+        val road = j.getAsJsonArray("steps").joinToString(" → ") {
+            val s = it.asString; val name = STEP[s] ?: s
+            if (status(j) == "done" || done?.has(s) == true) "✓ $name" else if (step(j) == s) "▶ $name" else name
+        }
+        val tail = if (status(j) == "done") "\n`/3d 저장` 프로젝트에 넣기 · `/3d 뷰어` 브라우저로 보기" else j.text("error").let { if (it.isEmpty()) "" else "\n$it" }
+        val note = j.text("note").let { if (it.isEmpty()) "" else "\n$it" }
+        return "🧊 3D **${title(j)}** ${STATUS[status(j)] ?: status(j)} · ${sec / 60}분 ${sec % 60}초\n$road$note$tail"
+    }
+
+    /** 파일 이름으로 쓸 수 있게 */
+    fun safeName(s: String) = s.replace(Regex("[\\\\/:*?\"<>|\\x00-\\x1f]+"), "_").trimStart('.').trim().take(60).ifEmpty { "model" }
+}

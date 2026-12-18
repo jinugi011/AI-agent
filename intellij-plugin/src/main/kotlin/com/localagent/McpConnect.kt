@@ -38,15 +38,26 @@ object McpConfig {
     /** code_task · ide_task 는 몇 분 걸릴 수 있다 → 클라이언트 도구 시간 제한을 넉넉히 */
     const val TOOL_TIMEOUT_SEC = 1800
 
-    data class Target(val url: String, val token: String)
+    /** stdio: 같은 컴퓨터의 yang-server 실행 파일 (원격이면 빈 값) */
+    data class Target(val url: String, val token: String, val stdio: String = "")
     enum class Client(val label: String, val where: String) {
         CLAUDE("Claude Code", "claude mcp add -s user (사용자 전체)"),
+        CLAUDE_DESKTOP("Claude 앱 (데스크톱)", "claude_desktop_config.json (서버가 있는 맥에서만)"),
         CODEX("Codex", "~/.codex/config.toml"),
         ANTIGRAVITY("Google Antigravity", "~/.gemini/config/mcp_config.json"),
     }
 
     var home: Path = Path.of(System.getProperty("user.home"))
     fun claudeJson(): Path = home.resolve(".claude.json")
+    fun claudeDesktopJson(): Path {
+        val os = System.getProperty("os.name").lowercase()
+        val base = when {
+            "mac" in os -> home.resolve("Library").resolve("Application Support")
+            "win" in os -> System.getenv("APPDATA")?.let { Path.of(it) } ?: home.resolve("AppData").resolve("Roaming")
+            else -> home.resolve(".config")
+        }
+        return base.resolve("Claude").resolve("claude_desktop_config.json")
+    }
     fun codexToml(): Path = home.resolve(".codex").resolve("config.toml")
     fun antigravityJson(): Path = home.resolve(".gemini").resolve("config").resolve("mcp_config.json")
 
@@ -114,6 +125,14 @@ object McpConfig {
         if (t.token.isNotEmpty()) add("headers", headers(t))
     })
 
+    fun upsertClaudeDesktop(text: String, t: Target, file: String = "claude_desktop_config.json"): String {
+        check(t.stdio.isNotEmpty()) { "Claude 앱은 서버가 있는 맥에서만 연결할 수 있습니다. 이 PC 에서는 Claude Code 를 쓰세요." }
+        return withServer(text, file, JsonObject().apply {
+            addProperty("command", t.stdio)
+            add("args", com.google.gson.JsonArray().apply { add("mcp") })
+        })
+    }
+
     fun removeJsonServer(text: String, file: String): String {
         val cfg = parseJsonConfig(text, file)
         cfg.getAsJsonObject("mcpServers")?.remove(NAME)
@@ -158,17 +177,20 @@ object McpConfig {
         Client.CODEX -> codexConnected(read(codexToml()))
         Client.ANTIGRAVITY -> jsonConnected(read(antigravityJson()))
         Client.CLAUDE -> jsonConnected(read(claudeJson()))
+        Client.CLAUDE_DESKTOP -> jsonConnected(read(claudeDesktopJson()))
     }
 
     fun isInstalled(c: Client) = when (c) {
         Client.CODEX -> Files.exists(home.resolve(".codex"))
         Client.ANTIGRAVITY -> Files.exists(home.resolve(".gemini/antigravity")) || Files.exists(antigravityJson().parent)
         Client.CLAUDE -> Files.exists(claudeJson()) || findClaudeCli() != null
+        Client.CLAUDE_DESKTOP -> Files.exists(claudeDesktopJson().parent)
     }
 
     fun connect(c: Client, t: Target): String = when (c) {
         Client.CODEX -> codexToml().also { write(it, upsertCodexToml(read(it), t)) }.toString()
         Client.ANTIGRAVITY -> antigravityJson().also { write(it, upsertAntigravity(read(it), t, it.toString())) }.toString()
+        Client.CLAUDE_DESKTOP -> claudeDesktopJson().also { write(it, upsertClaudeDesktop(read(it), t, it.toString())) }.toString() + " (Claude 앱을 완전히 종료했다가 다시 여세요)"
         Client.CLAUDE -> {
             val cli = findClaudeCli()
             if (cli != null) run(listOf(cli.toString(), "mcp", "remove", "-s", "user", NAME))
@@ -180,6 +202,7 @@ object McpConfig {
     fun disconnect(c: Client): String = when (c) {
         Client.CODEX -> codexToml().also { if (codexConnected(read(it))) write(it, removeCodexToml(read(it))) }.toString()
         Client.ANTIGRAVITY -> antigravityJson().also { if (jsonConnected(read(it))) write(it, removeJsonServer(read(it), it.toString())) }.toString()
+        Client.CLAUDE_DESKTOP -> claudeDesktopJson().also { if (jsonConnected(read(it))) write(it, removeJsonServer(read(it), it.toString())) }.toString()
         Client.CLAUDE -> {
             val cli = findClaudeCli()
             if (cli != null && run(listOf(cli.toString(), "mcp", "remove", "-s", "user", NAME))) "claude mcp remove -s user"
@@ -193,6 +216,7 @@ object McpConfig {
         "- Find code with search_code. For a concrete change, call ide_task (project: \"$project\", task in English with target files, expected result and constraints, wait_seconds: 600);",
         "  the Yang Coding window in my IDE applies and verifies it. Then call get_task, review the changed files, and tell me the result.",
         "- If no IDE is online, use code_task (mode: patch) and apply the patch yourself.",
+        "- To make a 3D model from a picture I attach here, call model3d_create with its file path (image_path), then model3d_status until it is done. The local coding model is off meanwhile.",
     ).joinToString("\n")
 }
 
@@ -234,7 +258,9 @@ class ConnectAgentsAction : AnAction("외부 AI 연결 (Claude · Codex · Antig
         ProgressManager.getInstance().run(object : Task.Backgroundable(project, "외부 AI 연결 중", false) {
             override fun run(indicator: ProgressIndicator) {
                 val done = mutableListOf<String>(); val failed = mutableListOf<String>()
-                for (c in picked) runCatching { done += "${c.label}: ${McpConfig.connect(c, t)}" }.onFailure { failed += "${c.label}: ${it.message}" }
+                val stdio = if (McpConfig.Client.CLAUDE_DESKTOP !in picked || Clients.remote) "" else
+                    runCatching { Clients.get("/api/engine/status", 5).get("server_binary")?.takeIf { it.isJsonPrimitive }?.asString }.getOrNull().orEmpty()
+                for (c in picked) runCatching { done += "${c.label}: ${McpConfig.connect(c, t.copy(stdio = stdio))}" }.onFailure { failed += "${c.label}: ${it.message}" }
                 com.intellij.openapi.application.ApplicationManager.getApplication().invokeLater {
                     if (failed.isNotEmpty()) Messages.showErrorDialog(project, failed.joinToString("\n"), "연결 실패")
                     if (done.isEmpty()) return@invokeLater

@@ -16,6 +16,7 @@ mod mcp;
 mod profile;
 mod remote;
 mod rules;
+mod studio;
 mod util;
 mod vision;
 mod worklog;
@@ -51,12 +52,14 @@ pub struct AppState {
     pub projects: Arc<remote::projects::Projects>,
     pub tasks: Arc<remote::tasks::TaskQueue>,
     pub tokens: Arc<remote::access::Tokens>,
+    pub studio: Arc<studio::Studio>,
 }
 
 impl AppState {
     pub fn new(cfg: Config, engine: Arc<Engine>) -> Self {
         let d = cfg.state_dir.clone();
         AppState {
+            studio: studio::Studio::new(engine.clone(), &d),
             engine,
             auth: Arc::new(Auth::new(&d)),
             rules: Arc::new(rules::RuleStore::new(&d)),
@@ -185,6 +188,7 @@ pub fn app(state: AppState) -> Router {
         .merge(vision::router())
         .merge(remote::router())
         .merge(mcp::router())
+        .merge(studio::router())
         .fallback(fallback)
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .layer(RequestBodyLimitLayer::new(BODY_LIMIT))
@@ -248,17 +252,13 @@ async fn main() {
     let sup = Supervisor::new(cfg.clone());
     sup.spawn_monitor();
     let engine = Engine::new(sup.clone());
-    if cfg.autostart {
-        let sup = sup.clone();
-        tokio::spawn(async move {
-            if let Err(e) = sup.ensure(Duration::from_secs(600)).await {
-                tracing::warn!("미리 올리기 실패 (첫 요청 때 다시 시도): {e}");
-            }
-        });
-    }
-
     let state = AppState::new(cfg.clone(), engine.clone());
+    if cfg.autostart {
+        let studio = state.studio.clone();
+        tokio::spawn(async move { studio.resume().await }); // 마지막에 쓰던 모드로
+    }
     remote::projects::resume_interrupted(&state);
+    let studio = state.studio.clone();
     let api = app(state);
     let compat = engine::compat::router(engine.clone()).layer(DefaultBodyLimit::max(BODY_LIMIT));
 
@@ -285,6 +285,7 @@ async fn main() {
     tracing::info!("종료: llama-server 를 내린다");
     let _ = tx.send(());
     sup.stop().await;
+    studio.stop_studio().await;
     // 스트리밍 중인 연결은 기다리지 않는다
     let _ = tokio::time::timeout(Duration::from_secs(3), async { let _ = tokio::join!(a, b); }).await;
 }
@@ -323,7 +324,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("yang-main-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("remote_token"), "la_tok").unwrap();
-        let app = app(state(&dir));
+        let mut st = state(&dir);
+        st.studio = crate::studio::Studio::on_port(st.engine.clone(), &dir, 1); // 실제로 떠 있는 3D 스튜디오(8777)를 건드리지 않게
+        let app = app(st);
         let cf = [("cf-connecting-ip", "203.0.113.7"), ("cf-ray", "x")];
         let tok = [cf[0], cf[1], ("authorization", "Bearer la_tok")];
 
@@ -354,6 +357,25 @@ mod tests {
         let last = lines.last().unwrap();
         assert_eq!(last["done"], true);
         assert!(last["error"].as_str().unwrap().contains("모델 파일이 없습니다"));
+
+        // 직접 끄면 요청이 와도 켜지지 않고, 그 상태가 파일에 남는다. 원격 토큰으로는 전환할 수 없다
+        let (st, body) = call(&app, "POST", "/api/mode", &[], r#"{"mode":"off"}"#).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert!(body.contains("\"mode\":\"off\""));
+        let (_, body) = call(&app, "POST", "/api/llm/generate", &[], r#"{"messages":[{"role":"user","content":"hi"}]}"#).await;
+        assert!(body.contains("직접 꺼 두었습니다"), "{body}");
+        assert!(std::fs::read_to_string(dir.join("workload.json")).unwrap().contains("\"off\""));
+        if std::env::var("AGENT_API_TOKEN").is_err() {
+            assert_eq!(call(&app, "POST", "/api/mode", &tok, r#"{"mode":"off"}"#).await.0, StatusCode::FORBIDDEN);
+        }
+        assert_eq!(call(&app, "POST", "/api/model3d/images", &[], "not an image").await.0, StatusCode::UNPROCESSABLE_ENTITY);
+        // MCP: 원격에서는 이 맥의 파일 경로를 읽지 않는다
+        let req = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"model3d_create","arguments":{"image_path":"/etc/hosts"}}}"#;
+        let (_, body) = call(&app, "POST", "/mcp", &[("x-forwarded-for", "100.64.0.9"), ("authorization", "Bearer la_tok")], req).await;
+        if std::env::var("AGENT_API_TOKEN").is_err() {
+            assert!(body.contains("only works on the server Mac"), "{body}");
+        }
+        assert_ne!(call(&app, "POST", "/api/mode", &[], r#"{"mode":"coding"}"#).await.0, StatusCode::OK); // 모델 파일이 없음
 
         // gzip 본문도 푼다
         use std::io::Write;

@@ -2,6 +2,7 @@
 import { ApprovalKind } from './agentWorkflow';
 import * as path from 'path';
 import * as vscode from 'vscode';
+import { BONES, Cmd3D, active3d, describe3d, HELP_3D, Job3D, lastStep, more3d, MOVES, parse3d, safeName, starter3d } from './model3d';
 import { AgentEvent, AgentLog, AgentSession, Attachment, EditorContext } from './agent';
 import { backend, engine, isRemote, lastBackendError, serverUrl, getDefaultServer, refreshServerTimeouts, timeouts } from './clients';
 import { analyzeProject, ensureRemoteIndex, remoteProjectName } from './remoteIndex';
@@ -21,7 +22,8 @@ const HELP = `**사용법** — 자연어로 요청하면 됩니다. 예:
 
 **슬래시 명령**
 - \`/new\` 새 대화 · \`/stop\` 중단 · \`/undo\` 마지막 턴의 파일 변경 되돌리기
-- \`/model\` 엔진 상태 · \`/model start\` · \`/model stop\` (모델은 Qwen4-35B-A3B 하나)
+- \`/model\` 엔진 상태 · \`/model start\` Qwen4 켜기 · \`/model stop\` 끄기 (다시 켤 때까지 꺼져 있음)
+- **🧊 3D** 버튼 또는 \`/3d\` 그림이나 글로 3D 모델 · 텍스처 · 리깅 만들기 (그림을 첨부하고 \`/3d 이름\`)
 - \`/rules\` 규칙 목록 · \`/rule 내용\` 규칙 추가 · \`/rule delete r1234abcd\` 삭제 · \`/reindex\` 서버 색인 다시 만들기
 
 **프로젝트 분석 · 같은 스타일로 코딩**
@@ -48,6 +50,14 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   private pending: AgentEvent[] = [];
   /** 이번 세션에서 올린 첨부 (id → 분석 결과) */
   private attached = new Map<string, Attachment>();
+  /** 첨부한 그림 원본 (첨부 id → base64). /3d 가 쓴다 */
+  private rawImages = new Map<string, { name: string; data: string }>();
+  /** 분석은 못 했지만(Qwen4 꺼짐 등) /3d 에는 쓸 수 있는 마지막 그림 */
+  private spareImage?: { name: string; data: string };
+  private watch3d?: NodeJS.Timeout;
+  /** 이 창에서 알린 마지막 3D 작업 (다른 곳에서 시작한 새 작업을 알아채는 데 쓴다) */
+  private seen3d = '';
+  private peeked3d = 0;
   private workflowAbort?: AbortController;
 
   constructor(
@@ -174,6 +184,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       busy = true;
       try {
       const [backendUp, eng] = await Promise.all([backend.alive(), engine.health()]);
+      if (backendUp) void this.peek3d();
       if (backendUp && (downloading || !models || k % (every * 5) === 0)) models = await backend.get('/api/models', 3000).catch(() => models);
       this.post({
         type: 'status',
@@ -222,6 +233,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         return this.handleInput(String(m.text ?? ''), undefined, Array.isArray(m.attachments) ? m.attachments.map(String) : []);
       case 'pickFiles':
         return this.pickFiles();
+      case 'menu3d':
+        return this.menu3d(Array.isArray(m.attachments) ? m.attachments.map(String) : []);
       case 'attachData':
         return this.uploadAttachment(String(m.key), String(m.name), String(m.data ?? ''));
       case 'attachUris':
@@ -372,6 +385,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           const [action = 'status', ...a] = rest;
           return this.runDirect({ kind: 'model', action: action.toLowerCase(), arg: a.join(' ') });
         }
+        case '/3d': return this.command3d(arg, attachmentIds).catch((e: any) => this.post({ type: 'notice', level: 'error', text: `3D: ${e?.message ?? e}` }));
         case '/rule': case '/규칙': return this.ruleCommand(rest);
         case '/rules': return this.listRules();
         case '/compact': case '/compress': case '/압축': {
@@ -619,6 +633,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       const r: any = await backend.post('/api/attachments', { name, data, project: root ? path.basename(root.fsPath) : '' }, 900_000);
       const a: Attachment = r.attachment;
       this.attached.set(a.id, a);
+      if (a.kind === 'image') this.keepImage(a.id, name, data);
       const secs = ((Date.now() - started) / 1000).toFixed(1);
       const pages = a.kind === 'pdf' ? ` · ${a.pages}쪽${a.vision_pages ? ` (이미지 분석 ${a.vision_pages}쪽)` : ''}` : '';
       const detail = `${a.chars.toLocaleString()}자${pages} · ${secs}초${a.notes?.length ? '\n' + a.notes.join('\n') : ''}`;
@@ -626,9 +641,202 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       this.log.line(`[첨부] ${a.name} 분석 완료 · ${detail.replace(/\n/g, ' · ')}`, 'result');
     } catch (e: any) {
       this.post({ type: 'attachment', key, name, status: 'error', detail: e.message });
-      this.post({ type: 'notice', level: 'warn', text: `첨부 실패 (${name}): ${e.message}` });
+      const image = /\.(png|jpe?g|webp)$/i.test(name);
+      if (image) this.spareImage = { name, data };
+      this.post({ type: 'notice', level: 'warn', text: `첨부 실패 (${name}): ${e.message}${image ? '\n이 그림으로 3D 모델은 만들 수 있습니다: `/3d 이름`' : ''}` });
       this.log.line(`[첨부] ${name} 실패: ${e.message}`, 'error');
     }
+  }
+
+  private keepImage(id: string, name: string, data: string) {
+    this.rawImages.set(id, { name, data });
+    this.spareImage = undefined;
+    if (this.rawImages.size > 5) this.rawImages.delete(this.rawImages.keys().next().value!); // 메모리: 최근 5장만
+  }
+
+  // ---- 3D 모델 만들기 (/3d) ------------------------------------------------------
+  private async command3d(arg: string, attachmentIds: string[]) {
+    const say = (text: string, level = 'info') => this.post({ type: 'notice', level, text } as AgentEvent);
+    const c = parse3d(arg);
+    const latest = async () => (await backend.get<{ jobs: Job3D[] }>('/api/model3d/jobs')).jobs[0] as Job3D | undefined;
+    if (c.action === 'viewer') { await vscode.env.openExternal(vscode.Uri.parse(backend.page('viewer3d'))); return; }
+    if (c.action === 'status' || c.action === 'cancel' || c.action === 'save') {
+      const j = await latest();
+      if (!j) return say('아직 만든 3D 모델이 없습니다.\n\n' + HELP_3D);
+      if (c.action === 'save') return this.save3d(j, c.text);
+      if (c.action === 'cancel') {
+        if (!active3d(j)) return say('진행 중인 3D 작업이 없습니다.');
+        await backend.post(`/api/model3d/jobs/${j.id}/cancel`, {});
+        return say(`3D 작업 '${j.title}' 을(를) 취소합니다.`);
+      }
+      say(describe3d(j));
+      if (active3d(j)) this.follow3d(j);
+      return;
+    }
+    let image = attachmentIds.map((id) => this.rawImages.get(id)).find(Boolean) ?? this.spareImage;
+    if (c.action === 'pick') {
+      image = await this.pickImage3d();
+      if (!image) return;
+    }
+    return this.make3d(c, image);
+  }
+
+  private async pickImage3d() {
+    const [uri] = await vscode.window.showOpenDialog({ title: 'Yang Coding: 3D 로 만들 그림', openLabel: '3D 로 만들기', filters: { 그림: ['png', 'jpg', 'jpeg', 'webp'] } }) ?? [];
+    return uri && this.readImage3d(uri);
+  }
+
+  private async readImage3d(uri: vscode.Uri) {
+    if ((await vscode.workspace.fs.stat(uri)).size > 25 * 1024 * 1024) throw new Error('그림은 25MB 까지 쓸 수 있습니다');
+    return { name: path.basename(uri.path), data: Buffer.from(await vscode.workspace.fs.readFile(uri)).toString('base64') };
+  }
+
+  /** 메뉴 (채팅의 🧊 3D 버튼 · 창 위쪽 아이콘 · 명령 팔레트) */
+  async menu3d(attachmentIds: string[] = []) {
+    const run = async () => {
+      await vscode.commands.executeCommand('localAgent.chat.focus');
+      const attached = attachmentIds.map((id) => this.rawImages.get(id)).find(Boolean) ?? this.spareImage;
+      const st: any = await backend.get('/api/engine/status', 8000).catch(() => undefined);
+      const item = (id: string, label: string, description = '') => ({ id, label, description });
+      const line = { id: '', label: '', kind: vscode.QuickPickItemKind.Separator };
+      const picked = await vscode.window.showQuickPick([
+        ...(attached ? [item('attached', '$(file-media) 첨부한 그림으로 만들기', attached.name)] : []),
+        item('pick', '$(folder-opened) 그림 파일로 만들기', 'PNG · JPG · WebP'),
+        item('text', '$(edit) 글로 만들기', '설명을 적으면 그림부터 그립니다'),
+        item('more', '$(person) 만든 모델에 리깅 · 동작 넣기 · 뼈 개수 바꾸기', '웹이나 Claude 가 만든 것도 가능'),
+        line,
+        item('status', '$(pulse) 진행 상태'), item('save', '$(save) 최근 결과를 프로젝트에 저장', 'assets/models'),
+        item('viewer', '$(eye) 모델 뷰어 열기', '브라우저'), item('cancel', '$(circle-slash) 진행 중인 작업 취소'),
+        line,
+        st?.online ? item('stop', '$(debug-stop) Qwen4 끄기') : item('start', '$(play) Qwen4 켜기', st?.mode === '3d' ? '3D 작업 중에는 켤 수 없습니다' : ''),
+      ], { title: 'Yang Coding: 3D 모델', placeHolder: '할 일을 고르세요 (3D 를 만들면 Qwen4 는 꺼집니다)' });
+      switch (picked?.id) {
+        case 'attached': return this.ask3d(attached);
+        case 'pick': { const image = await this.pickImage3d(); return image && this.ask3d(image); }
+        case 'text': return this.ask3d();
+        case 'more': return this.more3d();
+        case 'status': return this.command3d('상태', []);
+        case 'save': return this.command3d('저장', []);
+        case 'viewer': return this.command3d('뷰어', []);
+        case 'cancel': return this.command3d('취소', []);
+        case 'start': case 'stop': return this.runDirect({ kind: 'model', action: picked.id, arg: '' });
+      }
+    };
+    await run().catch((e: any) => this.post({ type: 'notice', level: 'error', text: `3D: ${e?.message ?? e}` }));
+  }
+
+  /** 탐색기에서 그림 파일 우클릭 */
+  async create3dFrom(uri: vscode.Uri) {
+    await vscode.commands.executeCommand('localAgent.chat.focus');
+    await this.readImage3d(uri).then((image) => this.ask3d(image)).catch((e: any) => this.post({ type: 'notice', level: 'error', text: `3D: ${e?.message ?? e}` }));
+  }
+
+  /** 종류 → 어디까지 → 이름(또는 설명)을 묻고 만든다 */
+  private async ask3d(image?: { name: string; data: string }) {
+    const title = image ? `3D 만들기 — ${image.name}` : '3D 만들기 — 글로';
+    const kind = await vscode.window.showQuickPick([
+      { label: '사람형 캐릭터', description: '리깅 · 동작까지 가능', id: 'character' as const }, { label: '물건 · 동물', description: '모델과 텍스처까지', id: 'prop' as const },
+    ], { title, placeHolder: '무엇인가요?' });
+    if (!kind) return;
+    const steps = [
+      { label: '리깅까지', description: '뼈대가 들어간 모델', id: 'rigged' }, { label: '동작까지', description: '기본 동작 포함', id: 'animated' },
+      { label: '정리까지', description: '게임용으로 면을 줄인 모델 + 텍스처', id: 'finished' }, { label: '모델만', description: '가장 빠름 · 면이 많은 원본', id: 'model' },
+    ];
+    const upTo = await vscode.window.showQuickPick(kind.id === 'prop' ? steps.slice(2) : steps, { title, placeHolder: '어디까지 만들까요?' });
+    if (!upTo) return;
+    const bones = upTo.id === 'rigged' || upTo.id === 'animated' ? await this.askBones(title) : '';
+    if (bones === undefined) return;
+    const text = await vscode.window.showInputBox(image
+      ? { title, prompt: '모델 이름', value: image.name.replace(/\.[^.]+$/, '') }
+      : { title, prompt: '무엇을 만들까요? (영어로 쓰면 더 정확합니다)', placeHolder: 'a stylised knight, silver armour, soft 3D render', validateInput: (v) => (v.trim() ? undefined : '설명을 적으세요') });
+    if (text === undefined) return;
+    await this.make3d({ action: 'make', kind: kind.id, upTo: upTo.id, text: text.trim(), bones }, image);
+  }
+
+  private async askBones(title: string) {
+    return (await vscode.window.showQuickPick(BONES.map(([id, label, description]) => ({ label, description, id })), { title, placeHolder: '리깅 정밀도 (나중에도 바꿀 수 있습니다)' }))?.id;
+  }
+
+  private async make3d(c: Cmd3D, image?: { name: string; data: string }) {
+    const say = (text: string) => this.post({ type: 'notice', level: 'info', text });
+    if (!image && !c.text) return say(HELP_3D);
+    const body = image
+      ? { image_base64: image.data, name: c.text || image.name.replace(/\.[^.]+$/, '') }
+      : { prompt: c.text };
+    const j = await backend.post<Job3D>('/api/model3d/jobs', { ...body, kind: c.kind, up_to: c.upTo, rig_detail: c.bones ?? '', source: 'ide' }, 120_000);
+    this.spareImage = undefined;
+    this.post({ type: 'attachments-used' });
+    say(`${describe3d(j)}\nQwen4 는 꺼집니다. \`/3d 상태\` · \`/3d 취소\``);
+    this.follow3d(j);
+  }
+
+  /** 단계가 바뀌거나 끝나면 알린다 */
+  private follow3d(job: Job3D) {
+    if (this.watch3d) clearTimeout(this.watch3d);
+    this.seen3d = job.id;
+    let [last, misses] = [`${job.status}/${job.current ?? ''}`, 0];
+    const tick = async () => {
+      try {
+        const j = await backend.get<Job3D>(`/api/model3d/jobs/${job.id}`);
+        misses = 0;
+        const now = `${j.status}/${j.current ?? ''}`;
+        if (now !== last) { last = now; this.post({ type: 'notice', level: j.status === 'error' ? 'error' : 'info', text: describe3d(j) }); }
+        if (!active3d(j)) { this.watch3d = undefined; return; }
+      } catch (e: any) {
+        if (++misses >= 12) { this.post({ type: 'notice', level: 'warn', text: `3D 작업 상태를 확인하지 못했습니다: ${e?.message ?? e} (\`/3d 상태\` 로 다시 확인)` }); this.watch3d = undefined; return; }
+      }
+      this.watch3d = setTimeout(tick, 5000);
+    };
+    this.watch3d = setTimeout(tick, 5000);
+  }
+
+  /** Claude(MCP)나 웹에서 시작한 3D 작업도 이 채팅에 알리고 따라간다 (상태 확인 때 10초마다) */
+  private async peek3d() {
+    if (this.watch3d || Date.now() - this.peeked3d < 10_000) return;
+    this.peeked3d = Date.now();
+    const j = await backend.get<{ jobs: Job3D[] }>('/api/model3d/jobs', 5000).then((r) => r.jobs[0], () => undefined); // 예전 서버면 없음
+    if (!j || this.watch3d || j.id === this.seen3d || !active3d(j)) return;
+    this.post({ type: 'notice', level: 'info', text: `${starter3d(j) || '다른 창'}에서 시작한 3D 작업입니다.\n${describe3d(j)}` });
+    this.follow3d(j);
+  }
+
+  /** 만든 모델을 골라 리깅·동작을 이어서 */
+  private async more3d() {
+    const { jobs } = await backend.get<{ jobs: Job3D[] }>('/api/model3d/jobs');
+    const rows = jobs.filter((j) => more3d(j).length).map((j) => ({ label: j.title, description: describe3d(j).split('\n')[1], j }));
+    if (!rows.length) { this.post({ type: 'notice', level: 'info', text: '이어서 작업할 모델이 없습니다.' }); return; }
+    const row = await vscode.window.showQuickPick(rows, { title: '이어서 작업할 모델' });
+    if (!row) return;
+    const todo = await vscode.window.showQuickPick(more3d(row.j).map(([label, id]) => ({ label, id })), { title: row.label });
+    if (!todo) return;
+    if (todo.id === 'bones') {
+      const rig_detail = await this.askBones(row.label);
+      if (!rig_detail) return;
+      await backend.post(`/api/model3d/jobs/${row.j.id}/bones`, { rig_detail });
+      this.post({ type: 'notice', level: 'info', text: `🧊 **${row.label}** 리깅 정밀도를 '${BONES.find((b) => b[0] === rig_detail)![1]}' 으로 바꿨습니다.` });
+      return;
+    }
+    const move = todo.id === 'animated' ? await vscode.window.showQuickPick(MOVES.map(([id, label]) => ({ label, description: id, id })), { title: `${row.label} — 동작` }) : undefined;
+    if (todo.id === 'animated' && !move) return;
+    const j = await backend.post<Job3D>('/api/model3d/jobs', { from_job: row.j.id, up_to: todo.id, move: move?.id ?? '', source: 'ide' });
+    this.post({ type: 'notice', level: 'info', text: describe3d(j) });
+    this.follow3d(j);
+  }
+
+  private async save3d(j: Job3D, folder: string) {
+    const root = vscode.workspace.workspaceFolders?.[0]?.uri;
+    const step = lastStep(j);
+    if (!root) return this.post({ type: 'notice', level: 'warn', text: '폴더를 먼저 여세요.' });
+    if (!step) return this.post({ type: 'notice', level: 'warn', text: '아직 저장할 파일이 없습니다.' });
+    const dir = path.resolve(root.fsPath, folder || 'assets/models');
+    if (dir !== root.fsPath && !dir.startsWith(root.fsPath + path.sep)) return this.post({ type: 'notice', level: 'warn', text: '프로젝트 안의 폴더만 쓸 수 있습니다.' });
+    const base = `${safeName(j.title)}_${step}`;
+    let target = vscode.Uri.file(path.join(dir, `${base}.glb`));
+    for (let n = 2; await vscode.workspace.fs.stat(target).then(() => true, () => false); n++) target = vscode.Uri.file(path.join(dir, `${base}_${n}.glb`)); // 있는 파일은 덮어쓰지 않는다
+    const data = await backend.bytes(j.downloads[step]);
+    await vscode.workspace.fs.createDirectory(vscode.Uri.file(dir));
+    await vscode.workspace.fs.writeFile(target, data);
+    this.post({ type: 'notice', level: 'info', text: `저장했습니다: \`${vscode.workspace.asRelativePath(target)}\` (${(data.length / 1048576).toFixed(1)}MB)` });
   }
 
   editorContext(extra?: Partial<EditorContext>): EditorContext {

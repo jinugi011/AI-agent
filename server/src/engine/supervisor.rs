@@ -39,6 +39,8 @@ pub struct Supervisor {
     /// /health 가 잠금을 기다리지 않게 따로 둔다
     running: AtomicBool,
     live: StdMutex<Live>,
+    /// 사람이 껐거나 3D 작업 중: 요청이 와도 띄우지 않고 이 안내를 돌려준다 (studio.rs)
+    held: StdMutex<Option<&'static str>>,
     http: reqwest::Client,
 }
 
@@ -70,6 +72,7 @@ impl Supervisor {
             proc: Mutex::new(Proc { child: None, ctx: cfg.ctx, kv: cfg.kv_type.clone(), log_pos: 0 }),
             running: AtomicBool::new(false),
             live: StdMutex::new(live),
+            held: StdMutex::new(None),
             http: reqwest::Client::builder().connect_timeout(Duration::from_secs(10)).build().unwrap(),
             cfg,
         })
@@ -81,6 +84,14 @@ impl Supervisor {
 
     pub fn reasoning(&self) -> String {
         self.live.lock().unwrap().reasoning.clone()
+    }
+
+    pub fn set_hold(&self, why: Option<&'static str>) {
+        *self.held.lock().unwrap() = why;
+    }
+
+    pub fn held(&self) -> Option<&'static str> {
+        *self.held.lock().unwrap()
     }
 
     pub fn is_running(&self) -> bool {
@@ -289,6 +300,9 @@ impl Supervisor {
     pub async fn ensure(&self, timeout: Duration) -> Result<(), String> {
         const LOW: &str = "GPU 메모리 부족 — 최소 설정으로도 안 됩니다. 다른 앱(시뮬레이터·Docker 등)을 닫아 주세요";
         let mut p = self.proc.lock().await;
+        if let Some(why) = self.held() {
+            return Err(why.into());
+        }
         if self.alive(&mut p) && !self.gpu_oom(&p) && self.healthy().await {
             return Ok(());
         }
@@ -541,6 +555,15 @@ mod tests {
         c.mtp = true;
         c.draft_max = "2".into();
         c
+    }
+
+    #[tokio::test]
+    async fn held_engine_is_not_started_by_requests() {
+        let s = Supervisor::new(cfg("/nope/missing.gguf"));
+        s.set_hold(Some("꺼 둠"));
+        assert_eq!(s.ensure(Duration::from_secs(1)).await.unwrap_err(), "꺼 둠");
+        s.set_hold(None);
+        assert!(s.ensure(Duration::from_secs(1)).await.unwrap_err().contains("모델 파일이 없습니다"));
     }
 
     #[test]

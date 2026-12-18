@@ -315,7 +315,7 @@
         return `<li><div><strong>${esc(m.label)}</strong><small>${esc(m.note)}</small></div><div class="act">${action}</div></li>`;
       })
       .join('');
-    setup.innerHTML = `<p>${s.engine ? '모델 다운로드 진행 중' : '코딩 모델을 선택해 엔진을 시작하세요. 채팅으로 "30B 모델 받아줘"라고 해도 됩니다.'}</p><ul>${rows}</ul>`;
+    setup.innerHTML = `<p>${s.engine ? '모델 다운로드 진행 중' : '코딩 모델(Qwen4)이 꺼져 있습니다. 코딩하려면 켜세요. 🧊 3D 만들기는 꺼진 채로 쓸 수 있습니다.'}</p><ul>${rows}</ul>`;
   }
 
   setup.addEventListener('click', (e) => {
@@ -453,6 +453,7 @@
       case 'prefs': prefs = { ...prefs, ...m }; refineBtn.hidden = m.refine === 'off'; return;
       case 'refining': refineBtn.setAttribute('disabled', ''); refineBtn.textContent = '정리 중…'; $('hint').textContent = '요청을 정리하는 중…'; return;
       case 'refined': return onRefined(m);
+      case 'attachments-used': atts.clear(); return renderAttachments();
       case 'directionData': return renderDirectionModal(m.data);
       case 'cleared':
         log.innerHTML = '';
@@ -587,6 +588,13 @@
   attachBtn.textContent = '📎';
   $('composer').querySelector('.row')?.insertBefore(attachBtn, $('hint'));
   attachBtn.addEventListener('click', () => vscode.postMessage({ type: 'pickFiles' }));
+
+  // 🧊 3D: 첨부한 그림(없으면 파일·글)으로 3D 모델 만들기 → IDE 가 메뉴를 띄운다
+  const btn3d = document.createElement('button');
+  btn3d.type = 'button'; btn3d.id = 'model3d'; btn3d.className = 'secondary'; btn3d.textContent = '🧊 3D';
+  btn3d.title = '그림이나 글로 3D 모델 만들기 · 진행 상태 · 저장 · 뷰어 · Qwen4 켜기/끄기';
+  attachBtn.after(btn3d);
+  btn3d.addEventListener('click', () => vscode.postMessage({ type: 'menu3d', attachments: [...atts.values()].filter((a) => a.id).map((a) => a.id) }));
 
   const KIND = { image: '이미지', pdf: 'PDF', text: '문서' };
   function renderAttachments() {

@@ -38,7 +38,8 @@ private val HELP = """**사용법** — 자연어로 요청하면 됩니다. 예
 
 **슬래시 명령**
 - `/new` 새 대화 · `/stop` 중단 · `/undo` 마지막 턴의 파일 변경 되돌리기 · `/log` 작업 로그 콘솔 열기
-- `/model` 엔진 상태 · `/model start` · `/model stop` (모델은 Qwen4-35B-A3B 하나)
+- `/model` 엔진 상태 · `/model start` Qwen4 켜기 · `/model stop` 끄기 (다시 켤 때까지 꺼져 있음)
+- **🧊 3D** 버튼 또는 `/3d` 그림이나 글로 3D 모델 · 텍스처 · 리깅 만들기 (그림을 첨부하고 `/3d 이름`)
 - `/rule 내용` 이 프로젝트 규칙 추가 (승인 후 저장) · `/rule global 내용` 모든 프로젝트 · `/rules` 목록 · `/rule delete id`
 - `/reindex` 서버 색인 다시 만들기
 - `/arch 분석` 코드·문서 색인 + 코딩 스타일 + 아키텍처 분석 (1~3분) · `/arch` 보기 · `/arch 저장` (.yang/architecture.md 를 고친 뒤)
@@ -126,6 +127,7 @@ class ChatPanel(private val project: Project) : Disposable {
     }
 
     override fun dispose() {
+        closed = true
         RunKit.stopAllServers() // RUN 으로 백그라운드에 띄운 서버 정리
         workflowCancelled.set(true)
         remoteInbox?.close()
@@ -227,6 +229,7 @@ class ChatPanel(private val project: Project) : Disposable {
 
     private fun pushStatus(refreshModels: Boolean = true) {
         val backendUp = Clients.backendAlive()
+        if (backendUp) pooled { runCatching { peek3d() } }
         val eng = Clients.engineHealth()?.getAsJsonObject("model")
         if (backendUp && refreshModels) runCatching { Clients.get("/api/models", 3).getAsJsonArray("catalog") }.getOrNull()?.let { cachedModels = it }
         val models = if (backendUp) cachedModels else null
@@ -354,6 +357,7 @@ class ChatPanel(private val project: Project) : Disposable {
             }
             "send" -> handleInput(s("text"), m.getAsJsonArray("attachments")?.map { it.asString } ?: emptyList())
             "pickFiles" -> ApplicationManager.getApplication().invokeLater { pickFiles() }
+            "menu3d" -> menu3d(m.getAsJsonArray("attachments")?.map { it.asString } ?: emptyList())
             "attachData" -> pooled { uploadAttachment(s("key"), s("name"), s("data")) }
             "attachUris" -> m.getAsJsonArray("uris")?.map { it.asString }?.let { uris ->
                 pooled {
@@ -488,6 +492,18 @@ class ChatPanel(private val project: Project) : Disposable {
     // ---- 첨부 파일 (이미지 · PDF · MD) → 서버에서 분석 --------------------------------------
     /** 이번 세션에서 올린 첨부 (id → 분석 결과) */
     private val attached = ConcurrentHashMap<String, Attachment>()
+    private class RawImage(val name: String, val data: String)
+    /** 첨부한 그림 원본 (첨부 id → base64, 최근 5장). /3d 가 쓴다 */
+    private val rawImages = java.util.Collections.synchronizedMap(object : LinkedHashMap<String, RawImage>() {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, RawImage>?) = size > 5
+    })
+    /** 분석은 못 했지만(Qwen4 꺼짐 등) /3d 에는 쓸 수 있는 마지막 그림 */
+    @Volatile private var spareImage: RawImage? = null
+    private val follow3d = java.util.concurrent.atomic.AtomicInteger()
+    /** 이 창에서 알린 마지막 3D 작업 (다른 곳에서 시작한 새 작업을 알아채는 데 쓴다) */
+    @Volatile private var seen3d = ""
+    @Volatile private var peeked3d = 0L
+    @Volatile private var closed = false
 
     private fun pickFiles() {
         val descriptor = com.intellij.openapi.fileChooser.FileChooserDescriptor(true, false, false, false, false, true)
@@ -519,6 +535,7 @@ class ChatPanel(private val project: Project) : Disposable {
             val res = Clients.post("/api/attachments", mapOf("name" to name, "data" to data, "project" to project), 900)
             val a = Attachment.from(res.getAsJsonObject("attachment"))
             attached[a.id] = a
+            if (a.kind == "image") { rawImages[a.id] = RawImage(name, data); spareImage = null }
             val secs = "%.1f".format((System.currentTimeMillis() - started) / 1000.0)
             val pages = if (a.kind == "pdf") " · ${a.pages}쪽" + (if (a.visionPages > 0) " (이미지 분석 ${a.visionPages}쪽)" else "") else ""
             val detail = "${"%,d".format(a.chars)}자$pages · ${secs}초" + (if (a.notes.isNotEmpty()) "\n" + a.notes.joinToString("\n") else "")
@@ -526,9 +543,158 @@ class ChatPanel(private val project: Project) : Disposable {
             log.line("[첨부] ${a.name} 분석 완료 · ${detail.replace("\n", " · ")}", "result")
         } catch (e: Exception) {
             post(mapOf("type" to "attachment", "key" to key, "name" to name, "status" to "error", "detail" to (e.message ?: "실패")))
-            post(mapOf("type" to "notice", "level" to "warn", "text" to "첨부 실패 ($name): ${e.message}"))
+            val image = Regex("\\.(png|jpe?g|webp)$", RegexOption.IGNORE_CASE).containsMatchIn(name)
+            if (image) spareImage = RawImage(name, data)
+            post(mapOf("type" to "notice", "level" to "warn", "text" to "첨부 실패 ($name): ${e.message}" + if (image) "\n이 그림으로 3D 모델은 만들 수 있습니다: `/3d 이름`" else ""))
             log.line("[첨부] $name 실패: ${e.message}", "error")
         }
+    }
+
+    // ---- 3D 모델 만들기 (/3d) ----------------------------------------------------------
+    private fun command3d(arg: String, attachmentIds: List<String>) {
+        val c = Model3D.parse(arg)
+        when (c.action) {
+            "viewer" -> return com.intellij.ide.BrowserUtil.browse(Clients.page("viewer3d"))
+            "pick" -> return pickImage3d { make3d(c, it) }
+            "status", "cancel", "save" -> {
+                val j = Clients.get("/api/model3d/jobs").getAsJsonArray("jobs").firstOrNull()?.asJsonObject
+                    ?: return notice("아직 만든 3D 모델이 없습니다.\n\n" + Model3D.HELP)
+                when {
+                    c.action == "save" -> save3d(j, c.text)
+                    c.action == "status" -> { notice(Model3D.describe(j)); if (Model3D.active(j)) follow3d(j) }
+                    !Model3D.active(j) -> notice("진행 중인 3D 작업이 없습니다.")
+                    else -> { Clients.post("/api/model3d/jobs/${Model3D.id(j)}/cancel", emptyMap<String, Any>()); notice("3D 작업 '${Model3D.title(j)}' 을(를) 취소합니다.") }
+                }
+            }
+            else -> make3d(c, attachmentIds.firstNotNullOfOrNull { rawImages[it] } ?: spareImage)
+        }
+    }
+
+    /** 파일을 고르게 하고, 읽은 그림을 백그라운드에서 넘긴다 */
+    private fun pickImage3d(use: (RawImage) -> Unit) = ApplicationManager.getApplication().invokeLater {
+        val d = com.intellij.openapi.fileChooser.FileChooserDescriptor(true, false, false, false, false, false)
+            .withTitle("Yang Coding: 3D 로 만들 그림").withDescription("PNG · JPG · WebP, 25MB 까지")
+            .withFileFilter { it.extension?.lowercase() in Model3D.IMAGES }
+        com.intellij.openapi.fileChooser.FileChooser.chooseFile(d, project, null) { f -> pooled { safe3d { use(readImage3d(f)) } } }
+    }
+
+    private fun readImage3d(f: com.intellij.openapi.vfs.VirtualFile): RawImage {
+        val p = f.toNioPath()
+        if (Files.size(p) > 25L * 1024 * 1024) error("그림은 25MB 까지 쓸 수 있습니다")
+        return RawImage(f.name, java.util.Base64.getEncoder().encodeToString(Files.readAllBytes(p)))
+    }
+
+    private fun safe3d(block: () -> Unit) { runCatching(block).onFailure { notice("3D: ${it.message}") } }
+
+    /** 종류·단계·이름을 묻고 만든다 (아무 스레드에서나 호출) */
+    private fun ask3d(image: RawImage?) = ApplicationManager.getApplication().invokeLater {
+        val dlg = Make3DDialog(project, image?.name)
+        if (dlg.showAndGet()) { val c = dlg.command(); pooled { safe3d { make3d(c, image) } } }
+    }
+
+    /** 프로젝트 창에서 그림 파일 우클릭 */
+    fun create3dFrom(f: com.intellij.openapi.vfs.VirtualFile) { pooled { safe3d { ask3d(readImage3d(f)) } } }
+
+    /** 메뉴 (채팅의 🧊 3D 버튼 · 창 위쪽 아이콘 · Tools 메뉴) */
+    fun menu3d(attachmentIds: List<String> = emptyList()) { pooled {
+        val attached = attachmentIds.firstNotNullOfOrNull { rawImages[it] } ?: spareImage
+        val on = runCatching { Clients.get("/api/engine/status", 8).get("online")?.asBoolean }.getOrNull() == true
+        val items = buildList<Pair<String, () -> Unit>> {
+            if (attached != null) add("첨부한 그림으로 만들기 — ${attached.name}" to { ask3d(attached) })
+            add("그림 파일로 만들기…" to { pickImage3d { ask3d(it) } })
+            add("글로 만들기…" to { ask3d(null) })
+            add("만든 모델에 리깅 · 동작 넣기 · 뼈 개수 바꾸기…" to { more3d() })
+            for ((label, word) in listOf("진행 상태" to "상태", "최근 결과를 프로젝트에 저장" to "저장", "모델 뷰어 열기 (브라우저)" to "뷰어", "진행 중인 작업 취소" to "취소"))
+                add(label to { command3d(word, emptyList()) })
+            add((if (on) "Qwen4 끄기" else "Qwen4 켜기") to { notice(direct(ToolCall.Model(if (on) "stop" else "start", ""))) })
+        }
+        choose("3D 모델 (만들면 Qwen4 는 꺼집니다)", items) { it() }
+    } }
+
+    private fun make3d(c: Model3D.Cmd, image: RawImage?) {
+        if (image == null && c.text.isEmpty()) return notice(Model3D.HELP)
+        val body = if (image != null) mapOf("image_base64" to image.data, "name" to c.text.ifEmpty { image.name.substringBeforeLast('.') }) else mapOf("prompt" to c.text)
+        val j = Clients.post("/api/model3d/jobs", body + mapOf("kind" to c.kind, "up_to" to c.upTo, "rig_detail" to c.bones, "source" to "ide"), 120)
+        spareImage = null
+        post(mapOf("type" to "attachments-used"))
+        notice(Model3D.describe(j) + "\nQwen4 는 꺼집니다. `/3d 상태` · `/3d 취소`")
+        follow3d(j)
+    }
+
+    /** 단계가 바뀌거나 끝나면 알린다 (마지막으로 시작한 작업 하나만 따라간다) */
+    private fun follow3d(job: com.google.gson.JsonObject) {
+        val mine = follow3d.incrementAndGet()
+        seen3d = Model3D.id(job)
+        pooled {
+            var last = Model3D.status(job) + "/" + Model3D.step(job)
+            var misses = 0
+            while (!closed && follow3d.get() == mine) {
+                Thread.sleep(5000)
+                val j = try {
+                    Clients.get("/api/model3d/jobs/${Model3D.id(job)}").also { misses = 0 }
+                } catch (e: Exception) {
+                    if (++misses >= 12) { notice("3D 작업 상태를 확인하지 못했습니다: ${e.message} (`/3d 상태` 로 다시 확인)"); return@pooled }
+                    continue
+                }
+                val now = Model3D.status(j) + "/" + Model3D.step(j)
+                if (now != last && !closed) { last = now; notice(Model3D.describe(j)) }
+                if (!Model3D.active(j)) return@pooled
+            }
+        }
+    }
+
+    /** Claude(MCP)나 웹에서 시작한 3D 작업도 이 채팅에 알리고 따라간다 (상태 확인 때 10초마다) */
+    private fun peek3d() {
+        if (System.currentTimeMillis() - peeked3d < 10_000) return
+        peeked3d = System.currentTimeMillis()
+        val j = runCatching { Clients.get("/api/model3d/jobs", 5).getAsJsonArray("jobs").firstOrNull()?.asJsonObject }.getOrNull() ?: return // 예전 서버면 없음
+        if (Model3D.id(j) == seen3d || !Model3D.active(j)) return
+        notice("${Model3D.starter(j).ifEmpty { "다른 창" }}에서 시작한 3D 작업입니다.\n" + Model3D.describe(j))
+        follow3d(j)
+    }
+
+    /** 고르기 창 (아무 스레드에서나 호출). 고른 뒤의 일은 백그라운드에서 */
+    private fun <T> choose(title: String, items: List<Pair<String, T>>, then: (T) -> Unit) = ApplicationManager.getApplication().invokeLater {
+        com.intellij.openapi.ui.popup.JBPopupFactory.getInstance().createPopupChooserBuilder(items.indices.toList())
+            .setTitle(title)
+            .setRenderer(com.intellij.ui.SimpleListCellRenderer.create("") { i: Int -> items[i].first })
+            .setItemChosenCallback { i -> pooled { safe3d { then(items[i].second) } } }
+            .createPopup().showCenteredInCurrentWindow(project)
+    }
+
+    /** 만든 모델을 골라 리깅·동작을 이어서 */
+    private fun more3d() {
+        val jobs = Clients.get("/api/model3d/jobs").getAsJsonArray("jobs").map { it.asJsonObject }.filter { Model3D.more(it).isNotEmpty() }
+        if (jobs.isEmpty()) return notice("이어서 작업할 모델이 없습니다.")
+        fun start(job: com.google.gson.JsonObject, upTo: String, move: String) {
+            val j = Clients.post("/api/model3d/jobs", mapOf("from_job" to Model3D.id(job), "up_to" to upTo, "move" to move, "source" to "ide"))
+            notice(Model3D.describe(j)); follow3d(j)
+        }
+        choose("이어서 작업할 모델", jobs.map { "${Model3D.title(it)}   ${Model3D.describe(it).lines()[1]}" to it }) { job ->
+            choose(Model3D.title(job), Model3D.more(job)) { upTo ->
+                if (upTo == "bones") choose("${Model3D.title(job)} — 리깅 정밀도", Model3D.BONES.map { (id, label) -> label to id }) {
+                    Clients.post("/api/model3d/jobs/${Model3D.id(job)}/bones", mapOf("rig_detail" to it))
+                    notice("🧊 **${Model3D.title(job)}** 리깅 정밀도를 바꿨습니다: ${Model3D.BONES.first { b -> b.first == it }.second}")
+                } else if (upTo == "animated") choose("${Model3D.title(job)} — 동작", Model3D.MOVES.map { (id, label) -> "$label ($id)" to id }) { start(job, upTo, it) }
+                else start(job, upTo, "")
+            }
+        }
+    }
+
+    private fun save3d(j: com.google.gson.JsonObject, folder: String) {
+        val root = projectRoot(project)?.toAbsolutePath()?.normalize() ?: return notice("프로젝트를 먼저 여세요.")
+        val (step, url) = Model3D.result(j) ?: return notice("아직 저장할 파일이 없습니다.")
+        val dir = root.resolve(folder.ifEmpty { "assets/models" }).normalize()
+        if (!dir.startsWith(root)) return notice("프로젝트 안의 폴더만 쓸 수 있습니다.")
+        val base = "${Model3D.safeName(Model3D.title(j))}_$step"
+        var target = dir.resolve("$base.glb")
+        var n = 2
+        while (Files.exists(target)) target = dir.resolve("${base}_${n++}.glb") // 있는 파일은 덮어쓰지 않는다
+        val data = Clients.bytes(url)
+        Files.createDirectories(dir)
+        Files.write(target, data)
+        com.intellij.openapi.vfs.LocalFileSystem.getInstance().refreshAndFindFileByNioFile(target)
+        notice("저장했습니다: `${root.relativize(target)}` (${"%.1f".format(data.size / 1048576.0)}MB)")
     }
 
     fun handleInput(input: String, attachmentIds: List<String> = emptyList()) {
@@ -549,6 +715,7 @@ class ChatPanel(private val project: Project) : Disposable {
                 "/model" -> pooled { // 엔진 상태 · 시작 · 중지 (모델은 Qwen4 하나)
                     notice(direct(ToolCall.Model(parts.getOrElse(1) { "status" }.lowercase(), parts.drop(2).joinToString(" "))))
                 }
+                "/3d" -> pooled { runCatching { command3d(arg, attachmentIds) }.onFailure { notice("3D: ${it.message}") } }
                 "/rule", "/규칙" -> pooled { ruleCommand(parts.drop(1)) }
                 "/rules" -> pooled { listRules() }
                 "/refine", "/다듬기" -> if (arg.isBlank()) notice("/refine 하고 싶은 일 — 예) /refine BIZALERT 등록하면 담당자한테 알림 보내줘 → 정리한 요청을 입력창에 넣어 드립니다")

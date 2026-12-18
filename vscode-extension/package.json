@@ -2,7 +2,7 @@
   "name": "local-coding-agent",
   "displayName": "Yang Coding",
   "description": "Yang Coding — 로컬 코딩 모델(Rust + llama.cpp)로 자연어 채팅을 통해 코딩하는 에이전트",
-  "version": "0.12.6",
+  "version": "0.12.9",
   "publisher": "local",
   "license": "UNLICENSED",
   "private": true,
@@ -94,10 +94,24 @@
       {
         "command": "localAgent.disconnectAgents",
         "title": "Yang Coding: 외부 AI 연결 해제"
+      },
+      {
+        "command": "localAgent.model3d",
+        "title": "Yang Coding: 3D 모델 만들기",
+        "icon": "$(package)"
+      },
+      {
+        "command": "localAgent.model3dFromImage",
+        "title": "이 그림으로 3D 모델 만들기 (Yang Coding)"
       }
     ],
     "menus": {
       "view/title": [
+        {
+          "command": "localAgent.model3d",
+          "when": "view == localAgent.chat",
+          "group": "navigation@0"
+        },
         {
           "command": "localAgent.configureRemote",
           "when": "view == localAgent.chat",
@@ -129,6 +143,19 @@
           "command": "localAgent.askAboutSelection",
           "when": "editorHasSelection",
           "group": "navigation@9"
+        }
+      ],
+      "explorer/context": [
+        {
+          "command": "localAgent.model3dFromImage",
+          "when": "resourceExtname =~ /^\\.(png|jpe?g|webp)$/i",
+          "group": "7_modification@9"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "localAgent.model3dFromImage",
+          "when": "false"
         }
       ]
     },

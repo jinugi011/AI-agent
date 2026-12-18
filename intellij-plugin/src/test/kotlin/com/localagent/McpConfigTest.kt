@@ -52,4 +52,12 @@ class McpConfigTest {
         assertEquals("http", up.getAsJsonObject("mcpServers").getAsJsonObject("yang").get("type").asString)
         assertEquals(3, up.get("numStartups").asInt)
     }
+
+    @Test
+    fun `Claude 앱은 stdio 로 등록하고 원격이면 거부`() {
+        val up = McpConfig.parseJsonConfig(McpConfig.upsertClaudeDesktop("""{"preferences":{"p":1}}""", McpConfig.Target("http://127.0.0.1:8010/mcp", "", "/r/yang-server")), "f")
+        assertEquals("""{"command":"/r/yang-server","args":["mcp"]}""", up.getAsJsonObject("mcpServers").getAsJsonObject("yang").toString())
+        assertTrue(up.has("preferences"))
+        assertTrue(runCatching { McpConfig.upsertClaudeDesktop("{}", McpConfig.Target("http://mac/mcp", "t")) }.isFailure)
+    }
 }

@@ -1,0 +1,1307 @@
+//! 모델 전환과 3D 작업: 이 맥(36GB)은 Qwen4 와 3D 엔진을 같이 올릴 수 없어 번갈아 쓴다.
+//!
+//! - 모드 coding(Qwen4) · 3d(AssetFurnace 스튜디오) · off(둘 다 끔). data/workload.json 에 남겨 재부팅 뒤에도 유지한다.
+//! - coding 이 아니면 Supervisor 를 잠가(hold) 코딩 요청이 와도 Qwen4 가 저절로 켜지지 않는다.
+//! - 3D 작업(그림 → 3D·텍스처 → 정리 → 리깅 → 동작)은 스스로 3d 모드로 바꾼다. 끝나도 Qwen4 는 꺼진 채로 둔다: 켜는 것은 사람이 직접 한다.
+//!
+//! 스튜디오는 ~/image-to-3dlab (STUDIO_3D_DIR) 의 viewer/serve.py 를 127.0.0.1 로 띄운 것이고, 그 HTTP API 만 쓴다.
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
+
+use axum::body::Bytes;
+use axum::extract::{Path as UrlPath, State};
+use axum::http::{header, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use tokio::process::{Child, Command};
+use tokio::sync::Mutex;
+
+use crate::engine::Engine;
+use crate::util::{now_secs, now_str, safe_file, take, ApiError};
+use crate::AppState;
+
+const MAX_IMAGE: usize = 25 * 1024 * 1024;
+const KEEP_UPLOADS: usize = 50;
+const KEEP_JOBS: usize = 20;
+const KEEP_MODELS: usize = 300;
+const LOAD_TIMEOUT: Duration = Duration::from_secs(600);
+const STEPS: [&str; 4] = ["model", "finished", "rigged", "animated"];
+/// 결과 파일 이름. picture 는 글로 만들 때만 있다
+const FILES: [(&str, &str); 5] = [("picture", "png"), ("model", "glb"), ("finished", "glb"), ("rigged", "glb"), ("animated", "glb")];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub enum Mode {
+    #[serde(rename = "coding")]
+    Coding,
+    #[serde(rename = "3d")]
+    Model3d,
+    #[serde(rename = "off")]
+    Off,
+}
+
+impl Mode {
+    /// coding 이 아닐 때 코딩 요청에 돌려줄 안내
+    fn hold_reason(self) -> Option<&'static str> {
+        match self {
+            Mode::Coding => None,
+            Mode::Model3d => Some("3D 작업 모드라 Qwen4 가 꺼져 있습니다. 관리 페이지에서 'Qwen4 켜기'를 누르면 다시 쓸 수 있습니다."),
+            Mode::Off => Some("Qwen4 를 직접 꺼 두었습니다. 관리 페이지에서 'Qwen4 켜기'를 누르면 켜집니다."),
+        }
+    }
+}
+
+/// 3D 작업 요청 (MCP · 관리 페이지 공용). 미리 저장한 그림(image_id) 이나 글(prompt) 중 하나로 시작한다
+#[derive(Deserialize, Default, Clone, Debug)]
+pub struct JobReq {
+    #[serde(default)]
+    pub image_id: String,
+    #[serde(default)]
+    pub prompt: String,
+    /// 끝난 작업을 이어서 (리깅·동작 추가). 그림·글 대신 쓴다
+    #[serde(default)]
+    pub from_job: String,
+    /// 누가 시작했나: web · ide · mcp:<클라이언트>
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub up_to: String,
+    #[serde(default, rename = "move")]
+    pub motion: String,
+    #[serde(default)]
+    pub detail: String,
+    #[serde(default)]
+    pub bone_names: String,
+    /// 손가락 뼈: full(마디까지) · knuckles(손가락마다 하나) · body(손가락 없이)
+    #[serde(default)]
+    pub rig_detail: String,
+    pub height_m: Option<f64>,
+}
+
+#[derive(Clone)]
+struct Job {
+    id: String,
+    title: String,
+    kind: &'static str,
+    source: String,
+    steps: Vec<&'static str>,
+    status: &'static str, // preparing | running | done | error | cancelled
+    message: String,
+    error: String,
+    chain: String,
+    run: Value,
+    files: Map<String, Value>,
+    rig_detail: &'static str,
+    /// 손가락 뼈를 줄인 파일 (단계 → 경로). 내보낼 때는 이것이 files 의 원본을 대신하고, 이어 만들 때는 원본을 쓴다
+    slim: Map<String, Value>,
+    preview: Option<PathBuf>,
+    started: f64,
+    ended: Option<f64>,
+    cancel: bool,
+}
+
+impl Job {
+    fn active(&self) -> bool {
+        matches!(self.status, "preparing" | "running")
+    }
+    fn out(&self, step: &str) -> Option<&str> {
+        self.slim.get(step).or_else(|| self.files.get(step))?.as_str()
+    }
+    fn public(&self) -> Value {
+        let files: Map<String, Value> = self.files.keys().filter_map(|k| Some((k.clone(), json!(self.out(k)?)))).collect();
+        // 뼈를 바꾸면 주소도 달라져 뷰어가 새로 읽는다
+        let tail = |k: &str| if self.slim.contains_key(k) { format!("?bones={}", self.rig_detail) } else { String::new() };
+        let urls: Map<String, Value> =
+            FILES.iter().filter(|(k, _)| self.files.contains_key(*k)).map(|(k, ext)| (k.to_string(), json!(format!("/api/model3d/jobs/{}/files/{k}.{ext}{}", self.id, tail(k))))).collect();
+        json!({
+            "id": self.id, "title": self.title, "kind": self.kind, "source": self.source, "steps": self.steps, "status": self.status, "message": self.message,
+            "error": self.error, "current": self.run["current"], "done": self.run["done"], "percent": self.run["percent"],
+            "note": self.run["note"], "files": files, "downloads": urls, "rig_detail": self.rig_detail,
+            "preview": self.preview.as_ref().map(|_| format!("/api/model3d/jobs/{}/preview.png", self.id)),
+            "elapsed": (self.ended.unwrap_or_else(now_secs) - self.started).round(),
+        })
+    }
+    /// 끝난 작업을 남겨 두는 모양 (data/model3d/jobs.json)
+    fn saved(&self) -> Value {
+        json!({
+            "id": self.id, "title": self.title, "kind": self.kind, "source": self.source, "steps": self.steps, "status": self.status, "message": self.message, "error": self.error,
+            "done": self.run["done"], "note": self.run["note"], "files": self.files, "rig_detail": self.rig_detail, "slim": self.slim, "preview": self.preview, "started": self.started, "ended": self.ended,
+        })
+    }
+    fn restore(v: &Value) -> Option<Job> {
+        let text = |k: &str| v[k].as_str().unwrap_or("").to_string();
+        Some(Job {
+            id: v["id"].as_str().filter(|s| is_hex32(s))?.to_string(),
+            title: text("title"),
+            kind: kind_of(v["kind"].as_str().unwrap_or("")),
+            source: text("source"),
+            steps: v["steps"].as_array()?.iter().filter_map(|s| FILES.iter().map(|f| f.0).find(|n| s == n)).collect(),
+            status: ["done", "error", "cancelled"].into_iter().find(|s| v["status"] == *s)?,
+            message: text("message"),
+            error: text("error"),
+            chain: String::new(),
+            run: json!({"done": v["done"], "note": v["note"]}),
+            files: v["files"].as_object().cloned().unwrap_or_default(),
+            rig_detail: bones_of(v["rig_detail"].as_str().unwrap_or("")).unwrap_or("full"),
+            slim: v["slim"].as_object().cloned().unwrap_or_default(),
+            preview: v["preview"].as_str().map(PathBuf::from),
+            started: v["started"].as_f64()?,
+            ended: v["ended"].as_f64(),
+            cancel: false,
+        })
+    }
+}
+
+pub struct Studio {
+    engine: Arc<Engine>,
+    dir: PathBuf,
+    port: u16,
+    state_dir: PathBuf,
+    http: reqwest::Client,
+    child: Mutex<Option<Child>>,
+    /// 전환은 한 번에 하나
+    switching: Mutex<()>,
+    mode: StdMutex<Mode>,
+    progress: StdMutex<String>,
+    jobs: StdMutex<Vec<Job>>,
+}
+
+const BONES_PY: &str = include_str!("rig_bones.py");
+
+fn bones_of(s: &str) -> Result<&'static str, String> {
+    match s {
+        "" | "full" => Ok("full"),
+        "knuckles" => Ok("knuckles"),
+        "body" => Ok("body"),
+        _ => Err("rig_detail must be full, knuckles or body".into()),
+    }
+}
+
+fn kind_of(s: &str) -> &'static str {
+    if s == "prop" { "prop" } else { "character" }
+}
+
+/// 이미 만든 것(have)에 이어서 할 단계. up_to 가 비면 동작을 골랐을 때는 동작까지, 아니면 바로 다음 단계.
+/// 마지막 단계가 이미 있으면 그 단계만 새로 만든다 (다른 동작으로 바꾸기 등)
+fn plan_more(kind: &str, have: &[&str], up_to: &str, motion: &str) -> Result<Vec<&'static str>, String> {
+    let all: &[&'static str] = if kind == "prop" { &STEPS[..2] } else { &STEPS };
+    let last = match up_to {
+        "" if !motion.is_empty() => "animated",
+        "" => all.iter().find(|s| !have.contains(*s)).copied().ok_or("every step is already done; pass move (characters) or up_to to make one again")?,
+        s => s,
+    };
+    let steps = plan(kind, last)?;
+    if !have.contains(&"model") {
+        return Err("that job has no 3D model to continue from".into());
+    }
+    if have.contains(&last) {
+        return Ok(steps[steps.len() - 1..].to_vec());
+    }
+    // 뒤 단계가 이미 있어도(정리 없이 리깅) 앞 단계를 되돌아가 만들지는 않는다
+    let from = steps.iter().rposition(|s| have.contains(s)).map_or(0, |i| i + 1);
+    Ok(steps[from..].to_vec())
+}
+
+/// 물건/캐릭터에 따라 할 단계. up_to 가 비면 캐릭터는 리깅까지, 물건은 정리까지
+pub fn plan(kind: &str, up_to: &str) -> Result<Vec<&'static str>, String> {
+    let (all, default) = match kind {
+        "character" | "" => (&STEPS[..], "rigged"),
+        "prop" => (&STEPS[..2], "finished"),
+        _ => return Err("kind must be 'character' or 'prop'".into()),
+    };
+    let last = if up_to.is_empty() { default } else { up_to };
+    if !STEPS.contains(&last) {
+        return Err(format!("up_to must be one of {}", STEPS.join(", ")));
+    }
+    match all.iter().position(|s| *s == last) {
+        Some(i) => Ok(all[..=i].to_vec()),
+        None => Err("rigging and animation work on humanoid characters only (kind='character')".into()),
+    }
+}
+
+/// 스튜디오 /api/chains 의 양식 값 (image_to_3dlab/mcp_server.py 의 create 와 같은 값)
+fn chain_form(req: &JobReq, title: &str, steps: &[&str], seed: u32, motion: Option<&str>, prompt: Option<&str>) -> Result<Vec<(String, String)>, String> {
+    let character = req.kind != "prop";
+    let mut finish = Map::new();
+    let faces = match req.detail.as_str() {
+        "" | "game" => None,
+        "light" => Some(10_000),
+        "more" => Some(40_000),
+        _ => return Err("detail must be light, game or more".into()),
+    };
+    if let Some(n) = faces {
+        finish.insert("faces".into(), json!(n));
+    }
+    if let Some(h) = req.height_m.or(character.then_some(1.8)) {
+        if !(0.01..=100.0).contains(&h) {
+            return Err("height_m must be between 0.01 and 100".into());
+        }
+        finish.insert("height_m".into(), json!(h));
+    }
+    if !character {
+        finish.insert("upright".into(), json!(true)); // 위에서 찍은 물건이 기우는 것을 바로 세운다
+    }
+    let mut form: Vec<(String, String)> = vec![
+        ("title".into(), title.into()),
+        ("steps".into(), json!(steps).to_string()),
+        ("want".into(), if character { "character" } else { "prop" }.into()),
+        ("made".into(), "{}".into()),
+        ("engine".into(), "pixal3d".into()),
+        ("model_seed".into(), seed.to_string()),
+    ];
+    if steps.contains(&"finished") {
+        form.push(("finish_settings".into(), Value::Object(finish).to_string()));
+    }
+    match req.bone_names.as_str() {
+        "" | "numbered" => {}
+        "unity" if steps.contains(&"rigged") => form.push(("rig_settings".into(), json!({"bone_names": "unity"}).to_string())),
+        "unity" => {}
+        _ => return Err("bone_names must be numbered or unity".into()),
+    }
+    if let Some(p) = prompt {
+        form.push(("prompt".into(), p.into()));
+    }
+    if let Some(m) = motion {
+        form.push(("first_move".into(), m.into()));
+    }
+    Ok(form)
+}
+
+fn multipart(fields: &[(String, String)], file: Option<(&str, &[u8])>, boundary: &str) -> Vec<u8> {
+    let mut b = Vec::with_capacity(file.map_or(0, |f| f.1.len()) + 2048);
+    for (k, v) in fields {
+        b.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n").as_bytes());
+    }
+    if let Some((name, data)) = file {
+        b.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{}\"\r\nContent-Type: application/octet-stream\r\n\r\n",
+                name.replace(['"', '\r', '\n'], "")
+            )
+            .as_bytes(),
+        );
+        b.extend_from_slice(data);
+        b.extend_from_slice(b"\r\n");
+    }
+    b.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    b
+}
+
+fn urlencode(s: &str) -> String {
+    s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+}
+
+fn random_hex() -> String {
+    let mut b = [0u8; 16];
+    let _ = getrandom::fill(&mut b);
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn is_hex32(s: &str) -> bool {
+    s.len() == 32 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+impl Studio {
+    pub fn new(engine: Arc<Engine>, state_dir: &Path) -> Arc<Self> {
+        Self::on_port(engine, state_dir, std::env::var("STUDIO_3D_PORT").ok().and_then(|v| v.parse().ok()).unwrap_or(8777))
+    }
+
+    pub fn on_port(engine: Arc<Engine>, state_dir: &Path, port: u16) -> Arc<Self> {
+        let dir = std::env::var("STUDIO_3D_DIR").ok().filter(|v| !v.trim().is_empty()).map(PathBuf::from).unwrap_or_else(|| {
+            PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("image-to-3dlab")
+        });
+        let mode = std::fs::read_to_string(state_dir.join("workload.json"))
+            .ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            .and_then(|v| serde_json::from_value(v["mode"].clone()).ok())
+            .unwrap_or(Mode::Coding);
+        engine.sup.set_hold(mode.hold_reason());
+        let jobs = std::fs::read_to_string(state_dir.join("model3d/jobs.json"))
+            .ok()
+            .and_then(|t| serde_json::from_str::<Vec<Value>>(&t).ok())
+            .map(|l| l.iter().filter_map(Job::restore).collect())
+            .unwrap_or_default();
+        Arc::new(Studio {
+            engine,
+            dir,
+            port,
+            state_dir: state_dir.to_path_buf(),
+            http: reqwest::Client::builder().connect_timeout(Duration::from_secs(5)).build().unwrap(),
+            child: Mutex::new(None),
+            switching: Mutex::new(()),
+            mode: StdMutex::new(mode),
+            progress: StdMutex::new(String::new()),
+            jobs: StdMutex::new(jobs),
+        })
+    }
+
+    pub fn mode(&self) -> Mode {
+        *self.mode.lock().unwrap()
+    }
+
+    fn set_mode(&self, m: Mode) {
+        *self.mode.lock().unwrap() = m;
+        if let Err(e) = std::fs::write(self.state_dir.join("workload.json"), json!({"mode": m, "changed": now_str()}).to_string()) {
+            tracing::warn!("모드를 저장하지 못함: {e}");
+        }
+    }
+
+    fn say(&self, text: &str) {
+        *self.progress.lock().unwrap() = text.to_string();
+        if !text.is_empty() {
+            tracing::info!("[모델 전환] {text}");
+        }
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("http://127.0.0.1:{}/{path}", self.port)
+    }
+
+    async fn get(&self, path: &str, timeout: u64) -> Result<Value, String> {
+        let r = self.http.get(self.url(path)).timeout(Duration::from_secs(timeout)).send().await.map_err(|e| format!("3D 스튜디오 연결 실패: {e}"))?;
+        Self::answer(r).await
+    }
+
+    async fn answer(r: reqwest::Response) -> Result<Value, String> {
+        let code = r.status().as_u16();
+        let v: Value = r.json().await.unwrap_or(Value::Null);
+        if code >= 400 {
+            return Err(v["error"].as_str().map(String::from).unwrap_or_else(|| format!("3D 스튜디오 오류 {code}")));
+        }
+        Ok(v)
+    }
+
+    async fn catalog(&self) -> Option<Value> {
+        self.get("api/catalog", 10).await.ok().filter(|v| v["backends"].is_array())
+    }
+
+    /// 스튜디오가 지금 하는 일 (없으면 None)
+    async fn busy(&self) -> Option<String> {
+        let c = self.get("api/chains", 5).await.ok()?;
+        if c["running"].is_object() {
+            return Some(format!("3D 작업 '{}'", c["running"]["title"].as_str().unwrap_or("")));
+        }
+        let cat = self.catalog().await?;
+        cat["running_setup"].is_object().then(|| "3D 엔진 설치".to_string())
+    }
+
+    fn installed(&self) -> bool {
+        self.dir.join("viewer/serve.py").is_file() && self.dir.join(".venv/bin/python").is_file()
+    }
+
+    fn parts(&self) -> Value {
+        let v = self.dir.join("vendor");
+        let any = |ps: &[&str]| ps.iter().any(|p| v.join(p).exists());
+        json!({
+            "picture": any(&["sdcpp"]),
+            "model3d": any(&["pixal3d-cpp/build/trellis-cli", "pixal3d-cpp/build/bin/trellis-cli"]),
+            "rig": any(&["SkinTokens/.venv/bin/python"]),
+        })
+    }
+
+    async fn start_studio(&self) -> Result<(), String> {
+        if self.catalog().await.is_some() {
+            return Ok(()); // 이미 떠 있다 (./lab 으로 직접 띄운 것일 수도 있음)
+        }
+        let mut c = self.child.lock().await;
+        Self::kill(&mut c).await;
+        let open = || std::fs::OpenOptions::new().create(true).append(true).open(self.state_dir.join("studio3d.log"));
+        let (out, err) = (open().map_err(|e| e.to_string())?, open().map_err(|e| e.to_string())?);
+        let child = Command::new(self.dir.join(".venv/bin/python"))
+            .args(["viewer/serve.py", "--no-browser", "--port", &self.port.to_string()])
+            .current_dir(&self.dir)
+            .env("I3D_NO_USAGE", "1")
+            .env("DO_NOT_TRACK", "1")
+            .stdin(Stdio::null())
+            .stdout(out)
+            .stderr(err)
+            .process_group(0)
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| format!("3D 스튜디오 실행 실패: {e}"))?;
+        *c = Some(child);
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_secs(60) {
+            if self.catalog().await.is_some() {
+                return Ok(());
+            }
+            if let Some(Ok(Some(st))) = c.as_mut().map(|c| c.try_wait()) {
+                *c = None;
+                return Err(format!("3D 스튜디오가 바로 종료됨 ({st}) — 로그: {}", self.state_dir.join("studio3d.log").display()));
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        Self::kill(&mut c).await;
+        Err("3D 스튜디오 준비 시간 초과 (60초)".into())
+    }
+
+    async fn kill(c: &mut Option<Child>) {
+        let Some(mut child) = c.take() else { return };
+        if let Some(pid) = child.id() {
+            // 스튜디오가 SIGTERM 을 받으면 하던 작업(따로 띄운 프로세스)까지 정리한다
+            unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+            if tokio::time::timeout(Duration::from_secs(20), child.wait()).await.is_err() {
+                unsafe { libc::killpg(pid as i32, libc::SIGKILL) };
+                let _ = child.wait().await;
+            }
+        }
+    }
+
+    /// 우리가 띄운 스튜디오만 내린다
+    pub async fn stop_studio(&self) {
+        Self::kill(&mut *self.child.lock().await).await;
+    }
+
+    /// 사람이 고른 전환. force: 하던 일을 기다리지 않고 끊는다
+    pub async fn switch(self: &Arc<Self>, to: Mode, force: bool) -> Result<(), String> {
+        if to != Mode::Model3d && !force {
+            if let Some(j) = self.active_job() {
+                return Err(format!("3D 작업 '{}' 이(가) 진행 중입니다. 끝난 뒤 바꾸거나, '모델 전환' 메뉴에서 작업을 중단하고 바꾸세요.", j.title));
+            }
+        }
+        self.apply(to, force).await
+    }
+
+    /// 연결이 끊겨도 전환이 중간에 멈추지 않게 따로 돌린다
+    async fn apply(self: &Arc<Self>, to: Mode, force: bool) -> Result<(), String> {
+        let me = self.clone();
+        tokio::spawn(async move {
+            let _g = me.switching.lock().await;
+            let r = me.apply_locked(to, force).await;
+            me.say("");
+            r
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+
+    async fn apply_locked(&self, to: Mode, force: bool) -> Result<(), String> {
+        let from = self.mode();
+        if to == Mode::Model3d {
+            if !self.installed() {
+                return Err(format!("3D 스튜디오(AssetFurnace)가 {} 에 없습니다", self.dir.display()));
+            }
+            // 3D 를 만들 때는 코딩 모델을 기다리지 않고 바로 끈다 (하던 응답은 끊긴다)
+            self.say("Qwen4 를 끄는 중…");
+            self.engine.hold(to.hold_reason().unwrap_or(""), true).await;
+            self.say("3D 스튜디오를 켜는 중…");
+            if let Err(e) = self.start_studio().await {
+                self.engine.sup.set_hold(from.hold_reason()); // 원래대로 (코딩이었으면 다음 요청 때 다시 뜬다)
+                return Err(e);
+            }
+            self.set_mode(to);
+            return Ok(());
+        }
+        if force {
+            self.cancel_all().await;
+        }
+        if let Some(what) = self.busy().await {
+            if !force {
+                return Err(format!("{what} 이(가) 진행 중입니다. 끝난 뒤 바꾸거나, '모델 전환' 메뉴에서 작업을 중단하고 바꾸세요."));
+            }
+        }
+        self.say("3D 스튜디오를 끄는 중…");
+        self.stop_studio().await;
+        if let Some(what) = self.busy().await {
+            return Err(format!("{what} 이(가) 이 서버 밖에서 켠 3D 스튜디오에서 돌고 있어 끌 수 없습니다. 그 창에서 먼저 끝내세요."));
+        }
+        self.set_mode(to);
+        if to == Mode::Off {
+            self.say("하던 코딩 요청이 끝나면 Qwen4 를 내립니다…");
+            self.engine.hold(to.hold_reason().unwrap_or(""), force).await;
+            return Ok(());
+        }
+        self.engine.sup.set_hold(None);
+        self.say("Qwen4 를 올리는 중… (1분 안팎)");
+        self.engine.sup.ensure(LOAD_TIMEOUT).await
+    }
+
+    /// 서버가 뜰 때 저장된 모드대로
+    pub async fn resume(self: &Arc<Self>) {
+        let r = match self.mode() {
+            Mode::Coding => self.engine.sup.ensure(LOAD_TIMEOUT).await,
+            Mode::Model3d => self.apply(Mode::Model3d, false).await,
+            Mode::Off => Ok(()),
+        };
+        if let Err(e) = r {
+            tracing::warn!("시작 준비 실패: {e}");
+        }
+    }
+
+    /// 새 작업부터
+    pub fn jobs_public(&self) -> Vec<Value> {
+        self.jobs.lock().unwrap().iter().rev().map(Job::public).collect()
+    }
+
+    pub async fn status(&self) -> Value {
+        let running = self.catalog().await.is_some();
+        let swap = Command::new("/usr/sbin/sysctl").args(["-n", "vm.swapusage"]).output().await;
+        json!({
+            "mode": self.mode(), "switching": self.progress.lock().unwrap().clone(),
+            "engine": {"running": self.engine.sup.is_running(), "model": self.engine.sup.model_name()},
+            "studio": {
+                "installed": self.installed(), "running": running, "parts": self.parts(),
+                "busy": if running { self.busy().await } else { None },
+                "url": format!("http://127.0.0.1:{}/viewer/studio.html", self.port),
+            },
+            "swap": swap.ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()),
+            "jobs": self.jobs_public(),
+        })
+    }
+
+    // ---- 그림 ---------------------------------------------------------------------
+    fn uploads(&self) -> PathBuf {
+        self.state_dir.join("model3d/uploads")
+    }
+
+    /// 그림을 확인해 PNG 로 저장하고 번호를 돌려준다
+    pub fn save_image(&self, data: &[u8]) -> Result<String, String> {
+        if data.is_empty() || data.len() > MAX_IMAGE {
+            return Err("image must be 1 byte to 25 MB".into());
+        }
+        let kind = image::guess_format(data).map_err(|_| "not an image (use PNG, JPG or WebP)".to_string())?;
+        if !matches!(kind, image::ImageFormat::Png | image::ImageFormat::Jpeg | image::ImageFormat::WebP) {
+            return Err("not an image (use PNG, JPG or WebP)".into());
+        }
+        let mut reader = image::ImageReader::with_format(std::io::Cursor::new(data), kind);
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(8192);
+        limits.max_image_height = Some(8192);
+        reader.limits(limits);
+        let img = reader.decode().map_err(|e| format!("cannot read the image: {e}"))?; // 투명 배경은 그대로 둔다
+        let dir = self.uploads();
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let id = random_hex();
+        img.save_with_format(dir.join(format!("{id}.png")), image::ImageFormat::Png).map_err(|e| e.to_string())?;
+        // 오래된 그림 정리
+        let mut all: Vec<_> = std::fs::read_dir(&dir)
+            .map(|rd| rd.flatten().filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path()))).collect())
+            .unwrap_or_default();
+        all.sort();
+        for (_, p) in all.iter().take(all.len().saturating_sub(KEEP_UPLOADS)) {
+            let _ = std::fs::remove_file(p);
+        }
+        Ok(id)
+    }
+
+    pub fn save_base64(&self, text: &str) -> Result<String, String> {
+        use base64::Engine as _;
+        let raw = text.split_once("base64,").map(|x| x.1).unwrap_or(text);
+        let data = base64::engine::general_purpose::STANDARD.decode(raw.trim()).map_err(|e| format!("image_base64: {e}"))?;
+        self.save_image(&data)
+    }
+
+    // ---- 3D 작업 ------------------------------------------------------------------
+    fn active_job(&self) -> Option<Job> {
+        self.jobs.lock().unwrap().iter().find(|j| j.active()).cloned()
+    }
+
+    pub fn job(&self, id: &str) -> Option<Value> {
+        let g = self.jobs.lock().unwrap();
+        if id.is_empty() { g.last() } else { g.iter().find(|j| j.id == id) }.map(Job::public)
+    }
+
+    fn edit(&self, id: &str, f: impl FnOnce(&mut Job)) {
+        if let Some(j) = self.jobs.lock().unwrap().iter_mut().find(|j| j.id == id) {
+            f(j);
+        }
+    }
+
+    fn save_jobs(&self) {
+        let list: Vec<Value> = self.jobs.lock().unwrap().iter().filter(|j| !j.active()).map(Job::saved).collect();
+        let dir = self.state_dir.join("model3d");
+        let r = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(dir.join("jobs.json"), json!(list).to_string()));
+        if let Err(e) = r {
+            tracing::warn!("3D 작업 목록을 저장하지 못함: {e}");
+        }
+    }
+
+    fn cancelled(&self, id: &str) -> bool {
+        self.jobs.lock().unwrap().iter().any(|j| j.id == id && j.cancel)
+    }
+
+    fn slim_dir(&self, id: &str) -> PathBuf {
+        self.state_dir.join("model3d/bones").join(id)
+    }
+
+    /// 끝난 작업의 리깅 결과를 다른 뼈 수로 바꾼다 (다시 리깅하지 않고 원본에서 줄인다)
+    pub async fn set_bones(&self, id: &str, detail: &str) -> Result<Value, String> {
+        let detail = bones_of(detail)?;
+        let job = self.jobs.lock().unwrap().iter().find(|j| j.id == id).cloned().ok_or("no such 3D job")?;
+        if job.active() {
+            return Err("the job is still running".into());
+        }
+        if !job.files.contains_key("rigged") && !job.files.contains_key("animated") {
+            return Err("that job has no rigged model".into());
+        }
+        self.reduce(id, detail).await?;
+        self.save_jobs();
+        self.job(id).ok_or_else(|| "no such 3D job".into())
+    }
+
+    async fn reduce(&self, id: &str, detail: &'static str) -> Result<(), String> {
+        let files = self.jobs.lock().unwrap().iter().find(|j| j.id == id).map(|j| j.files.clone()).unwrap_or_default();
+        let mut slim = Map::new();
+        for step in ["rigged", "animated"] {
+            let Some(from) = files.get(step).and_then(Value::as_str).filter(|_| detail != "full") else { continue };
+            let to = self.slim_dir(id).join(detail).join(Path::new(from).file_name().unwrap_or_default());
+            let run = tokio::process::Command::new(self.dir.join("vendor/SkinTokens/.venv/bin/python"))
+                .args(["-c", BONES_PY]).arg(&self.dir).arg(from).arg(&to).arg(detail)
+                .stdin(Stdio::null()).kill_on_drop(true).output();
+            let o = tokio::time::timeout(Duration::from_secs(60), run).await.map_err(|_| "시간 초과".to_string())?.map_err(|e| e.to_string())?;
+            if !o.status.success() {
+                let e = String::from_utf8_lossy(&o.stderr);
+                return Err(take(e.trim().lines().last().unwrap_or("알 수 없는 오류"), 200));
+            }
+            slim.insert(step.into(), json!(to));
+        }
+        self.edit(id, |j| (j.rig_detail, j.slim) = (detail, slim));
+        Ok(())
+    }
+
+    pub fn submit(self: &Arc<Self>, req: JobReq) -> Result<Value, String> {
+        let from_text = !req.prompt.trim().is_empty();
+        let more = !req.from_job.is_empty();
+        if [from_text, more, !req.image_id.is_empty()].iter().filter(|x| **x).count() != 1 {
+            return Err("give exactly one of a picture, a description or a job to continue".into());
+        }
+        let mut req = req;
+        let mut made = Map::new();
+        if req.prompt.chars().count() > 2000 {
+            return Err("the description is too long (at most 2000 characters)".into());
+        }
+        let mut steps = if more {
+            let old = self.jobs.lock().unwrap().iter().find(|j| j.id == req.from_job).cloned().ok_or("no such 3D job to continue")?;
+            req.kind = old.kind.into();
+            if req.name.trim().is_empty() {
+                req.name = old.title.clone();
+            }
+            if req.rig_detail.is_empty() {
+                req.rig_detail = old.rig_detail.into();
+            }
+            let root = std::fs::canonicalize(self.dir.join("output")).map_err(|e| e.to_string())?;
+            for (k, v) in &old.files {
+                if let Some(rel) = v.as_str().map(Path::new).filter(|p| p.is_file()).and_then(|p| p.strip_prefix(&root).ok()) {
+                    made.insert(k.clone(), json!(rel.to_string_lossy()));
+                }
+            }
+            let have: Vec<&str> = made.keys().map(String::as_str).collect();
+            let steps = plan_more(&req.kind, &have, &req.up_to, &req.motion)?;
+            made.retain(|k, _| k != "animated" && !steps.contains(&k.as_str()));
+            steps
+        } else {
+            plan(&req.kind, &req.up_to)?
+        };
+        let image = if more {
+            None
+        } else if from_text {
+            steps.insert(0, "picture");
+            None
+        } else {
+            if !is_hex32(&req.image_id) {
+                return Err("image_id is invalid".into());
+            }
+            Some(std::fs::read(self.uploads().join(format!("{}.png", req.image_id))).map_err(|_| "unknown image_id (upload the image again)".to_string())?)
+        };
+        let rig_detail = bones_of(&req.rig_detail)?;
+        chain_form(&req, "", &steps, 0, None, None)?; // 값이 틀렸으면 Qwen4 를 내리기 전에 알린다
+        if !self.installed() {
+            return Err(format!("AssetFurnace is not installed at {}", self.dir.display()));
+        }
+        let parts = self.parts();
+        if from_text && parts["picture"] != true {
+            return Err("the picture engine (FLUX.2) is not installed yet".into());
+        }
+        if parts["model3d"] != true {
+            return Err("the 3D engine (Pixal3D) is not installed yet".into());
+        }
+        if steps.contains(&"rigged") && parts["rig"] != true {
+            return Err("the rigging engine (SkinTokens) is not installed yet".into());
+        }
+        let title = match req.name.trim() {
+            "" if from_text => take(req.prompt.trim(), 40),
+            "" => "model".to_string(),
+            n => take(n, 60),
+        };
+        let job = Job {
+            id: random_hex(), title, kind: kind_of(&req.kind), source: take(&req.source, 60), steps, status: "preparing", message: "준비 중".into(), error: String::new(), chain: String::new(),
+            run: Value::Null, files: Map::new(), rig_detail, slim: Map::new(), preview: None, started: now_secs(), ended: None, cancel: false,
+        };
+        let (id, out) = (job.id.clone(), job.public());
+        {
+            let mut g = self.jobs.lock().unwrap();
+            if let Some(j) = g.iter().find(|j| j.active()) {
+                return Err(format!("another 3D job is running: '{}' ({})", j.title, j.id));
+            }
+            if g.len() >= KEEP_JOBS {
+                let old = g.remove(0);
+                let _ = std::fs::remove_dir_all(self.slim_dir(&old.id));
+                if let Some(p) = old.preview {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+            g.push(job);
+        }
+        let me = self.clone();
+        tokio::spawn(async move {
+            let r = me.run(&id, &req, image.as_deref(), &made).await;
+            me.edit(&id, |j| {
+                j.ended = Some(now_secs());
+                match &r {
+                    Ok(()) => (j.status, j.message) = ("done", "완료".into()),
+                    Err(_) if j.cancel => (j.status, j.message) = ("cancelled", "취소했습니다".into()),
+                    Err(e) => (j.status, j.error) = ("error", e.clone()),
+                }
+            });
+            me.save_jobs();
+            tracing::info!("[3D] {id} {}", r.as_ref().err().map(String::as_str).unwrap_or("완료"));
+        });
+        Ok(out)
+    }
+
+    async fn run(self: &Arc<Self>, id: &str, req: &JobReq, image: Option<&[u8]>, made: &Map<String, Value>) -> Result<(), String> {
+        const STOP: &str = "cancelled";
+        self.edit(id, |j| j.message = "Qwen4 를 내리고 3D 스튜디오를 켜는 중".into());
+        self.apply(Mode::Model3d, false).await?;
+        if self.cancelled(id) {
+            return Err(STOP.into());
+        }
+        let job = self.jobs.lock().unwrap().iter().find(|j| j.id == id).cloned().ok_or("job not found")?;
+        let motion = if job.steps.contains(&"animated") { Some(self.pick_move(&req.motion).await?) } else { None };
+        let prompt = if !req.prompt.trim().is_empty() { Some(self.compose(req).await?) } else { None };
+        let mut seed = [0u8; 4];
+        let _ = getrandom::fill(&mut seed);
+        let mut form = chain_form(req, &job.title, &job.steps, u32::from_le_bytes(seed) >> 8, motion.as_deref(), prompt.as_deref())?;
+        if let Some(f) = form.iter_mut().find(|f| f.0 == "made") {
+            f.1 = json!(made).to_string();
+        }
+        let boundary = format!("yang{}", random_hex());
+        let name = format!("{}.png", safe_file(&job.title));
+        let body = multipart(&form, image.map(|i| (name.as_str(), i)), &boundary);
+        let r = self
+            .http
+            .post(self.url("api/chains"))
+            .header("content-type", format!("multipart/form-data; boundary={boundary}"))
+            .header("x-assetfurnace-client", "agent")
+            .timeout(Duration::from_secs(60))
+            .body(body)
+            .send()
+            .await
+            .map_err(|e| format!("3D 스튜디오 연결 실패: {e}"))?;
+        let chain = Self::answer(r).await?["id"].as_str().ok_or("3D 스튜디오가 작업 번호를 주지 않음")?.to_string();
+        self.edit(id, |j| (j.status, j.chain, j.message) = ("running", chain.clone(), "3D 모델을 만드는 중".into()));
+        let (mut misses, mut told) = (0, false);
+        let run = loop {
+            if self.cancelled(id) && !told {
+                told = self.post(&format!("api/chains/{chain}/cancel")).await.is_ok();
+            }
+            match self.get(&format!("api/chains/{chain}"), 20).await {
+                Ok(v) => {
+                    misses = 0;
+                    self.edit(id, |j| {
+                        j.message = v["message"].as_str().unwrap_or("").to_string();
+                        j.run = v.clone();
+                    });
+                    self.collect(id, &v);
+                    if v["status"] != "running" {
+                        break v;
+                    }
+                }
+                Err(e) => {
+                    misses += 1;
+                    if misses >= 5 {
+                        return Err(e);
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        };
+        if run["status"] != "done" {
+            return Err(run["error"].as_str().filter(|s| !s.is_empty()).unwrap_or("3D 작업이 중단되었습니다").to_string());
+        }
+        if job.rig_detail != "full" {
+            self.edit(id, |j| j.message = "손가락 뼈를 줄이는 중".into());
+            if let Err(e) = self.reduce(id, job.rig_detail).await {
+                tracing::warn!("[3D] 손가락 뼈 줄이기 실패: {e}");
+                self.edit(id, |j| {
+                    j.rig_detail = "full";
+                    if let Some(r) = j.run.as_object_mut() {
+                        r.insert("note".into(), json!(format!("손가락 뼈를 줄이지 못해 마디까지 모두 들어 있습니다: {e}")));
+                    }
+                });
+            }
+        }
+        self.edit(id, |j| j.message = "미리보기를 만드는 중".into());
+        match self.preview(id, &run["made"]).await {
+            Ok(p) => self.edit(id, |j| j.preview = Some(p)),
+            Err(e) => tracing::warn!("[3D] 미리보기 실패: {e}"),
+        }
+        Ok(())
+    }
+
+    /// 설명 뒤에 3D 로 만들기 좋은 그림이 되는 말(자세·배경)을 붙인다 — 스튜디오 화면과 같은 문구
+    async fn compose(&self, req: &JobReq) -> Result<String, String> {
+        let r = self.get("api/recipes", 20).await?;
+        let goal = if req.kind == "prop" { "prop" } else { "character" };
+        let text = req.prompt.split_whitespace().collect::<Vec<_>>().join(" ");
+        Ok(match r["goals"][goal]["wording"].as_str() {
+            Some(w) if !w.is_empty() => format!("{}, {w}", text.trim_end_matches(['.', ','])),
+            _ => text,
+        })
+    }
+
+    async fn pick_move(&self, want: &str) -> Result<String, String> {
+        let m = self.get("api/animate/models", 20).await?;
+        let presets = m["presets"].as_array().cloned().unwrap_or_default();
+        let want = m["aliases"][want].as_str().unwrap_or(want);
+        let hit = presets.iter().find(|p| if want.is_empty() { !p["take"].as_bool().unwrap_or(p["take"].is_string()) } else { p["id"] == want });
+        hit.and_then(|p| p["id"].as_str()).map(String::from).ok_or_else(|| {
+            let ids: Vec<&str> = presets.iter().filter_map(|p| p["id"].as_str()).collect();
+            format!("unknown move '{want}'. Available: {}", ids.join(", "))
+        })
+    }
+
+    async fn post(&self, path: &str) -> Result<Value, String> {
+        let r = self.http.post(self.url(path)).timeout(Duration::from_secs(30)).send().await.map_err(|e| e.to_string())?;
+        Self::answer(r).await
+    }
+
+    /// 만든 파일 (output/ 안의 것만)
+    fn collect(&self, id: &str, run: &Value) {
+        let Ok(root) = std::fs::canonicalize(self.dir.join("output")) else { return };
+        let mut files = Map::new();
+        for (step, _) in FILES {
+            let Some(rel) = run["made"][step].as_str() else { continue };
+            if let Ok(p) = std::fs::canonicalize(root.join(rel)) {
+                if p.starts_with(&root) && p.is_file() {
+                    files.insert(step.into(), json!(p.to_string_lossy()));
+                }
+            }
+        }
+        self.edit(id, |j| j.files = files);
+    }
+
+    async fn preview(&self, id: &str, made: &Value) -> Result<PathBuf, String> {
+        let assets = self.get("api/assets", 30).await?;
+        let asset = assets["assets"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|a| ["rigged", "finished", "model"].iter().any(|k| made[*k].is_string() && a[*k] == made[*k]))
+            .and_then(|a| a["id"].as_str())
+            .ok_or("asset not found")?
+            .to_string();
+        let r = self
+            .http
+            .get(self.url("api/preview"))
+            .query(&[("asset", asset.as_str()), ("stage", "latest"), ("look", "paint")])
+            .timeout(Duration::from_secs(320))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if !r.status().is_success() {
+            return Err(format!("HTTP {}", r.status()));
+        }
+        let data = r.bytes().await.map_err(|e| e.to_string())?;
+        let dir = self.state_dir.join("model3d/previews");
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let path = dir.join(format!("{id}.png"));
+        std::fs::write(&path, &data).map_err(|e| e.to_string())?;
+        Ok(path)
+    }
+
+    pub fn preview_bytes(&self, id: &str) -> Option<Vec<u8>> {
+        let p = self.jobs.lock().unwrap().iter().find(|j| j.id == id)?.preview.clone()?;
+        std::fs::read(p).ok()
+    }
+
+    pub async fn cancel(&self, id: &str) -> Result<Value, String> {
+        let mut found = false;
+        self.edit(id, |j| {
+            if j.active() {
+                (j.cancel, found) = (true, true);
+                j.message = "취소하는 중".into();
+            }
+        });
+        if !found {
+            return Err("this 3D job is not running".into());
+        }
+        Ok(self.job(id).unwrap_or(Value::Null))
+    }
+
+    async fn cancel_all(&self) {
+        for j in self.jobs.lock().unwrap().iter_mut().filter(|j| j.active()) {
+            j.cancel = true;
+        }
+        if let Ok(c) = self.get("api/chains", 5).await {
+            if let Some(id) = c["running"]["id"].as_str() {
+                let _ = self.post(&format!("api/chains/{id}/cancel")).await;
+                for _ in 0..20 {
+                    if !self.get("api/chains", 5).await.is_ok_and(|c| c["running"].is_object()) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+            }
+        }
+    }
+}
+
+// ---- HTTP ---------------------------------------------------------------------------
+#[derive(Deserialize)]
+struct SwitchReq {
+    mode: Mode,
+    #[serde(default)]
+    force: bool,
+}
+
+fn bad(code: u16, msg: String) -> Response {
+    ApiError::new(code, msg).into_response()
+}
+
+fn body<T: serde::de::DeserializeOwned>(b: &Bytes) -> Result<T, Response> {
+    serde_json::from_slice(b).map_err(|e| bad(422, format!("잘못된 요청: {e}")))
+}
+
+async fn set_mode(State(s): State<AppState>, b: Bytes) -> Response {
+    let req: SwitchReq = match body(&b) {
+        Ok(r) => r,
+        Err(r) => return r,
+    };
+    match s.studio.switch(req.mode, req.force).await {
+        Ok(()) => Json(s.studio.status().await).into_response(),
+        Err(e) => bad(409, e),
+    }
+}
+
+async fn upload(State(s): State<AppState>, b: Bytes) -> Response {
+    let st = s.studio.clone();
+    match tokio::task::spawn_blocking(move || st.save_image(&b)).await {
+        Ok(Ok(id)) => Json(json!({"image_id": id})).into_response(),
+        Ok(Err(e)) => bad(422, e),
+        Err(e) => bad(500, e.to_string()),
+    }
+}
+
+async fn create(State(s): State<AppState>, b: Bytes) -> Response {
+    /// 플러그인은 그림을 따로 올리지 않고 한 번에 보낸다
+    #[derive(Deserialize)]
+    struct Inline {
+        #[serde(default)]
+        image_base64: String,
+    }
+    let image = match body::<Inline>(&b) {
+        Ok(v) => v.image_base64,
+        Err(r) => return r,
+    };
+    match body::<JobReq>(&b) {
+        Ok(mut r) => {
+            if r.source.is_empty() {
+                r.source = "web".into();
+            }
+            if !image.is_empty() {
+                let st = s.studio.clone();
+                let saved = tokio::task::spawn_blocking(move || st.save_base64(&image)).await.map_err(|e| e.to_string());
+                match saved.and_then(|x| x) {
+                    Ok(id) => r.image_id = id,
+                    Err(e) => return bad(422, e),
+                }
+            }
+            match s.studio.submit(r) {
+            Ok(v) => (StatusCode::ACCEPTED, Json(v)).into_response(),
+            Err(e) => bad(409, e),
+        }}
+        Err(r) => r,
+    }
+}
+
+/// GLB 머리의 JSON 만 읽어 (리깅됐나, 동작이 있나). GLB 가 아니면 None
+fn glb_kind(path: &Path) -> Option<&'static str> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut head = [0u8; 20];
+    f.read_exact(&mut head).ok()?;
+    let len = u32::from_le_bytes(head[12..16].try_into().ok()?) as u64;
+    if &head[..4] != b"glTF" || &head[16..20] != b"JSON" || len > 32 * 1024 * 1024 {
+        return None;
+    }
+    let mut buf = Vec::new();
+    f.take(len).read_to_end(&mut buf).ok()?;
+    let v: Value = serde_json::from_slice(&buf).ok()?;
+    let has = |k: &str| v[k].as_array().is_some_and(|a| !a.is_empty());
+    Some(if has("animations") { "animated" } else if has("skins") { "rigged" } else { "model" })
+}
+
+/// root 아래의 GLB 목록 (새 것부터). 정리 단계의 중간 파일(input/ · steps/)은 뺀다
+fn list_models(root: &Path) -> Vec<Value> {
+    let (mut dirs, mut found) = (vec![(root.to_path_buf(), 0)], Vec::new());
+    while let Some((d, depth)) = dirs.pop() {
+        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            let (p, Ok(t)) = (e.path(), e.file_type()) else { continue };
+            if t.is_dir() {
+                if depth < 5 && !["steps", "input"].iter().any(|n| e.file_name() == *n) {
+                    dirs.push((p, depth + 1));
+                }
+            } else if t.is_file() && p.extension().is_some_and(|x| x.eq_ignore_ascii_case("glb")) {
+                let Ok(m) = e.metadata() else { continue };
+                let time = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+                found.push((time, m.len(), p));
+            }
+        }
+    }
+    found.sort_by(|a, b| b.cmp(a));
+    found
+        .into_iter()
+        .take(KEEP_MODELS)
+        .filter_map(|(time, size, p)| {
+            let rel = p.strip_prefix(root).ok()?.to_str()?.to_string();
+            let stem = p.file_stem()?.to_str()?;
+            let folder = p.parent().and_then(|d| d.file_name()).and_then(|n| n.to_str()).unwrap_or("");
+            let name = if stem == "result" { folder } else { stem };
+            Some(json!({"path": rel, "title": name.split("__").next().unwrap_or(name), "file": name, "kind": glb_kind(&p)?, "size": size, "time": time}))
+        })
+        .collect()
+}
+
+/// 목록의 상대 경로 → 실제 파일. output/ 밖(.. · 링크)이나 GLB 가 아닌 것은 거절
+fn model_path(root: &Path, rel: &str) -> Option<PathBuf> {
+    let root = std::fs::canonicalize(root).ok()?;
+    let p = std::fs::canonicalize(root.join(rel)).ok()?;
+    (p.starts_with(&root) && p.is_file() && p.extension().is_some_and(|x| x.eq_ignore_ascii_case("glb"))).then_some(p)
+}
+
+async fn models(State(s): State<AppState>) -> Response {
+    let root = s.studio.dir.join("output");
+    let list = tokio::task::spawn_blocking(move || list_models(&root)).await.unwrap_or_default();
+    Json(json!({"models": list})).into_response()
+}
+
+/// 받을 때의 파일 이름: 만들 때 지은 이름 + 단계. 예) Wudang_Cheongwol.glb · Wudang_Cheongwol_rigged.glb · Wudang_Cheongwol_walk.glb
+fn download_name(title: &str, step: &str, ext: &str, path: &str) -> String {
+    let stem = Path::new(path).file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    let tail = match step {
+        "model" | "picture" => "",
+        "animated" => stem.rsplit_once('_').map_or(step, |(_, m)| m), // 파일 끝이 동작 이름이다
+        s => s,
+    };
+    let title = if title.trim().is_empty() { "model" } else { title.trim() };
+    safe_file(&if tail.is_empty() { format!("{title}.{ext}") } else { format!("{title}_{tail}.{ext}") })
+}
+
+async fn bones(State(s): State<AppState>, UrlPath(id): UrlPath<String>, b: Bytes) -> Response {
+    #[derive(Deserialize)]
+    struct Req {
+        rig_detail: String,
+    }
+    match body::<Req>(&b) {
+        Ok(r) => match s.studio.set_bones(&id, &r.rig_detail).await {
+            Ok(j) => Json(j).into_response(),
+            Err(e) => bad(400, e),
+        },
+        Err(e) => e,
+    }
+}
+
+async fn model_file(State(s): State<AppState>, UrlPath(rel): UrlPath<String>) -> Response {
+    match model_path(&s.studio.dir.join("output"), &rel) {
+        Some(p) => {
+            let known = s.studio.jobs.lock().unwrap().iter().find_map(|j| {
+                FILES.into_iter().find_map(|(step, ext)| {
+                    let f = j.files.get(step)?.as_str()?;
+                    (std::fs::canonicalize(f).ok()? == p).then(|| download_name(&j.title, step, ext, f))
+                })
+            });
+            // 작업 기록에 없으면 파일 이름에서 id·날짜 꼬리(__…)를 뗀다
+            let name = known.unwrap_or_else(|| {
+                let stem = p.file_stem().and_then(|n| n.to_str()).unwrap_or("model");
+                let stem = if stem == "result" { p.parent().and_then(|d| d.file_name()).and_then(|n| n.to_str()).unwrap_or(stem) } else { stem };
+                safe_file(&format!("{}.glb", stem.split("__").next().unwrap_or(stem)))
+            });
+            send_file(&p, "model/gltf-binary", &name).await
+        }
+        None => bad(404, "없는 파일".into()),
+    }
+}
+
+async fn file(State(s): State<AppState>, UrlPath((id, name)): UrlPath<(String, String)>) -> Response {
+    let Some((step, ext)) = FILES.into_iter().find(|(n, ext)| name.strip_suffix(ext).and_then(|s| s.strip_suffix('.')) == Some(*n)) else { return bad(404, "없는 파일".into()) };
+    let found = s.studio.jobs.lock().unwrap().iter().find(|j| j.id == id).and_then(|j| j.out(step).map(|p| (p.to_string(), download_name(&j.title, step, ext, p))));
+    let Some((path, name)) = found else { return bad(404, "없는 파일".into()) };
+    send_file(Path::new(&path), if ext == "png" { "image/png" } else { "model/gltf-binary" }, &name).await
+}
+
+async fn send_file(path: &Path, mime: &str, name: &str) -> Response {
+    match tokio::fs::File::open(path).await {
+        Ok(f) => {
+            // 긴 파일도 메모리에 다 올리지 않게 조각으로 보낸다
+            let stream = futures_util::stream::unfold(f, |mut f| async move {
+                use tokio::io::AsyncReadExt;
+                let mut buf = vec![0u8; 256 * 1024];
+                match f.read(&mut buf).await {
+                    Ok(0) => None,
+                    Ok(n) => {
+                        buf.truncate(n);
+                        Some((Ok::<_, std::io::Error>(Bytes::from(buf)), f))
+                    }
+                    Err(e) => Some((Err(e), f)),
+                }
+            });
+            (
+                [(header::CONTENT_TYPE, mime.to_string()), (header::CONTENT_DISPOSITION, format!("attachment; filename*=UTF-8''{}", urlencode(name)))],
+                axum::body::Body::from_stream(stream),
+            )
+                .into_response()
+        }
+        Err(e) => bad(404, e.to_string()),
+    }
+}
+
+pub fn router() -> Router<AppState> {
+    Router::new()
+        .route("/api/mode", get(|State(s): State<AppState>| async move { Json(s.studio.status().await) }).post(set_mode))
+        .route("/api/model3d/images", post(upload))
+        .route("/api/model3d/models", get(models))
+        .route("/api/model3d/models/{*path}", get(model_file))
+        .route("/api/model3d/jobs", get(|State(s): State<AppState>| async move { Json(json!({"jobs": s.studio.jobs_public()})) }).post(create))
+        .route(
+            "/api/model3d/jobs/{id}",
+            get(|State(s): State<AppState>, UrlPath(id): UrlPath<String>| async move {
+                s.studio.job(&id).map(|v| Json(v).into_response()).unwrap_or_else(|| bad(404, "없는 작업".into()))
+            }),
+        )
+        .route(
+            "/api/model3d/jobs/{id}/cancel",
+            post(|State(s): State<AppState>, UrlPath(id): UrlPath<String>| async move {
+                s.studio.cancel(&id).await.map(|v| Json(v).into_response()).unwrap_or_else(|e| bad(409, e))
+            }),
+        )
+        .route("/api/model3d/jobs/{id}/files/{name}", get(file))
+        .route("/api/model3d/jobs/{id}/bones", post(bones))
+        .route(
+            "/api/model3d/jobs/{id}/preview.png",
+            get(|State(s): State<AppState>, UrlPath(id): UrlPath<String>| async move {
+                match s.studio.preview_bytes(&id) {
+                    Some(b) => ([(header::CONTENT_TYPE, "image/png")], b).into_response(),
+                    None => bad(404, "미리보기 없음".into()),
+                }
+            }),
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plans_by_kind() {
+        assert_eq!(plan("", "").unwrap(), ["model", "finished", "rigged"]);
+        assert_eq!(plan("character", "animated").unwrap(), STEPS);
+        assert_eq!(plan("prop", "").unwrap(), ["model", "finished"]);
+        assert_eq!(plan("prop", "model").unwrap(), ["model"]);
+        assert!(plan("prop", "rigged").is_err());
+        assert!(plan("horse", "").is_err());
+        assert!(plan("", "paint").is_err());
+    }
+
+    #[test]
+    fn downloads_carry_the_given_name() {
+        assert_eq!(download_name("Wudang_Cheongwol", "model", "glb", "/o/w__1__pixal3d.glb"), "Wudang_Cheongwol.glb");
+        assert_eq!(download_name("청월", "rigged", "glb", "/o/w_20k_rigged.glb"), "청월_rigged.glb");
+        assert_eq!(download_name("청월", "animated", "glb", "/o/w_20k_walk.glb"), "청월_walk.glb");
+        assert_eq!(download_name(" ", "picture", "png", "/o/x.png"), "model.png");
+        assert!(!download_name("../a/b", "model", "glb", "/x.glb").contains('/'));
+    }
+
+    #[test]
+    fn reduced_bones_replace_the_original_for_readers_only() {
+        let v = json!({"id": "b".repeat(32), "title": "t", "steps": ["rigged"], "status": "done", "started": 1.0, "ended": 2.0, "rig_detail": "body",
+            "files": {"model": "/m.glb", "rigged": "/r.glb"}, "slim": {"rigged": "/slim/r.glb"}});
+        let j = Job::restore(&Job::restore(&v).unwrap().saved()).unwrap();
+        let p = j.public();
+        assert_eq!((&p["files"]["rigged"], &p["files"]["model"], &p["rig_detail"]), (&json!("/slim/r.glb"), &json!("/m.glb"), &json!("body")));
+        assert!(p["downloads"]["rigged"].as_str().unwrap().ends_with("/files/rigged.glb?bones=body"));
+        assert_eq!(j.files["rigged"], "/r.glb");
+        assert!(bones_of("many").is_err());
+    }
+
+    #[test]
+    fn continues_from_what_exists() {
+        assert_eq!(plan_more("character", &["model", "finished", "rigged"], "", "").unwrap(), ["animated"]);
+        assert_eq!(plan_more("character", &["model"], "", "walk").unwrap(), ["finished", "rigged", "animated"]);
+        assert_eq!(plan_more("character", &["model"], "", "").unwrap(), ["finished"]);
+        assert_eq!(plan_more("character", &STEPS, "", "run").unwrap(), ["animated"]);
+        assert_eq!(plan_more("character", &["model", "rigged"], "animated", "").unwrap(), ["animated"]);
+        assert!(plan_more("character", &STEPS, "", "").is_err());
+        assert!(plan_more("prop", &["model", "finished"], "rigged", "").is_err());
+        assert!(plan_more("character", &["picture"], "", "").is_err());
+    }
+
+    #[test]
+    fn lists_models_inside_output_only() {
+        let base = std::env::temp_dir().join(format!("yang-models-{}", std::process::id()));
+        let root = base.join("output");
+        std::fs::create_dir_all(root.join("말__1__pixal3d")).unwrap();
+        let glb = |j: &str| {
+            let mut b = b"glTF\x02\0\0\0\0\0\0\0".to_vec();
+            b.extend((j.len() as u32).to_le_bytes());
+            b.extend(b"JSON");
+            b.extend(j.as_bytes());
+            b
+        };
+        std::fs::write(root.join("말__1__pixal3d/말__1__pixal3d.glb"), glb("{}")).unwrap();
+        std::fs::write(root.join("말__1__pixal3d/a_rigged.glb"), glb(r#"{"skins":[{}]}"#)).unwrap();
+        std::fs::create_dir_all(root.join("finish/a/steps")).unwrap();
+        std::fs::write(root.join("finish/a/steps/1.glb"), glb("{}")).unwrap();
+        std::fs::write(root.join("broken.glb"), "x").unwrap();
+        std::fs::write(base.join("out.glb"), glb("{}")).unwrap();
+        let mut l: Vec<(String, String)> = list_models(&root).iter().map(|m| (m["title"].as_str().unwrap().into(), m["kind"].as_str().unwrap().into())).collect();
+        l.sort();
+        assert_eq!(l, [("a_rigged".into(), "rigged".into()), ("말".into(), "model".into())]);
+        assert!(model_path(&root, "말__1__pixal3d/a_rigged.glb").is_some());
+        assert!(model_path(&root, "../out.glb").is_none());
+        assert!(model_path(&root, "/etc/hosts").is_none());
+        std::fs::remove_dir_all(&base).unwrap();
+        assert_eq!(urlencode("말 a.glb"), "%EB%A7%90%20a.glb");
+    }
+
+    #[test]
+    fn finished_jobs_survive_a_restart() {
+        let v = json!({"id": "a".repeat(32), "title": "t", "steps": ["picture", "model", "zzz"], "status": "done", "message": "", "error": "",
+            "done": ["picture"], "note": null, "files": {"picture": "/x.png", "model": "/x.glb"}, "preview": null, "started": 1.0, "ended": 5.0});
+        let j = Job::restore(&v).unwrap();
+        assert_eq!(j.steps, ["picture", "model"]);
+        assert!(j.public()["downloads"]["picture"].as_str().unwrap().ends_with("/files/picture.png"));
+        assert_eq!(Job::restore(&j.saved()).unwrap().public(), j.public());
+        let mut running = v.clone();
+        running["status"] = json!("running");
+        assert!(Job::restore(&running).is_none());
+        // 글로 시작하면 파일 없이 보낸다
+        assert_eq!(multipart(&[], None, "B"), b"--B--\r\n");
+    }
+
+    #[test]
+    fn form_and_multipart() {
+        let req = JobReq { bone_names: "unity".into(), detail: "light".into(), ..Default::default() };
+        let f: std::collections::HashMap<_, _> =
+            chain_form(&req, "기수", &["model", "finished", "rigged"], 7, None, None).unwrap().into_iter().collect();
+        assert_eq!(f["want"], "character");
+        assert_eq!(f["steps"], r#"["model","finished","rigged"]"#);
+        assert_eq!(serde_json::from_str::<Value>(&f["finish_settings"]).unwrap(), json!({"faces": 10000, "height_m": 1.8}));
+        assert_eq!(f["rig_settings"], r#"{"bone_names":"unity"}"#);
+        assert!(chain_form(&JobReq { detail: "huge".into(), ..Default::default() }, "", &["model"], 0, None, None).is_err());
+        assert!(chain_form(&JobReq { height_m: Some(-1.0), ..Default::default() }, "", &["model"], 0, None, None).is_err());
+        let b = multipart(&[("a".into(), "1".into())], Some(("x\"\r\n.png", b"IMG")), "B");
+        assert_eq!(
+            String::from_utf8(b).unwrap(),
+            "--B\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n--B\r\nContent-Disposition: form-data; name=\"file\"; filename=\"x.png\"\r\nContent-Type: application/octet-stream\r\n\r\nIMG\r\n--B--\r\n"
+        );
+    }
+}

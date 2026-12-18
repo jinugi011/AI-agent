@@ -12,7 +12,7 @@ if (isAndroid) layout.buildDirectory.set(layout.projectDirectory.dir("build-andr
 providers.gradleProperty("buildOutput").orNull?.let { layout.buildDirectory.set(layout.projectDirectory.dir(it)) }
 
 group = "com.localagent"
-version = "0.12.6"
+version = "0.12.9"
 
 repositories {
     mavenCentral()

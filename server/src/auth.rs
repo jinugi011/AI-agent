@@ -46,6 +46,10 @@ const REMOTE_ALLOW: &[(&str, &str)] = &[
     ("POST", r"/api/attachments"),
     ("POST", r"/api/vision/inspect"),
     ("GET", r"/api/index/status"),
+    ("POST", r"/api/model3d/images"),
+    ("GET", r"/api/model3d/jobs(/[0-9a-f]{32})?"),
+    ("POST", r"/api/model3d/jobs(/[0-9a-f]{32}/(cancel|bones))?"),
+    ("GET", r"/api/model3d/jobs/[0-9a-f]{32}/(preview\.png|files/(picture\.png|(model|finished|rigged|animated)\.glb))"),
     ("POST", r"/mcp"),
     ("DELETE", r"/mcp"),
 ];

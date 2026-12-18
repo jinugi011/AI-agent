@@ -166,6 +166,8 @@ export async function activate(ctx: vscode.ExtensionContext) {
     vscode.workspace.registerTextDocumentContentProvider(OriginalContentProvider.scheme, diffProvider),
     vscode.window.registerWebviewViewProvider(ChatViewProvider.id, chat, { webviewOptions: { retainContextWhenHidden: true } }),
     vscode.commands.registerCommand('localAgent.focus', () => vscode.commands.executeCommand('localAgent.chat.focus')),
+    vscode.commands.registerCommand('localAgent.model3d', () => chat.menu3d()),
+    vscode.commands.registerCommand('localAgent.model3dFromImage', (uri?: vscode.Uri) => uri && chat.create3dFrom(uri)),
     vscode.commands.registerCommand('localAgent.newChat', () => chat.newChat()),
     vscode.commands.registerCommand('localAgent.startBackend', () =>
       isRemote() ? vscode.window.showWarningMessage('원격 모드입니다. 백엔드는 서버(맥)에서 실행됩니다.') : startBackend(ctx, true)),

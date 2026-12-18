@@ -4,6 +4,7 @@
  *
  *  - Claude Code : `claude mcp add -s user --transport http yang <url> [--header ...]`
  *                  (CLI 를 못 찾으면 ~/.claude.json 의 mcpServers.yang 을 직접 쓴다)
+ *  - Claude 앱   : claude_desktop_config.json 의 mcpServers.yang (stdio: `yang-server mcp` — 서버가 있는 맥에서만)
  *  - Codex       : ~/.codex/config.toml 의 [mcp_servers.yang]
  *  - Antigravity : ~/.gemini/config/mcp_config.json 의 mcpServers.yang (serverUrl · headers)
  */
@@ -16,12 +17,15 @@ export const MCP_NAME = 'yang';
 /** code_task · ide_task 는 몇 분 걸릴 수 있다 → 클라이언트 도구 시간 제한을 넉넉히 */
 export const TOOL_TIMEOUT_SEC = 1800;
 
-export type AgentClient = 'claude' | 'codex' | 'antigravity';
-export interface McpTarget { url: string; token: string }
+export type AgentClient = 'claude' | 'claude-desktop' | 'codex' | 'antigravity';
+/** stdio: 같은 컴퓨터의 yang-server 실행 파일 (원격이면 없음) */
+export interface McpTarget { url: string; token: string; stdio?: string }
 
 export function home(): string { return os.homedir(); }
 export const paths = {
   claudeJson: () => path.join(home(), '.claude.json'),
+  claudeDesktopJson: () => path.join(process.platform === 'darwin' ? path.join(home(), 'Library', 'Application Support')
+    : process.platform === 'win32' ? (process.env.APPDATA ?? path.join(home(), 'AppData', 'Roaming')) : path.join(home(), '.config'), 'Claude', 'claude_desktop_config.json'),
   codexToml: () => path.join(home(), '.codex', 'config.toml'),
   antigravityJson: () => path.join(home(), '.gemini', 'config', 'mcp_config.json'),
 };
@@ -92,6 +96,14 @@ export function upsertClaudeJson(text: string, t: McpTarget, file = '.claude.jso
   return JSON.stringify(cfg, null, 2) + '\n';
 }
 
+export function upsertClaudeDesktop(text: string, t: McpTarget, file = 'claude_desktop_config.json'): string {
+  if (!t.stdio) throw new Error('Claude 앱은 서버가 있는 맥에서만 연결할 수 있습니다. 이 PC 에서는 Claude Code 를 쓰세요.');
+  const cfg = parseJsonConfig(text, file);
+  cfg.mcpServers = { ...(cfg.mcpServers ?? {}) };
+  cfg.mcpServers[MCP_NAME] = { command: t.stdio, args: ['mcp'] };
+  return JSON.stringify(cfg, null, 2) + '\n';
+}
+
 export function removeJsonServer(text: string, file: string): string {
   const cfg = parseJsonConfig(text, file);
   if (cfg.mcpServers) delete cfg.mcpServers[MCP_NAME];
@@ -143,6 +155,7 @@ export function claudeAddArgs(t: McpTarget): string[] {
 export function isConnected(c: AgentClient): boolean {
   if (c === 'codex') return codexConnected(readText(paths.codexToml()));
   if (c === 'antigravity') return jsonConnected(readText(paths.antigravityJson()));
+  if (c === 'claude-desktop') return jsonConnected(readText(paths.claudeDesktopJson()));
   return jsonConnected(readText(paths.claudeJson()));
 }
 
@@ -150,6 +163,7 @@ export function isConnected(c: AgentClient): boolean {
 export function isInstalled(c: AgentClient): boolean {
   if (c === 'codex') return fs.existsSync(path.join(home(), '.codex'));
   if (c === 'antigravity') return fs.existsSync(path.join(home(), '.gemini', 'antigravity')) || fs.existsSync(path.dirname(paths.antigravityJson()));
+  if (c === 'claude-desktop') return fs.existsSync(path.dirname(paths.claudeDesktopJson()));
   return fs.existsSync(paths.claudeJson()) || !!findClaudeCli();
 }
 
@@ -164,6 +178,11 @@ export async function connect(c: AgentClient, t: McpTarget): Promise<string> {
     const f = paths.antigravityJson();
     writeText(f, upsertAntigravity(readText(f), t, f));
     return f;
+  }
+  if (c === 'claude-desktop') {
+    const f = paths.claudeDesktopJson();
+    writeText(f, upsertClaudeDesktop(readText(f), t, f));
+    return `${f} (Claude 앱을 완전히 종료했다가 다시 여세요)`;
   }
   const cli = findClaudeCli();
   if (cli) {
@@ -182,8 +201,8 @@ export async function disconnect(c: AgentClient): Promise<string> {
     if (codexConnected(readText(f))) writeText(f, removeCodexToml(readText(f)));
     return f;
   }
-  if (c === 'antigravity') {
-    const f = paths.antigravityJson();
+  if (c === 'antigravity' || c === 'claude-desktop') {
+    const f = c === 'antigravity' ? paths.antigravityJson() : paths.claudeDesktopJson();
     if (jsonConnected(readText(f))) writeText(f, removeJsonServer(readText(f), f));
     return f;
   }
@@ -201,5 +220,6 @@ export function usagePrompt(project: string): string {
     `- Find code with search_code. For a concrete change, call ide_task (project: "${project}", task in English with target files, expected result and constraints, wait_seconds: 600);`,
     `  the Yang Coding window in my IDE applies and verifies it. Then call get_task, review the changed files, and tell me the result.`,
     `- If no IDE is online, use code_task (mode: patch) and apply the patch yourself.`,
+    `- To make a 3D model from a picture I attach here, call model3d_create with its file path (image_path), then model3d_status until it is done. The local coding model is off meanwhile.`,
   ].join('\n');
 }

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { claudeAddArgs, codexConnected, jsonConnected, removeCodexToml, removeJsonServer, upsertAntigravity, upsertClaudeJson, upsertCodexToml } from '../mcpConfig';
+import { claudeAddArgs, codexConnected, jsonConnected, removeCodexToml, removeJsonServer, upsertAntigravity, upsertClaudeDesktop, upsertClaudeJson, upsertCodexToml } from '../mcpConfig';
 
 const remote = { url: 'http://mac.ts.net:18010/mcp', token: 'tok"1' };
 const local = { url: 'http://127.0.0.1:8010/mcp', token: '' };
@@ -41,4 +41,10 @@ test('Claude Code: CLI 인자와 ~/.claude.json 대체 경로', () => {
   const up = JSON.parse(upsertClaudeJson('{"numStartups":3}', remote));
   assert.deepEqual(up.mcpServers.yang, { type: 'http', url: remote.url, headers: { Authorization: 'Bearer tok"1' } });
   assert.equal(up.numStartups, 3);
+});
+
+test('Claude 앱: stdio 로 등록하고, 원격이면 거부', () => {
+  const up = upsertClaudeDesktop('{"mcpServers":{"x":{"command":"a"}},"preferences":{"p":1}}', { ...local, stdio: '/r/yang-server' });
+  assert.deepEqual(JSON.parse(up), { mcpServers: { x: { command: 'a' }, yang: { command: '/r/yang-server', args: ['mcp'] } }, preferences: { p: 1 } });
+  assert.throws(() => upsertClaudeDesktop('{}', remote), /서버가 있는 맥/);
 });

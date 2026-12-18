@@ -119,6 +119,9 @@ scripts/agent.sh start
 | 메뉴 | 내용 |
 |---|---|
 | Yang Coding | 원격 프로젝트 등록·색인 상태 · 아키텍처·코딩 규칙 보기 · **작업 전달**(특정 PC의 IDE에 작업 보내기) · 규칙 |
+| 모델 전환 | Qwen4 켜기 · 끄기 · 3D 작업으로 전환 (4.6) |
+| 3D 만들기 | 그림이나 글로 3D 모델 · 텍스처 · 리깅 · 동작을 만들고 브라우저에서 돌려 보고 GLB 로 받기 (4.6) |
+| 모델 뷰어 | 만든 3D 모델 목록과 보기: 텍스처 · 툰 · 형태만, 뼈대, 폴리곤 선, 동작 재생, 삼각형·뼈 수. 내 GLB 를 끌어다 놓아도 열린다 |
 | 코드 질문 | 색인된 프로젝트의 코드·구조와 Yang Coding 자체(하네스 규칙·엔진 컨텍스트 크기 등)를 자연어로 묻고 답하기. 답의 파일 경로를 누르면 원문, 답마다 프롬프트·캐시 토큰 / 컨텍스트 창 표시. 파일은 고치지 않음 (4.5) |
 | 원격 접속 | Tailscale 경로 상태 · 최근 원격 접속 기록 |
 | 접속 토큰 | 기기별 토큰 발급(한 번만 표시, 서버엔 해시만) · 폐기 · 기본 토큰 재발급 · **MCP 설정 문구 복사** |
@@ -132,6 +135,7 @@ Claude Code · Codex · Google Antigravity 중 고르면 플러그인이 지금 
 | 클라이언트 | 메뉴가 쓰는 곳 |
 |---|---|
 | Claude Code | `claude mcp add -s user --transport http yang <url> [--header "Authorization: Bearer <토큰>"]` (CLI가 없으면 `~/.claude.json`) |
+| Claude 앱 (데스크톱) | `claude_desktop_config.json` → `mcpServers.yang` `command: …/yang-server`, `args: ["mcp"]`. 서버가 있는 맥에서만. 앱을 완전히 종료했다가 다시 연다 |
 | Codex | `~/.codex/config.toml` → `[mcp_servers.yang]` `url` · `http_headers` · `tool_timeout_sec = 1800` |
 | Google Antigravity | `~/.gemini/config/mcp_config.json` → `mcpServers.yang.serverUrl` · `headers` · `timeoutSeconds` |
 
@@ -151,6 +155,8 @@ Claude Code · Codex · Google Antigravity 중 고르면 플러그인이 지금 
 | `search_code` | n-gram 검색 (모델 호출 없음) |
 | `code_task` | 로컬 모델이 관련 코드를 읽고 한 번에 답한다. `patch`(unified diff) · `code` · `review` · `explain`. **파일은 고치지 않는다** |
 | `ide_task` · `get_task` | 그 프로젝트가 열린 IDE 플러그인에 작업을 보내 하네스 검증까지 거쳐 파일을 고친다. IDE가 꺼져 있으면 바로 오류와 함께 `code_task`를 권한다 |
+| `model3d_create` · `model3d_status` · `model3d_cancel` | 채팅에 붙인 그림(또는 글)으로 텍스처·리깅된 3D 모델을 만든다 (4.6) |
+| `model3d_list` · `model3d_continue` | 웹·플러그인에서 직접 만든 것까지 최근 3D 작업을 보고, 거기에 리깅·동작을 이어서 넣는다 (4.6) |
 
 - `task`는 영어로, 대상 파일·기대 결과·제약을 구체적으로 쓴다. 답 언어는 `answer_language`(기본 `en`).
 - 모델은 한 번에 요청 하나다. **IDE 대화 요청이 대기 중인 MCP 요청보다 먼저** 처리되고, MCP는 대기 순번을 진행 알림으로 받는다.
@@ -165,6 +171,62 @@ Claude Code · Codex · Google Antigravity 중 고르면 플러그인이 지금 
 - 답은 최대 3,000토큰, 스트리밍. 대화는 브라우저에 프로젝트별로 저장된다 (**새 대화**로 비움).
 - 색인된 프로젝트만 고를 수 있다. 답이 오래된 코드를 말하면 IDE에서 프로젝트를 다시 색인한다.
 - 원격 토큰 요청에는 열려 있지 않다 (로컬 · 본인 Tailscale 계정만).
+
+### 4.6 모델 켜고 끄기 · 3D 모델 만들기
+
+Qwen4 와 3D 엔진은 메모리(36GB)에 같이 올라가지 않아 번갈아 쓴다. 웹 관리 화면 **모델 전환**에서 고른다. 고른 상태는 재부팅해도 유지된다. **꺼 둔 Qwen4 는 직접 켤 때만 켜진다**: 왼쪽 메뉴 위의 `Qwen4 켜기/끄기` 버튼, 모델 전환의 코딩, 또는 플러그인의 `/model start`.
+
+| 모드 | Qwen4 | 3D 스튜디오 |
+|---|---|---|
+| 코딩 | 켜짐 | 꺼짐 |
+| 3D 작업 | **바로 꺼짐** (하던 응답은 끊김) | 켜짐 |
+| 모두 끄기 | 하던 응답이 끝나면 꺼짐 | 꺼짐 |
+
+코딩 모드가 아닐 때 온 코딩 요청은 Qwen4 를 다시 켜지 않고, 꺼져 있다는 안내를 돌려받는다.
+
+**웹에서 만들기** — **3D 만들기**에서 그림을 끌어다 놓거나 붙여넣고(또는 글로 설명하고) **만들기**를 누른다. 작업을 시작하면 Qwen4 가 꺼지고, 끝나도 꺼진 채로 있다. 한 번에 하나씩 만든다.
+
+- 순서: (글이면 그림 →) 3D·텍스처 → 정리 → 리깅 → 동작. 물건·동물은 정리까지만 된다.
+- 그림은 하나의 대상, 전신, 팔이 몸에서 떨어진 자세, 단순한 배경이 좋다. PNG · JPG · WebP, 25MB 까지.
+- 최근 작업 20개가 목록에 남는다. 파일 원본은 `~/image-to-3dlab/output` 에 있다.
+
+**채팅(MCP)에서 만들기** — Claude Code 같은 MCP 클라이언트의 채팅에 그림을 넣고 "이 그림으로 리깅까지 된 3D 모델 만들어줘"라고 한다.
+
+- 같은 맥: 그림 파일 경로를 그대로 쓴다. 그림만 보이고 파일 경로를 알 수 없는 채팅 앱에서는 파일 경로를 적어 주거나 웹 화면을 쓴다.
+- 다른 PC: 클라이언트가 그림을 먼저 올린다.
+  `curl -H "Authorization: Bearer <토큰>" --data-binary @그림.png http://<맥>.ts.net:18010/api/model3d/images` → `image_id`
+
+- 웹이나 플러그인에서 직접 만든 모델도 Claude 가 이어받는다. 예) "방금 만든 모델에 걷기 동작 넣어줘"
+- 반대로 Claude 가 시작한 작업은 플러그인 채팅과 웹 화면에 바로 나타나고, 거기서 취소·저장·이어 만들기를 할 수 있다.
+
+**리깅 정밀도** — 만들 때 고르고, 완성된 뒤에도 바꿀 수 있다 (다시 리깅하지 않고 바로 바뀐다). 0.12.9 부터 플러그인에도 있다.
+
+| 값 | 뼈 | 쓰임 |
+|---|---|---|
+| 정밀 `full` (기본) | 손가락 마디까지, 약 52개 | 손이 보이는 주인공 |
+| 보통 `knuckles` | 손가락마다 1개, 약 32개 | 일반 게임 캐릭터 |
+| 간단 `body` | 손가락 없이, 약 22개 | 모바일 · 멀리 있는 캐릭터 |
+
+손가락이 뭉친 캐릭터는 처음부터 뼈가 더 적다. Claude 에게는 "손가락 뼈 없애줘"처럼 말하면 된다 (`model3d_continue` 의 `rig_detail`).
+
+**받는 파일 이름** — 만들 때 지은 이름으로 받는다: `이름.glb` · `이름_finished.glb` · `이름_rigged.glb` · `이름_walk.glb`(동작 이름)
+
+**플러그인에서 만들기** (VS Code · IntelliJ · Android Studio, 0.12.8 부터)
+
+- 채팅 입력창의 **🧊 3D** 버튼, 채팅 창 위쪽 아이콘, 명령 팔레트 `Yang Coding: 3D 모델 만들기`(JetBrains 는 Tools → Yang Coding): 그림·글로 만들기, 만든 모델에 리깅·동작 넣기, 진행 상태, 저장, 뷰어, 취소, Qwen4 켜기/끄기
+- 탐색기(프로젝트 창)에서 그림 파일 우클릭 → **이 그림으로 3D 모델 만들기**
+- 채팅에 그림을 첨부하고 `/3d 이름` 을 입력해도 된다.
+
+| 명령 | 하는 일 |
+|---|---|
+| `/3d 그림` | 파일을 골라 만들기 |
+| `/3d a small red dragon toy` | 글로 만들기 (영어가 더 정확) |
+| `/3d 동작 기수` · `/3d 물건 나무 상자` | 앞에 `물건` · `모델만` · `정리` · `리깅` · `동작` 을 붙여 종류와 끝낼 단계를 정함 |
+| `/3d 상태` · `/3d 취소` · `/3d 뷰어` | 진행 확인 · 중단 · 브라우저로 보기 |
+| `/3d 저장 [폴더]` | 결과 GLB 를 열린 프로젝트에 저장 (기본 `assets/models`, 있는 파일은 덮어쓰지 않음) |
+| `/model start` · `/model stop` | Qwen4 켜기 · 끄기. 원격 토큰으로 접속한 PC 에서는 쓸 수 없다 |
+
+3D 엔진은 `~/image-to-3dlab`(AssetFurnace, 위치는 `STUDIO_3D_DIR` 로 변경)의 FLUX.2 klein 4B(그림) · BiRefNet(배경 제거) · Pixal3D(3D·텍스처) · SkinTokens(리깅)이다. 로그는 `data/studio3d.log`.
 
 ## 5. 원격 PC에서 쓰기 (Tailscale 권장)
 
@@ -209,6 +271,8 @@ scripts/remote-setup.sh          # (선택) SSH · 정전 후 자동 재시작
 |---|---|
 | `GET /api/health` · `GET /api/client-config` | 상태 · 플러그인 설정값 |
 | `GET /api/engine/status` · `POST /api/engine/start|stop` · `GET /api/models` | 엔진 (모델은 하나) |
+| `GET /api/mode` · `POST /api/mode` | 모드 조회 · 전환 `{"mode":"coding|3d|off","force":false}` (로컬·본인만) |
+| `POST /api/model3d/images` · `/api/model3d/jobs*` | 3D 용 그림 올리기 · 작업 시작/상태/취소/결과 파일 |
 | `POST /api/llm/generate` | 생성 중계 (일반 · NDJSON 스트림) |
 | `POST /api/context` | 검색 결과 + 규칙 + 아키텍처 + 작업 기록 (`hits[].source/content/score`) |
 | `POST /api/ask` · `GET /api/ask/file` | 웹 코드 질문 (NDJSON 스트림) · 색인된 파일 원문 |

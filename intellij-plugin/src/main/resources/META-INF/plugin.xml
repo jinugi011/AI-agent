@@ -26,8 +26,14 @@
       <add-to-group group-id="EditorPopupMenu" anchor="last"/>
       <keyboard-shortcut keymap="$default" first-keystroke="meta shift L"/>
     </action>
+    <action id="LocalAgent.Model3DFromImage" class="com.localagent.Model3DFromImageAction"
+            text="이 그림으로 3D 모델 만들기 (Yang Coding)" description="그림 파일로 텍스처·리깅된 3D 모델 만들기">
+      <add-to-group group-id="ProjectViewPopupMenu" anchor="last"/>
+    </action>
     <group id="LocalAgent.ToolsMenu" text="Yang Coding" popup="true">
       <add-to-group group-id="ToolsMenu" anchor="last"/>
+      <action id="LocalAgent.Model3D" class="com.localagent.Model3DAction"
+              text="3D 모델 만들기" description="그림이나 글로 3D 모델 만들기 · 진행 상태 · 저장 · 뷰어 · Qwen4 켜기/끄기"/>
       <action id="LocalAgent.ConnectAgents" class="com.localagent.ConnectAgentsAction"
               text="외부 AI 연결 (Claude · Codex · Antigravity)" description="Claude Code · Codex · Antigravity 에 Yang Coding 을 MCP 서브 에이전트로 등록"/>
       <action id="LocalAgent.DisconnectAgents" class="com.localagent.DisconnectAgentsAction"

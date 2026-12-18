@@ -101,6 +101,7 @@ class SwingChatView(private val send: (String) -> Unit) {
             add(JPanel(FlowLayout(FlowLayout.RIGHT, 4, 2)).apply {
                 add(JButton("하네스·방향성").apply { toolTipText = "현재 적용 중인 하네스 · 코딩 방향성 · 규칙 확인"; addActionListener { msg("getDirection") } })
                 add(JButton("첨부").apply { toolTipText = "이미지 · PDF · MD 파일 첨부"; addActionListener { msg("pickFiles") } })
+                add(JButton("🧊 3D").apply { toolTipText = "그림이나 글로 3D 모델 만들기 · 진행 상태 · 저장 · 뷰어 · Qwen4 켜기/끄기"; addActionListener { msg("menu3d", "attachments" to pendingAtts.toList()) } })
                 add(JButton("새 대화").apply { addActionListener { msg("new") } })
                 add(stopBtn); add(sendBtn)
             }, BorderLayout.SOUTH)
@@ -159,6 +160,7 @@ class SwingChatView(private val send: (String) -> Unit) {
                 if (s("status") == "ready") pendingAtts += s("id")
                 add(html("📎 ${esc(s("name"))} <span style='color:gray'>${esc(label)}</span>"))
             }
+            "attachments-used" -> pendingAtts.clear()
             "assistant-start" -> {
                 val pane = html("<i style='color:gray'>생각 중…</i>")
                 assistants[s("id")] = pane to StringBuilder()
