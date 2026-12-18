@@ -106,6 +106,8 @@ struct Job {
     started: f64,
     ended: Option<f64>,
     cancel: bool,
+    /// 멈춘 뒤 지운다
+    remove: bool,
 }
 
 impl Job {
@@ -156,6 +158,7 @@ impl Job {
             started: v["started"].as_f64()?,
             ended: v["ended"].as_f64(),
             cancel: false,
+            remove: false,
         })
     }
 }
@@ -172,6 +175,61 @@ pub struct Studio {
     mode: StdMutex<Mode>,
     progress: StdMutex<String>,
     jobs: StdMutex<Vec<Job>>,
+}
+
+/// output/ 안의 파일이 속한 실행 폴더 (그림을 올린 것은 파일 하나). 공용 폴더 자체는 돌려주지 않는다
+fn run_folder(rel: &Path) -> Option<PathBuf> {
+    let parts: Vec<_> = rel.components().collect();
+    let depth = match parts.first()?.as_os_str().to_str()? {
+        "images" if parts.get(1).is_some_and(|p| p.as_os_str() == "uploads") => 3,
+        "images" | "finish" | "animate" => 2,
+        _ => 1,
+    };
+    (parts.len() > depth || (depth == 3 && parts.len() == 3)).then(|| parts[..depth].iter().collect())
+}
+
+/// 이 작업만 쓰는 것 (output/ 기준 상대 경로). 다른 작업과 나눠 쓰는 폴더에서는 이 작업만의 결과 파일 하나만 고른다
+fn own_files(root: &Path, job: &Job, others: &[PathBuf]) -> Vec<PathBuf> {
+    let rel = |p: &Path| p.strip_prefix(root).ok().filter(|r| r.components().all(|c| matches!(c, std::path::Component::Normal(_)))).map(Path::to_path_buf);
+    let kept: Vec<PathBuf> = others.iter().filter_map(|p| rel(p)).collect();
+    let shared = |dir: &Path| kept.iter().any(|k| k.starts_with(dir));
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut add = |p: PathBuf| {
+        if root.join(&p).exists() && !out.contains(&p) {
+            out.push(p);
+        }
+    };
+    for file in job.files.values().filter_map(Value::as_str).filter_map(|f| rel(Path::new(f))) {
+        match run_folder(&file) {
+            Some(dir) if !shared(&dir) => add(dir),
+            Some(_) if !kept.contains(&file) => add(file),
+            _ => {}
+        }
+    }
+    // 멈춘 단계가 남긴 폴더: 같은 그림 이름으로 이 작업이 도는 동안 생긴 것 (작업은 한 번에 하나만 돈다)
+    let stem = job.files.get("picture").and_then(Value::as_str).and_then(|p| Path::new(p).file_stem()).and_then(|s| s.to_str());
+    if let Some(stem) = stem {
+        for base in ["", "finish"] {
+            for e in std::fs::read_dir(root.join(base)).into_iter().flatten().flatten() {
+                let made = e.metadata().and_then(|m| m.created()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0.0, |d| d.as_secs_f64());
+                let dir = Path::new(base).join(e.file_name());
+                let mine = e.file_name().to_str().is_some_and(|n| n.starts_with(&format!("{stem}__")));
+                if mine && made >= job.started - 1.0 && made <= job.ended.unwrap_or_else(now_secs) + 1.0 && !shared(&dir) {
+                    add(dir);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// 오래된 휴지통 비우기
+fn purge(trash: &Path, keep: Duration) {
+    for e in std::fs::read_dir(trash).into_iter().flatten().flatten() {
+        if e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|a| a > keep)) {
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
 }
 
 const BONES_PY: &str = include_str!("rig_bones.py");
@@ -731,9 +789,12 @@ impl Studio {
             "" => "model".to_string(),
             n => take(n, 60),
         };
+        // 이어 만드는 동안 원본 작업을 지워도 쓰는 파일이 남도록 처음부터 적어 둔다
+        let output = std::fs::canonicalize(self.dir.join("output")).unwrap_or_default();
+        let base: Map<String, Value> = made.iter().filter_map(|(k, v)| Some((k.clone(), json!(output.join(v.as_str()?))))).collect();
         let job = Job {
             id: random_hex(), title, kind: kind_of(&req.kind), source: take(&req.source, 60), steps, status: "preparing", message: "준비 중".into(), error: String::new(), chain: String::new(),
-            run: Value::Null, files: Map::new(), rig_detail, slim: Map::new(), preview: None, started: now_secs(), ended: None, cancel: false,
+            run: Value::Null, files: base, rig_detail, slim: Map::new(), preview: None, started: now_secs(), ended: None, cancel: false, remove: false,
         };
         let (id, out) = (job.id.clone(), job.public());
         {
@@ -761,6 +822,12 @@ impl Studio {
                     Err(e) => (j.status, j.error) = ("error", e.clone()),
                 }
             });
+            if me.jobs.lock().unwrap().iter().any(|j| j.id == id && j.remove) {
+                if let Err(e) = me.erase(&id) {
+                    tracing::warn!("[3D] 지우기 실패: {e}");
+                    me.edit(&id, |j| (j.remove, j.error) = (false, format!("지우지 못했습니다: {e}")));
+                }
+            }
             me.save_jobs();
             tracing::info!("[3D] {id} {}", r.as_ref().err().map(String::as_str).unwrap_or("완료"));
         });
@@ -801,13 +868,20 @@ impl Studio {
         let (mut misses, mut told) = (0, false);
         let run = loop {
             if self.cancelled(id) && !told {
-                told = self.post(&format!("api/chains/{chain}/cancel")).await.is_ok();
+                match self.post(&format!("api/chains/{chain}/cancel")).await {
+                    Ok(_) => told = true,
+                    Err(e) => tracing::warn!("[3D] 멈추기 요청 실패 (다시 시도): {e}"),
+                }
             }
             match self.get(&format!("api/chains/{chain}"), 20).await {
                 Ok(v) => {
                     misses = 0;
                     self.edit(id, |j| {
-                        j.message = v["message"].as_str().unwrap_or("").to_string();
+                        j.message = match (j.remove, j.cancel) {
+                            (true, _) => "멈추고 지우는 중".into(),
+                            (_, true) => "멈추는 중".into(),
+                            _ => v["message"].as_str().unwrap_or("").to_string(),
+                        };
                         j.run = v.clone();
                     });
                     self.collect(id, &v);
@@ -870,7 +944,7 @@ impl Studio {
     }
 
     async fn post(&self, path: &str) -> Result<Value, String> {
-        let r = self.http.post(self.url(path)).timeout(Duration::from_secs(30)).send().await.map_err(|e| e.to_string())?;
+        let r = self.http.post(self.url(path)).header("x-assetfurnace-client", "agent").timeout(Duration::from_secs(30)).send().await.map_err(|e| e.to_string())?;
         Self::answer(r).await
     }
 
@@ -935,6 +1009,54 @@ impl Studio {
             return Err("this 3D job is not running".into());
         }
         Ok(self.job(id).unwrap_or(Value::Null))
+    }
+
+    /// 작업과 그 파일을 지운다. 진행 중이면 먼저 멈추고, 멈추는 대로 지운다
+    pub fn delete(&self, id: &str) -> Result<Value, String> {
+        let mut active = None;
+        self.edit(id, |j| {
+            active = Some(j.active());
+            if j.active() {
+                (j.cancel, j.remove) = (true, true);
+                j.message = "멈추고 지우는 중".into();
+            }
+        });
+        match active {
+            None => Err("no such 3D job".into()),
+            Some(true) => Ok(json!({"deleted": false, "stopping": true})),
+            Some(false) => {
+                let n = self.erase(id)?;
+                self.save_jobs();
+                Ok(json!({"deleted": true, "moved": n}))
+            }
+        }
+    }
+
+    /// 이 작업만 쓰는 파일을 휴지통(data/model3d/trash, 7일 보관)으로 옮기고 목록에서 뺀다
+    fn erase(&self, id: &str) -> Result<usize, String> {
+        let (job, others) = {
+            let g = self.jobs.lock().unwrap();
+            let job = g.iter().find(|j| j.id == id).cloned().ok_or("no such 3D job")?;
+            let others: Vec<PathBuf> = g.iter().filter(|j| j.id != id).flat_map(|j| j.files.values().filter_map(|v| v.as_str().map(PathBuf::from))).collect();
+            (job, others)
+        };
+        let trash = self.state_dir.join("model3d/trash");
+        purge(&trash, Duration::from_secs(7 * 24 * 3600));
+        let mut moved = 0;
+        if let Ok(root) = std::fs::canonicalize(self.dir.join("output")) {
+            let here = trash.join(format!("{}_{}_{}", now_str().replace(':', ""), safe_file(&job.title), &id[..8.min(id.len())]));
+            for rel in own_files(&root, &job, &others) {
+                let to = here.join(&rel);
+                std::fs::create_dir_all(to.parent().unwrap_or(&here)).and_then(|_| std::fs::rename(root.join(&rel), &to)).map_err(|e| format!("{}: {e}", rel.display()))?;
+                moved += 1;
+            }
+        }
+        let _ = std::fs::remove_dir_all(self.slim_dir(id));
+        if let Some(p) = &job.preview {
+            let _ = std::fs::remove_file(p);
+        }
+        self.jobs.lock().unwrap().retain(|j| j.id != id);
+        Ok(moved)
     }
 
     async fn cancel_all(&self) {
@@ -1185,6 +1307,9 @@ pub fn router() -> Router<AppState> {
         )
         .route("/api/model3d/jobs/{id}/files/{name}", get(file))
         .route("/api/model3d/jobs/{id}/bones", post(bones))
+        .route("/api/model3d/jobs/{id}/delete", post(|State(s): State<AppState>, UrlPath(id): UrlPath<String>| async move {
+            s.studio.delete(&id).map(|v| Json(v).into_response()).unwrap_or_else(|e| bad(409, e))
+        }))
         .route(
             "/api/model3d/jobs/{id}/preview.png",
             get(|State(s): State<AppState>, UrlPath(id): UrlPath<String>| async move {
@@ -1230,6 +1355,33 @@ mod tests {
         assert!(p["downloads"]["rigged"].as_str().unwrap().ends_with("/files/rigged.glb?bones=body"));
         assert_eq!(j.files["rigged"], "/r.glb");
         assert!(bones_of("many").is_err());
+    }
+
+    #[test]
+    fn deleting_keeps_what_other_jobs_use() {
+        let base = std::env::temp_dir().join(format!("yang-erase-{}", std::process::id()));
+        let root = base.join("output");
+        let files = ["images/uploads/p__1.png", "p__1__pixal3d__2/m.glb", "finish/p__1__pixal3d__2__finish__3/f.glb", "animate/p__rig__4/r_rigged.glb", "animate/p__rig__4/r_walk.glb", "animate/p__rig__4/r_idle.glb", "p__1__pixal3d__9/run.log", "other__pixal3d__1/o.glb"];
+        for f in files {
+            std::fs::create_dir_all(root.join(f).parent().unwrap()).unwrap();
+            std::fs::write(root.join(f), "x").unwrap();
+        }
+        let root = std::fs::canonicalize(&root).unwrap();
+        let job = |id: &str, anim: &str| Job::restore(&json!({"id": id.repeat(32), "title": "t", "steps": [], "status": "done", "started": now_secs() - 60.0, "ended": now_secs() + 60.0,
+            "files": {"picture": root.join(files[0]), "model": root.join(files[1]), "finished": root.join(files[2]), "rigged": root.join(files[3]), "animated": root.join(anim)}})).unwrap();
+        let (a, b) = (job("a", files[4]), job("b", files[5]));
+        let used: Vec<PathBuf> = b.files.values().map(|v| PathBuf::from(v.as_str().unwrap())).collect();
+        // 나눠 쓰면 이 작업의 동작 파일과, 멈춘 단계가 남긴 폴더만
+        assert_eq!(own_files(&root, &a, &used), [PathBuf::from(files[4]), "p__1__pixal3d__9".into()]);
+        // 혼자 쓰면 전부. 남의 폴더는 건드리지 않는다
+        let mut all = own_files(&root, &a, &[]);
+        all.sort();
+        assert_eq!(all, ["animate/p__rig__4", "finish/p__1__pixal3d__2__finish__3", "images/uploads/p__1.png", "p__1__pixal3d__2", "p__1__pixal3d__9"].map(PathBuf::from));
+        assert_eq!((run_folder(Path::new("finish")), run_folder(Path::new("images/uploads"))), (None, None));
+        let mut out = a.clone();
+        out.files = json!({"model": "/etc/hosts", "rigged": root.join("../x/y.glb")}).as_object().unwrap().clone();
+        assert!(own_files(&root, &out, &[]).is_empty());
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

@@ -357,6 +357,7 @@ class ChatPanel(private val project: Project) : Disposable {
             }
             "send" -> handleInput(s("text"), m.getAsJsonArray("attachments")?.map { it.asString } ?: emptyList())
             "pickFiles" -> ApplicationManager.getApplication().invokeLater { pickFiles() }
+            "connectAgents" -> ApplicationManager.getApplication().invokeLater { connectAgents(project) }
             "menu3d" -> menu3d(m.getAsJsonArray("attachments")?.map { it.asString } ?: emptyList())
             "attachData" -> pooled { uploadAttachment(s("key"), s("name"), s("data")) }
             "attachUris" -> m.getAsJsonArray("uris")?.map { it.asString }?.let { uris ->
@@ -606,6 +607,7 @@ class ChatPanel(private val project: Project) : Disposable {
             add("만든 모델에 리깅 · 동작 넣기 · 뼈 개수 바꾸기…" to { more3d() })
             for ((label, word) in listOf("진행 상태" to "상태", "최근 결과를 프로젝트에 저장" to "저장", "모델 뷰어 열기 (브라우저)" to "뷰어", "진행 중인 작업 취소" to "취소"))
                 add(label to { command3d(word, emptyList()) })
+            add("Claude 등 외부 AI 연결 (MCP)…" to { ApplicationManager.getApplication().invokeLater { connectAgents(project) } })
             add((if (on) "Qwen4 끄기" else "Qwen4 켜기") to { notice(direct(ToolCall.Model(if (on) "stop" else "start", ""))) })
         }
         choose("3D 모델 (만들면 Qwen4 는 꺼집니다)", items) { it() }

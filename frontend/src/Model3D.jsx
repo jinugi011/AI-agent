@@ -127,7 +127,10 @@ export default function Model3D({ apiBase }) {
             onMore={(more) => act(async () => {
               const j = await call('/api/model3d/jobs', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ from_job: job.id, ...more }) });
               setPicked(j.id);
-            })} onCancel={() => act(() => call(`/api/model3d/jobs/${job.id}/cancel`, { method: 'POST' }))} />
+            })} onDelete={() => {
+              if (!window.confirm(active(job) ? `'${job.title}' 만들기를 멈추고 지울까요?` : `'${job.title}' 을(를) 지울까요?\n그림과 3D 파일도 함께 지웁니다. 다른 작업이 같이 쓰는 파일은 남깁니다.`)) return;
+              act(async () => { await call(`/api/model3d/jobs/${job.id}/delete`, { method: 'POST' }); if (!active(job)) setPicked(''); });
+            }} onCancel={() => act(() => call(`/api/model3d/jobs/${job.id}/cancel`, { method: 'POST' }))} />
           : <p className="aw-empty">{st ? '아직 만든 3D 모델이 없습니다.' : '불러오는 중…'}</p>}
         {jobs.length > 1 && (
           <ul className="aw-list" style={{ marginTop: 18 }}>
@@ -142,7 +145,7 @@ export default function Model3D({ apiBase }) {
   );
 }
 
-function Result({ job, apiBase, busy, onCancel, onMore, onBones }) {
+function Result({ job, apiBase, busy, onCancel, onDelete, onMore, onBones }) {
   const [step, setStep] = useState('');
   const [move, setMove] = useState('walk');
   const models = ['model', 'finished', 'rigged', 'animated'].filter((s) => job.downloads[s]);
@@ -173,7 +176,11 @@ function Result({ job, apiBase, busy, onCancel, onMore, onBones }) {
           </div>
         </>
       ) : job.downloads.picture && <img className="m3-picture" src={`${apiBase}${job.downloads.picture}`} alt="글로 만든 그림" />}
-      {active(job) && <button type="button" className="secondary aw-small" onClick={onCancel}>취소</button>}
+      {active(job) && (
+        <div className="m3-bar">
+          <button type="button" className="secondary aw-small" onClick={onCancel}>멈추기</button>
+          <button type="button" className="secondary aw-small m3-delete" onClick={onDelete}>멈추고 지우기</button>
+        </div>)}
       {!active(job) && job.downloads.rigged && job.rig_detail && (
         <div className="m3-bar"><label>리깅 정밀도 <select value={job.rig_detail} disabled={busy} onChange={(e) => onBones(e.target.value)}>{BONES.map(([id, label]) => <option key={id} value={id}>{label}</option>)}</select></label></div>)}
       {!active(job) && job.downloads.model && (
@@ -186,6 +193,7 @@ function Result({ job, apiBase, busy, onCancel, onMore, onBones }) {
               <button type="button" className="secondary aw-small" disabled={busy} onClick={() => onMore({ up_to: 'animated', move })}>동작 넣기</button>
             </>)}
         </div>)}
+      {!active(job) && <div className="m3-bar"><button type="button" className="secondary aw-small m3-delete" onClick={onDelete}>지우기</button></div>}
     </>
   );
 }

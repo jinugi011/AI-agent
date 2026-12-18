@@ -596,6 +596,13 @@
   attachBtn.after(btn3d);
   btn3d.addEventListener('click', () => vscode.postMessage({ type: 'menu3d', attachments: [...atts.values()].filter((a) => a.id).map((a) => a.id) }));
 
+  // 🔌 MCP: Claude · Codex · Antigravity 에 연결. Qwen4 가 꺼져 있어도 쓸 수 있으므로 늘 보인다
+  const btnMcp = document.createElement('button');
+  btnMcp.type = 'button'; btnMcp.id = 'connect-mcp'; btnMcp.className = 'secondary'; btnMcp.textContent = '🔌 MCP';
+  btnMcp.title = '외부 AI 연결 (Claude · Codex · Antigravity)';
+  btn3d.after(btnMcp);
+  btnMcp.addEventListener('click', () => vscode.postMessage({ type: 'connectAgents' }));
+
   const KIND = { image: '이미지', pdf: 'PDF', text: '문서' };
   function renderAttachments() {
     attBar.hidden = atts.size === 0;

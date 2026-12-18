@@ -207,7 +207,7 @@ button:disabled { opacity: 0.5; cursor: default; }
 .att.error { background: var(--vscode-inputValidation-errorBackground, #5a1d1d); }
 .att small { opacity: 0.8; }
 .att button.link { color: inherit; font-size: 11px; }
-#attach, #model3d { padding: 2px 8px; white-space: nowrap; }
+#attach, #model3d, #connect-mcp { padding: 2px 8px; white-space: nowrap; }
 .att-tags { margin-top: 4px; display: flex; flex-wrap: wrap; gap: 4px; }
 .att-tag { font-size: 11px; opacity: 0.8; }
 .spin {

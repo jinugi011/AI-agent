@@ -1250,3 +1250,4 @@ a.ra-btn.disabled { opacity: .45; }
 @media (max-width: 800px) { .m3-page { grid-template-columns: minmax(0, 1fr); } .m3-viewer.tall .m3-view { height: 60vh; } }
 .status-dot.off { background: #8a93a6; box-shadow: none; }
 .engine-toggle { width: 100%; margin: 0 0 14px; padding: 10px; }
+button.m3-delete { color: #ff9d9d; border-color: rgba(255, 120, 120, 0.45); }

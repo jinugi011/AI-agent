@@ -233,6 +233,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         return this.handleInput(String(m.text ?? ''), undefined, Array.isArray(m.attachments) ? m.attachments.map(String) : []);
       case 'pickFiles':
         return this.pickFiles();
+      case 'connectAgents':
+        return void vscode.commands.executeCommand('localAgent.connectAgents');
       case 'menu3d':
         return this.menu3d(Array.isArray(m.attachments) ? m.attachments.map(String) : []);
       case 'attachData':
@@ -708,6 +710,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         item('status', '$(pulse) 진행 상태'), item('save', '$(save) 최근 결과를 프로젝트에 저장', 'assets/models'),
         item('viewer', '$(eye) 모델 뷰어 열기', '브라우저'), item('cancel', '$(circle-slash) 진행 중인 작업 취소'),
         line,
+        item('mcp', '$(plug) Claude 등 외부 AI 연결 (MCP)', 'Claude 에게 3D 작업을 시킬 수 있습니다'),
         st?.online ? item('stop', '$(debug-stop) Qwen4 끄기') : item('start', '$(play) Qwen4 켜기', st?.mode === '3d' ? '3D 작업 중에는 켤 수 없습니다' : ''),
       ], { title: 'Yang Coding: 3D 모델', placeHolder: '할 일을 고르세요 (3D 를 만들면 Qwen4 는 꺼집니다)' });
       switch (picked?.id) {
@@ -719,6 +722,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         case 'save': return this.command3d('저장', []);
         case 'viewer': return this.command3d('뷰어', []);
         case 'cancel': return this.command3d('취소', []);
+        case 'mcp': return void vscode.commands.executeCommand('localAgent.connectAgents');
         case 'start': case 'stop': return this.runDirect({ kind: 'model', action: picked.id, arg: '' });
       }
     };

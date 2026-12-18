@@ -243,35 +243,37 @@ class ConnectAgentsAction : AnAction("외부 AI 연결 (Claude · Codex · Antig
     com.intellij.icons.AllIcons.Nodes.Plugin), DumbAware {
     override fun getActionUpdateThread() = ActionUpdateThread.BGT
 
-    override fun actionPerformed(e: AnActionEvent) {
-        val project = e.project
-        val t = Clients.mcpTarget()
-        if (!t.url.startsWith("http")) {
-            Messages.showErrorDialog(project, "서버 주소가 없습니다. 먼저 로컬 모드로 쓰거나 원격 서버 주소·토큰을 설정하세요.", "Yang Coding")
-            return
-        }
-        val boxes = McpConfig.Client.entries.associateWith { box(it, McpConfig.isInstalled(it)) }
-        val dlg = PickClientsDialog(project, "Yang Coding을 서브 에이전트로 연결",
-            "<html>연결할 AI를 고르세요 (이미 연결된 것은 새 주소·토큰으로 갱신)<br><code>${t.url}</code>${if (t.token.isNotEmpty()) " (토큰 포함)" else ""}<br><br></html>", boxes)
-        if (!dlg.showAndGet()) return
-        val picked = dlg.chosen().ifEmpty { return }
-        ProgressManager.getInstance().run(object : Task.Backgroundable(project, "외부 AI 연결 중", false) {
-            override fun run(indicator: ProgressIndicator) {
-                val done = mutableListOf<String>(); val failed = mutableListOf<String>()
-                val stdio = if (McpConfig.Client.CLAUDE_DESKTOP !in picked || Clients.remote) "" else
-                    runCatching { Clients.get("/api/engine/status", 5).get("server_binary")?.takeIf { it.isJsonPrimitive }?.asString }.getOrNull().orEmpty()
-                for (c in picked) runCatching { done += "${c.label}: ${McpConfig.connect(c, t.copy(stdio = stdio))}" }.onFailure { failed += "${c.label}: ${it.message}" }
-                com.intellij.openapi.application.ApplicationManager.getApplication().invokeLater {
-                    if (failed.isNotEmpty()) Messages.showErrorDialog(project, failed.joinToString("\n"), "연결 실패")
-                    if (done.isEmpty()) return@invokeLater
-                    val r = Messages.showDialog(project,
-                        "연결했습니다.\n${done.joinToString("\n")}\n\n각 AI의 새 세션(또는 재시작)부터 yang 도구가 보입니다.\n이 창을 열어 두면 ide_task 작업을 받아 실행합니다.",
-                        "Yang Coding", arrayOf("사용 예시 복사", "닫기"), 0, Messages.getInformationIcon())
-                    if (r == 0) CopyPasteManager.getInstance().setContents(StringSelection(McpConfig.usagePrompt(project?.basePath?.let { Path.of(it).fileName.toString() } ?: "<project>")))
-                }
-            }
-        })
+    override fun actionPerformed(e: AnActionEvent) = connectAgents(e.project)
+}
+
+/** 연결할 AI 를 고르게 하고 등록한다 (화면 스레드에서 호출) */
+fun connectAgents(project: com.intellij.openapi.project.Project?) {
+    val t = Clients.mcpTarget()
+    if (!t.url.startsWith("http")) {
+        Messages.showErrorDialog(project, "서버 주소가 없습니다. 먼저 로컬 모드로 쓰거나 원격 서버 주소·토큰을 설정하세요.", "Yang Coding")
+        return
     }
+    val boxes = McpConfig.Client.entries.associateWith { box(it, McpConfig.isInstalled(it)) }
+    val dlg = PickClientsDialog(project, "Yang Coding을 서브 에이전트로 연결",
+        "<html>연결할 AI를 고르세요 (이미 연결된 것은 새 주소·토큰으로 갱신)<br><code>${t.url}</code>${if (t.token.isNotEmpty()) " (토큰 포함)" else ""}<br><br></html>", boxes)
+    if (!dlg.showAndGet()) return
+    val picked = dlg.chosen().ifEmpty { return }
+    ProgressManager.getInstance().run(object : Task.Backgroundable(project, "외부 AI 연결 중", false) {
+        override fun run(indicator: ProgressIndicator) {
+            val done = mutableListOf<String>(); val failed = mutableListOf<String>()
+            val stdio = if (McpConfig.Client.CLAUDE_DESKTOP !in picked || Clients.remote) "" else
+                runCatching { Clients.get("/api/engine/status", 5).get("server_binary")?.takeIf { it.isJsonPrimitive }?.asString }.getOrNull().orEmpty()
+            for (c in picked) runCatching { done += "${c.label}: ${McpConfig.connect(c, t.copy(stdio = stdio))}" }.onFailure { failed += "${c.label}: ${it.message}" }
+            com.intellij.openapi.application.ApplicationManager.getApplication().invokeLater {
+                if (failed.isNotEmpty()) Messages.showErrorDialog(project, failed.joinToString("\n"), "연결 실패")
+                if (done.isEmpty()) return@invokeLater
+                val r = Messages.showDialog(project,
+                    "연결했습니다.\n${done.joinToString("\n")}\n\n각 AI의 새 세션(또는 재시작)부터 yang 도구가 보입니다.\n이 창을 열어 두면 ide_task 작업을 받아 실행합니다.",
+                    "Yang Coding", arrayOf("사용 예시 복사", "닫기"), 0, Messages.getInformationIcon())
+                if (r == 0) CopyPasteManager.getInstance().setContents(StringSelection(McpConfig.usagePrompt(project?.basePath?.let { Path.of(it).fileName.toString() } ?: "<project>")))
+            }
+        }
+    })
 }
 
 /** 메뉴: 외부 AI 연결 해제 */
