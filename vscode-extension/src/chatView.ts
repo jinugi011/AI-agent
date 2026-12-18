@@ -2,7 +2,7 @@
 import { ApprovalKind } from './agentWorkflow';
 import * as path from 'path';
 import * as vscode from 'vscode';
-import { BONES, Cmd3D, active3d, describe3d, HELP_3D, Job3D, lastStep, more3d, MOVES, parse3d, safeName, starter3d } from './model3d';
+import { BONES, DETAIL, TEXTURE, Cmd3D, active3d, describe3d, HELP_3D, Job3D, lastStep, more3d, MOVES, parse3d, safeName, starter3d } from './model3d';
 import { AgentEvent, AgentLog, AgentSession, Attachment, EditorContext } from './agent';
 import { backend, engine, isRemote, lastBackendError, serverUrl, getDefaultServer, refreshServerTimeouts, timeouts } from './clients';
 import { analyzeProject, ensureRemoteIndex, remoteProjectName } from './remoteIndex';
@@ -705,7 +705,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         ...(attached ? [item('attached', '$(file-media) 첨부한 그림으로 만들기', attached.name)] : []),
         item('pick', '$(folder-opened) 그림 파일로 만들기', 'PNG · JPG · WebP'),
         item('text', '$(edit) 글로 만들기', '설명을 적으면 그림부터 그립니다'),
-        item('more', '$(person) 만든 모델에 리깅 · 동작 넣기 · 뼈 개수 바꾸기', '웹이나 Claude 가 만든 것도 가능'),
+        item('more', '$(person) 만든 모델에 리깅 · 동작 넣기 · 정밀도 바꾸기', '웹이나 Claude 가 만든 것도 가능'),
         line,
         item('status', '$(pulse) 진행 상태'), item('save', '$(save) 최근 결과를 프로젝트에 저장', 'assets/models'),
         item('viewer', '$(eye) 모델 뷰어 열기', '브라우저'), item('cancel', '$(circle-slash) 진행 중인 작업 취소'),
@@ -748,13 +748,22 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     ];
     const upTo = await vscode.window.showQuickPick(kind.id === 'prop' ? steps.slice(2) : steps, { title, placeHolder: '어디까지 만들까요?' });
     if (!upTo) return;
+    const fine = upTo.id === 'model' ? {} : await this.askDetail(title, kind.id === 'character');
+    if (!fine) return;
     const bones = upTo.id === 'rigged' || upTo.id === 'animated' ? await this.askBones(title) : '';
     if (bones === undefined) return;
     const text = await vscode.window.showInputBox(image
       ? { title, prompt: '모델 이름', value: image.name.replace(/\.[^.]+$/, '') }
       : { title, prompt: '무엇을 만들까요? (영어로 쓰면 더 정확합니다)', placeHolder: 'a stylised knight, silver armour, soft 3D render', validateInput: (v) => (v.trim() ? undefined : '설명을 적으세요') });
     if (text === undefined) return;
-    await this.make3d({ action: 'make', kind: kind.id, upTo: upTo.id, text: text.trim(), bones }, image);
+    await this.make3d({ action: 'make', kind: kind.id, upTo: upTo.id, text: text.trim(), bones, ...fine }, image);
+  }
+
+  private async askDetail(title: string, character: boolean): Promise<{ detail: string; texture: number } | undefined> {
+    const detail = await vscode.window.showQuickPick(DETAIL.filter((d) => character || d[0] !== 'hero').map(([id, label, description]) => ({ label, description, id })), { title, placeHolder: '정밀도' });
+    if (!detail) return undefined;
+    const texture = await vscode.window.showQuickPick(TEXTURE.map(([id, description]) => ({ label: `텍스처 ${id}`, description, id })), { title, placeHolder: '텍스처 크기' });
+    return texture && { detail: detail.id, texture: texture.id };
   }
 
   private async askBones(title: string) {
@@ -767,7 +776,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     const body = image
       ? { image_base64: image.data, name: c.text || image.name.replace(/\.[^.]+$/, '') }
       : { prompt: c.text };
-    const j = await backend.post<Job3D>('/api/model3d/jobs', { ...body, kind: c.kind, up_to: c.upTo, rig_detail: c.bones ?? '', source: 'ide' }, 120_000);
+    const j = await backend.post<Job3D>('/api/model3d/jobs', { ...body, kind: c.kind, up_to: c.upTo, rig_detail: c.bones ?? '', detail: c.detail ?? '', ...(c.texture ? { texture_size: c.texture } : {}), source: 'ide' }, 120_000);
     this.spareImage = undefined;
     this.post({ type: 'attachments-used' });
     say(`${describe3d(j)}\nQwen4 는 꺼집니다. \`/3d 상태\` · \`/3d 취소\``);
@@ -813,6 +822,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     if (!row) return;
     const todo = await vscode.window.showQuickPick(more3d(row.j).map(([label, id]) => ({ label, id })), { title: row.label });
     if (!todo) return;
+    if (todo.id === 'refine') {
+      const fine = await this.askDetail(row.label, row.j.kind !== 'prop');
+      if (!fine) return;
+      const j = await backend.post<Job3D>('/api/model3d/jobs', { from_job: row.j.id, detail: fine.detail, texture_size: fine.texture, source: 'ide' });
+      this.post({ type: 'notice', level: 'info', text: describe3d(j) });
+      return this.follow3d(j);
+    }
     if (todo.id === 'bones') {
       const rig_detail = await this.askBones(row.label);
       if (!rig_detail) return;

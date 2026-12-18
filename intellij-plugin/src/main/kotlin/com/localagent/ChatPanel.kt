@@ -604,7 +604,7 @@ class ChatPanel(private val project: Project) : Disposable {
             if (attached != null) add("첨부한 그림으로 만들기 — ${attached.name}" to { ask3d(attached) })
             add("그림 파일로 만들기…" to { pickImage3d { ask3d(it) } })
             add("글로 만들기…" to { ask3d(null) })
-            add("만든 모델에 리깅 · 동작 넣기 · 뼈 개수 바꾸기…" to { more3d() })
+            add("만든 모델에 리깅 · 동작 넣기 · 정밀도 바꾸기…" to { more3d() })
             for ((label, word) in listOf("진행 상태" to "상태", "최근 결과를 프로젝트에 저장" to "저장", "모델 뷰어 열기 (브라우저)" to "뷰어", "진행 중인 작업 취소" to "취소"))
                 add(label to { command3d(word, emptyList()) })
             add("Claude 등 외부 AI 연결 (MCP)…" to { ApplicationManager.getApplication().invokeLater { connectAgents(project) } })
@@ -616,7 +616,7 @@ class ChatPanel(private val project: Project) : Disposable {
     private fun make3d(c: Model3D.Cmd, image: RawImage?) {
         if (image == null && c.text.isEmpty()) return notice(Model3D.HELP)
         val body = if (image != null) mapOf("image_base64" to image.data, "name" to c.text.ifEmpty { image.name.substringBeforeLast('.') }) else mapOf("prompt" to c.text)
-        val j = Clients.post("/api/model3d/jobs", body + mapOf("kind" to c.kind, "up_to" to c.upTo, "rig_detail" to c.bones, "source" to "ide"), 120)
+        val j = Clients.post("/api/model3d/jobs", body + mapOf("kind" to c.kind, "up_to" to c.upTo, "rig_detail" to c.bones, "detail" to c.detail, "source" to "ide") + (if (c.texture > 0) mapOf("texture_size" to c.texture) else emptyMap()), 120)
         spareImage = null
         post(mapOf("type" to "attachments-used"))
         notice(Model3D.describe(j) + "\nQwen4 는 꺼집니다. `/3d 상태` · `/3d 취소`")
@@ -674,7 +674,12 @@ class ChatPanel(private val project: Project) : Disposable {
         }
         choose("이어서 작업할 모델", jobs.map { "${Model3D.title(it)}   ${Model3D.describe(it).lines()[1]}" to it }) { job ->
             choose(Model3D.title(job), Model3D.more(job)) { upTo ->
-                if (upTo == "bones") choose("${Model3D.title(job)} — 리깅 정밀도", Model3D.BONES.map { (id, label) -> label to id }) {
+                if (upTo == "refine") choose("${Model3D.title(job)} — 정밀도", Model3D.details(Model3D.character(job)).map { (id, label) -> label to id }) { detail ->
+                    choose("${Model3D.title(job)} — 텍스처", Model3D.TEXTURE.map { (size, label) -> label to size }) { size ->
+                        val j = Clients.post("/api/model3d/jobs", mapOf("from_job" to Model3D.id(job), "detail" to detail, "texture_size" to size, "source" to "ide"))
+                        notice(Model3D.describe(j)); follow3d(j)
+                    }
+                } else if (upTo == "bones") choose("${Model3D.title(job)} — 리깅 정밀도", Model3D.BONES.map { (id, label) -> label to id }) {
                     Clients.post("/api/model3d/jobs/${Model3D.id(job)}/bones", mapOf("rig_detail" to it))
                     notice("🧊 **${Model3D.title(job)}** 리깅 정밀도를 바꿨습니다: ${Model3D.BONES.first { b -> b.first == it }.second}")
                 } else if (upTo == "animated") choose("${Model3D.title(job)} — 동작", Model3D.MOVES.map { (id, label) -> "$label ($id)" to id }) { start(job, upTo, it) }

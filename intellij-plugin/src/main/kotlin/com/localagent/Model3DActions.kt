@@ -44,6 +44,8 @@ class Model3DFromImageAction : AnAction(), DumbAware {
 class Make3DDialog(project: Project, private val imageName: String?) : DialogWrapper(project) {
     private val kind = ComboBox(arrayOf("사람형 캐릭터", "물건 · 동물 (리깅 없음)"))
     private val upTo = ComboBox<String>()
+    private val detail = ComboBox<String>()
+    private val texture = ComboBox(Model3D.TEXTURE.map { it.second }.toTypedArray())
     private val bones = ComboBox(Model3D.BONES.map { it.second }.toTypedArray())
     private val name = JBTextField(imageName?.substringBeforeLast('.') ?: "", 30)
     private val prompt = JBTextArea(4, 40).apply { lineWrap = true; wrapStyleWord = true; emptyText.text = "a stylised knight, silver armour, soft 3D render" }
@@ -53,7 +55,7 @@ class Make3DDialog(project: Project, private val imageName: String?) : DialogWra
         title = if (imageName != null) "3D 만들기 — $imageName" else "3D 만들기 — 글로"
         setOKButtonText("만들기")
         kind.addActionListener { fill() }
-        upTo.addActionListener { bones.isEnabled = rigs() }
+        upTo.addActionListener { bones.isEnabled = rigs(); val fine = steps[upTo.selectedItem] != "model"; detail.isEnabled = fine; texture.isEnabled = fine }
         fill()
         init()
     }
@@ -63,12 +65,16 @@ class Make3DDialog(project: Project, private val imageName: String?) : DialogWra
     private fun fill() {
         upTo.removeAllItems()
         steps.keys.drop(if (kind.selectedIndex == 1) 2 else 0).forEach(upTo::addItem)
+        detail.removeAllItems()
+        Model3D.details(kind.selectedIndex == 0).forEach { detail.addItem(it.second) }
     }
 
     override fun createCenterPanel(): JComponent = FormBuilder.createFormBuilder()
         .also { if (imageName == null) it.addLabeledComponent("무엇을 만들까요? (영어로 쓰면 더 정확합니다)", JBScrollPane(prompt), true) else it.addLabeledComponent("이름", name) }
         .addLabeledComponent("종류", kind)
         .addLabeledComponent("어디까지", upTo)
+        .addLabeledComponent("정밀도", detail)
+        .addLabeledComponent("텍스처", texture)
         .addLabeledComponent("리깅 정밀도", bones)
         .addTooltip("3D 를 만들면 코딩 모델(Qwen4)은 꺼집니다")
         .panel
@@ -77,5 +83,6 @@ class Make3DDialog(project: Project, private val imageName: String?) : DialogWra
     override fun doValidate(): ValidationInfo? = if (imageName == null && prompt.text.isBlank()) ValidationInfo("설명을 적으세요", prompt) else null
 
     fun command() = Model3D.Cmd("make", if (kind.selectedIndex == 1) "prop" else "character", steps[upTo.selectedItem] ?: "",
-        (if (imageName == null) prompt.text else name.text).trim(), if (rigs()) Model3D.BONES[bones.selectedIndex].first else "")
+        (if (imageName == null) prompt.text else name.text).trim(), if (rigs()) Model3D.BONES[bones.selectedIndex].first else "",
+        if (detail.isEnabled) Model3D.details(kind.selectedIndex == 0)[detail.selectedIndex].first else "", if (texture.isEnabled) Model3D.TEXTURE[texture.selectedIndex].first else 0)
 }

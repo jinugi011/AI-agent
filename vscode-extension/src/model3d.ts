@@ -1,6 +1,6 @@
 /** /3d 명령: 그림이나 글로 3D 모델 만들기 (서버의 /api/model3d). vscode 를 쓰지 않는 부분만 둔다. IntelliJ 는 Model3D.kt */
 
-export interface Cmd3D { action: 'make' | 'pick' | 'status' | 'cancel' | 'viewer' | 'save'; kind: 'character' | 'prop'; upTo: string; text: string; bones?: string }
+export interface Cmd3D { action: 'make' | 'pick' | 'status' | 'cancel' | 'viewer' | 'save'; kind: 'character' | 'prop'; upTo: string; text: string; bones?: string; detail?: string; texture?: number }
 export interface Job3D {
   id: string; title: string; steps: string[]; status: 'preparing' | 'running' | 'done' | 'error' | 'cancelled';
   message: string; error: string; current?: string | null; percent?: number | null; downloads: Record<string, string>; elapsed: number; note?: string | null; kind?: string; source?: string; rig_detail?: string;
@@ -43,12 +43,17 @@ export const MOVES: [string, string][] = [['idle', '대기'], ['walk', '걷기']
 /** 리깅 정밀도: [값, 표시, 설명] */
 export const BONES: [string, string, string][] = [['full', '정밀', '손가락 마디까지 · 뼈 약 52개'], ['knuckles', '보통', '손가락마다 1개 · 뼈 약 32개'], ['body', '간단', '손가락 없이 · 뼈 약 22개']];
 
+/** 정밀도: [값, 표시, 설명]. hero 는 사람형만 */
+export const DETAIL: [string, string, string][] = [['game', '게임용', '2만 면 · 기본'], ['light', '가볍게', '1만 면'], ['more', '정밀하게', '4만 면'], ['high', '고정밀', '5만 면 + 표면 다듬기'], ['hero', '얼굴 정밀', '얼굴을 확대해 따로 만들어 붙임 · 오래 걸림']];
+export const TEXTURE: [number, string][] = [[2048, '기본'], [4096, '선명하게 · 파일이 커짐'], [1024, '가볍게']];
+
 /** 이어서 할 수 있는 일: [표시, up_to] */
 export function more3d(j: Job3D): [string, string][] {
   const d = j.downloads, out: [string, string][] = [];
   if (active3d(j) || !d.model) return out;
   if (j.kind !== 'prop') out.push([d.animated ? '다른 동작 넣기' : '동작 넣기', 'animated']);
   if (j.kind !== 'prop' && !d.rigged) out.push(['리깅하기', 'rigged']);
+  if (j.rig_detail) out.push(['정밀도를 바꿔 다시 정리 (고정밀 · 얼굴 정밀 · 텍스처)', 'refine']);
   if (d.rigged && j.rig_detail) out.push(['리깅 정밀도 바꾸기 (뼈 개수)', 'bones']);
   if (!d.finished && !d.rigged) out.push(['정리하기 (게임용으로 면 줄이기)', 'finished']);
   return out;

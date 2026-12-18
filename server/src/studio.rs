@@ -78,6 +78,8 @@ pub struct JobReq {
     pub motion: String,
     #[serde(default)]
     pub detail: String,
+    /// 정리한 모델의 텍스처 크기 (기본 2048)
+    pub texture_size: Option<u32>,
     #[serde(default)]
     pub bone_names: String,
     /// 손가락 뼈: full(마디까지) · knuckles(손가락마다 하나) · body(손가락 없이)
@@ -188,6 +190,14 @@ fn run_folder(rel: &Path) -> Option<PathBuf> {
     (parts.len() > depth || (depth == 3 && parts.len() == 3)).then(|| parts[..depth].iter().collect())
 }
 
+/// 모델 하나를 지울 때 옮길 것: 그 실행 폴더에 다른 모델이 없으면 폴더째, 있으면(리깅 + 동작들) 파일만
+fn model_unit(root: &Path, rel: &Path) -> PathBuf {
+    match run_folder(rel) {
+        Some(dir) if !list_models(&root.join(&dir)).iter().any(|m| Some(dir.join(m["path"].as_str().unwrap_or(""))) != Some(rel.to_path_buf())) => dir,
+        _ => rel.to_path_buf(),
+    }
+}
+
 /// 이 작업만 쓰는 것 (output/ 기준 상대 경로). 다른 작업과 나눠 쓰는 폴더에서는 이 작업만의 결과 파일 하나만 고른다
 fn own_files(root: &Path, job: &Job, others: &[PathBuf]) -> Vec<PathBuf> {
     let rel = |p: &Path| p.strip_prefix(root).ok().filter(|r| r.components().all(|c| matches!(c, std::path::Component::Normal(_)))).map(Path::to_path_buf);
@@ -232,6 +242,7 @@ fn purge(trash: &Path, keep: Duration) {
     }
 }
 
+const TRASH_KEEP: Duration = Duration::from_secs(7 * 24 * 3600);
 const BONES_PY: &str = include_str!("rig_bones.py");
 
 fn bones_of(s: &str) -> Result<&'static str, String> {
@@ -268,6 +279,41 @@ fn plan_more(kind: &str, have: &[&str], up_to: &str, motion: &str) -> Result<Vec
     Ok(steps[from..].to_vec())
 }
 
+/// 정리(면 수 · 텍스처)를 다시 골랐을 때: 정리부터, 이미 있던 단계(또는 up_to)까지 다시 한다
+fn plan_redo(kind: &str, have: &[&str], up_to: &str, motion: &str) -> Result<Vec<&'static str>, String> {
+    if !have.contains(&"model") {
+        return Err("that job has no 3D model to continue from".into());
+    }
+    let last = match up_to {
+        "" if !motion.is_empty() => "animated",
+        "" => ["animated", "rigged"].into_iter().find(|s| have.contains(s)).unwrap_or("finished"),
+        "model" => return Err("detail and texture_size belong to the finished step".into()),
+        s => s,
+    };
+    Ok(plan(kind, last)?.into_iter().skip_while(|s| *s != "finished").collect())
+}
+
+fn picture_of(root: &Path, model: &str) -> Option<String> {
+    let rel = format!("images/uploads/{}.png", model.split('/').next()?.split_once("__pixal3d__")?.0);
+    root.join(&rel).is_file().then_some(rel)
+}
+
+/// 만들어 둔 GLB 의 키(m)와, 뼈 이름이 Unity 식인지
+fn glb_look(path: &Path) -> Option<(Option<f64>, bool)> {
+    let v = glb_json(path)?;
+    let unity = v["nodes"].as_array().is_some_and(|n| n.iter().any(|n| n["name"] == "LeftUpperArm"));
+    let (mut low, mut high) = (f64::MAX, f64::MIN);
+    for p in v["meshes"].as_array().into_iter().flatten().flat_map(|m| m["primitives"].as_array().into_iter().flatten()) {
+        let a = &v["accessors"][p["attributes"]["POSITION"].as_u64()? as usize];
+        if a["componentType"] == 5126 {
+            low = low.min(a["min"][1].as_f64()?);
+            high = high.max(a["max"][1].as_f64()?);
+        }
+    }
+    let height = ((high - low) * 1000.0).round() / 1000.0;
+    Some(((0.01..=100.0).contains(&height).then_some(height), unity))
+}
+
 /// 물건/캐릭터에 따라 할 단계. up_to 가 비면 캐릭터는 리깅까지, 물건은 정리까지
 pub fn plan(kind: &str, up_to: &str) -> Result<Vec<&'static str>, String> {
     let (all, default) = match kind {
@@ -289,14 +335,23 @@ pub fn plan(kind: &str, up_to: &str) -> Result<Vec<&'static str>, String> {
 fn chain_form(req: &JobReq, title: &str, steps: &[&str], seed: u32, motion: Option<&str>, prompt: Option<&str>) -> Result<Vec<(String, String)>, String> {
     let character = req.kind != "prop";
     let mut finish = Map::new();
-    let faces = match req.detail.as_str() {
-        "" | "game" => None,
-        "light" => Some(10_000),
-        "more" => Some(40_000),
-        _ => return Err("detail must be light, game or more".into()),
+    let choice = match req.detail.as_str() {
+        "" | "game" => json!({}),
+        "light" => json!({"faces": 10_000}),
+        "more" => json!({"faces": 40_000}),
+        "high" => json!({"faces": 50_000, "high_detail": true}),
+        "hero" if character => json!({"faces": 32_000, "hero": true}),
+        "hero" => return Err("detail 'hero' rebuilds a character's face; props cannot use it".into()),
+        _ => return Err("detail must be light, game, more, high or hero".into()),
     };
-    if let Some(n) = faces {
-        finish.insert("faces".into(), json!(n));
+    finish.extend(choice.as_object().cloned().unwrap_or_default());
+    match req.texture_size {
+        None | Some(2048) => {}
+        Some(n @ (512 | 1024 | 4096)) => {
+            finish.insert("texture_size".into(), json!(n));
+            finish.insert("atlas".into(), json!(n.max(1024))); // 굽는 크기 (studio_boot.py)
+        }
+        Some(_) => return Err("texture_size must be 512, 1024, 2048 or 4096".into()),
     }
     if let Some(h) = req.height_m.or(character.then_some(1.8)) {
         if !(0.01..=100.0).contains(&h) {
@@ -462,6 +517,7 @@ impl Studio {
             "picture": any(&["sdcpp"]),
             "model3d": any(&["pixal3d-cpp/build/trellis-cli", "pixal3d-cpp/build/bin/trellis-cli"]),
             "rig": any(&["SkinTokens/.venv/bin/python"]),
+            "hero": any(&["realesrgan/RealESRGAN_x4plus.pth"]),
         })
     }
 
@@ -474,7 +530,8 @@ impl Studio {
         let open = || std::fs::OpenOptions::new().create(true).append(true).open(self.state_dir.join("studio3d.log"));
         let (out, err) = (open().map_err(|e| e.to_string())?, open().map_err(|e| e.to_string())?);
         let child = Command::new(self.dir.join(".venv/bin/python"))
-            .args(["viewer/serve.py", "--no-browser", "--port", &self.port.to_string()])
+            .args(["-c", include_str!("studio_boot.py"), &self.port.to_string()])
+            .arg(std::path::absolute(&self.state_dir).unwrap_or_else(|_| self.state_dir.clone()).join("studio_hero.py"))
             .current_dir(&self.dir)
             .env("I3D_NO_USAGE", "1")
             .env("DO_NOT_TRACK", "1")
@@ -751,8 +808,29 @@ impl Studio {
                     made.insert(k.clone(), json!(rel.to_string_lossy()));
                 }
             }
+            // 예전 작업 기록에는 그림이 없다. 모델 폴더 이름(<그림>__pixal3d__…)으로 찾는다: 그림 색 입히기와 얼굴 정밀에 필요
+            if !made.contains_key("picture") {
+                if let Some(rel) = made.get("model").and_then(Value::as_str).and_then(|m| picture_of(&root, m)) {
+                    made.insert("picture".into(), json!(rel));
+                }
+            }
             let have: Vec<&str> = made.keys().map(String::as_str).collect();
-            let steps = plan_more(&req.kind, &have, &req.up_to, &req.motion)?;
+            let steps = if req.detail.is_empty() && req.texture_size.is_none() {
+                plan_more(&req.kind, &have, &req.up_to, &req.motion)?
+            } else {
+                plan_redo(&req.kind, &have, &req.up_to, &req.motion)?
+            };
+            // 다시 만드는 단계가 예전 결과의 키 · 뼈 이름 · 동작을 잃지 않게 한다
+            let path = |k: &str| old.files.get(k).and_then(Value::as_str);
+            if let Some((height, unity)) = path("rigged").or(path("finished")).and_then(|p| glb_look(Path::new(p))) {
+                req.height_m = req.height_m.or(height);
+                if req.bone_names.is_empty() && unity {
+                    req.bone_names = "unity".into();
+                }
+            }
+            if steps.contains(&"animated") && req.motion.is_empty() {
+                req.motion = path("animated").and_then(|p| Path::new(p).file_stem()?.to_str()?.rsplit_once('_')).map_or(String::new(), |x| x.1.into());
+            }
             made.retain(|k, _| k != "animated" && !steps.contains(&k.as_str()));
             steps
         } else {
@@ -783,6 +861,9 @@ impl Studio {
         }
         if steps.contains(&"rigged") && parts["rig"] != true {
             return Err("the rigging engine (SkinTokens) is not installed yet".into());
+        }
+        if steps.contains(&"finished") && req.detail == "hero" && parts["hero"] != true {
+            return Err("the face upscaler (Real-ESRGAN, 67 MB) is not installed: run scripts/bootstrap_upscaler.py in image-to-3dlab".into());
         }
         let title = match req.name.trim() {
             "" if from_text => take(req.prompt.trim(), 40),
@@ -1041,7 +1122,7 @@ impl Studio {
             (job, others)
         };
         let trash = self.state_dir.join("model3d/trash");
-        purge(&trash, Duration::from_secs(7 * 24 * 3600));
+        purge(&trash, TRASH_KEEP);
         let mut moved = 0;
         if let Ok(root) = std::fs::canonicalize(self.dir.join("output")) {
             let here = trash.join(format!("{}_{}_{}", now_str().replace(':', ""), safe_file(&job.title), &id[..8.min(id.len())]));
@@ -1057,6 +1138,46 @@ impl Studio {
         }
         self.jobs.lock().unwrap().retain(|j| j.id != id);
         Ok(moved)
+    }
+
+    /// 모델 뷰어에서 고른 모델 하나를 지운다. 작업 기록에서도 그 파일을 빼고, 남은 모델이 없는 작업은 목록에서 뺀다
+    pub fn delete_model(&self, rel: &str) -> Result<(), String> {
+        let root = std::fs::canonicalize(self.dir.join("output")).map_err(|e| e.to_string())?;
+        let path = model_path(&root, rel).ok_or("없는 파일")?;
+        let unit = root.join(model_unit(&root, path.strip_prefix(&root).map_err(|e| e.to_string())?));
+        let uses = |j: &Job| j.files.values().filter_map(Value::as_str).any(|f| Path::new(f).starts_with(&unit));
+        let mut g = self.jobs.lock().unwrap();
+        if let Some(j) = g.iter().find(|j| j.active() && uses(j)) {
+            return Err(format!("지금 만드는 중인 '{}' 이(가) 쓰는 모델입니다. 먼저 멈추세요.", j.title));
+        }
+        let trash = self.state_dir.join("model3d/trash");
+        purge(&trash, TRASH_KEEP);
+        let name = path.file_stem().and_then(|n| n.to_str()).unwrap_or("model").split("__").next().unwrap_or("model");
+        let to = trash.join(format!("{}_{}_{}", now_str().replace(':', ""), safe_file(name), &random_hex()[..8])).join(unit.strip_prefix(&root).unwrap_or(Path::new("model")));
+        std::fs::create_dir_all(to.parent().unwrap_or(&trash)).and_then(|_| std::fs::rename(&unit, &to)).map_err(|e| e.to_string())?;
+        let mut gone = Vec::new();
+        for j in g.iter_mut().filter(|j| !j.active()) {
+            let before = j.files.len();
+            j.files.retain(|_, v| !v.as_str().is_some_and(|f| Path::new(f).starts_with(&unit)));
+            if j.files.len() == before {
+                continue;
+            }
+            let files = j.files.clone();
+            j.slim.retain(|k, _| files.contains_key(k));
+            if !files.keys().any(|k| k != "picture") {
+                gone.push((j.id.clone(), j.preview.clone()));
+            }
+        }
+        g.retain(|j| !gone.iter().any(|(id, _)| *id == j.id));
+        drop(g);
+        for (id, preview) in gone {
+            let _ = std::fs::remove_dir_all(self.slim_dir(&id));
+            if let Some(p) = preview {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+        self.save_jobs();
+        Ok(())
     }
 
     async fn cancel_all(&self) {
@@ -1146,7 +1267,7 @@ async fn create(State(s): State<AppState>, b: Bytes) -> Response {
 }
 
 /// GLB 머리의 JSON 만 읽어 (리깅됐나, 동작이 있나). GLB 가 아니면 None
-fn glb_kind(path: &Path) -> Option<&'static str> {
+fn glb_json(path: &Path) -> Option<Value> {
     use std::io::Read;
     let mut f = std::fs::File::open(path).ok()?;
     let mut head = [0u8; 20];
@@ -1157,7 +1278,11 @@ fn glb_kind(path: &Path) -> Option<&'static str> {
     }
     let mut buf = Vec::new();
     f.take(len).read_to_end(&mut buf).ok()?;
-    let v: Value = serde_json::from_slice(&buf).ok()?;
+    serde_json::from_slice(&buf).ok()
+}
+
+fn glb_kind(path: &Path) -> Option<&'static str> {
+    let v = glb_json(path)?;
     let has = |k: &str| v[k].as_array().is_some_and(|a| !a.is_empty());
     Some(if has("animations") { "animated" } else if has("skins") { "rigged" } else { "model" })
 }
@@ -1216,6 +1341,17 @@ fn download_name(title: &str, step: &str, ext: &str, path: &str) -> String {
     };
     let title = if title.trim().is_empty() { "model" } else { title.trim() };
     safe_file(&if tail.is_empty() { format!("{title}.{ext}") } else { format!("{title}_{tail}.{ext}") })
+}
+
+async fn delete_model(State(s): State<AppState>, b: Bytes) -> Response {
+    #[derive(Deserialize)]
+    struct Req {
+        path: String,
+    }
+    match body::<Req>(&b) {
+        Ok(r) => s.studio.delete_model(&r.path).map(|_| Json(json!({"deleted": true})).into_response()).unwrap_or_else(|e| bad(409, e)),
+        Err(e) => e,
+    }
 }
 
 async fn bones(State(s): State<AppState>, UrlPath(id): UrlPath<String>, b: Bytes) -> Response {
@@ -1306,6 +1442,7 @@ pub fn router() -> Router<AppState> {
             }),
         )
         .route("/api/model3d/jobs/{id}/files/{name}", get(file))
+        .route("/api/model3d/delete-model", post(delete_model))
         .route("/api/model3d/jobs/{id}/bones", post(bones))
         .route("/api/model3d/jobs/{id}/delete", post(|State(s): State<AppState>, UrlPath(id): UrlPath<String>| async move {
             s.studio.delete(&id).map(|v| Json(v).into_response()).unwrap_or_else(|e| bad(409, e))
@@ -1382,6 +1519,40 @@ mod tests {
         out.files = json!({"model": "/etc/hosts", "rigged": root.join("../x/y.glb")}).as_object().unwrap().clone();
         assert!(own_files(&root, &out, &[]).is_empty());
         std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn one_model_takes_its_folder_only_when_alone() {
+        let base = std::env::temp_dir().join(format!("yang-unit-{}", std::process::id()));
+        let glb = |rel: &str| {
+            let p = base.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            let mut b = b"glTF\x02\0\0\0\0\0\0\0\x04\0\0\0JSON{}  ".to_vec();
+            b.truncate(24);
+            std::fs::write(p, b).unwrap();
+        };
+        for f in ["a__pixal3d__1/a.glb", "animate/a__rig__2/a_rigged.glb", "animate/a__rig__2/a_walk.glb", "finish/a__finish__3/a_20k.glb", "finish/a__finish__3/steps/1.glb"] {
+            glb(f);
+        }
+        let unit = |f: &str| model_unit(&base, Path::new(f));
+        assert_eq!(unit("a__pixal3d__1/a.glb"), Path::new("a__pixal3d__1"));
+        assert_eq!(unit("animate/a__rig__2/a_walk.glb"), Path::new("animate/a__rig__2/a_walk.glb"));
+        assert_eq!(unit("finish/a__finish__3/a_20k.glb"), Path::new("finish/a__finish__3"));
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn finer_finish_choices() {
+        let made = ["model", "finished", "rigged"];
+        assert_eq!(plan_redo("character", &made, "", "").unwrap(), ["finished", "rigged"]);
+        assert_eq!(plan_redo("character", &made, "", "walk").unwrap(), ["finished", "rigged", "animated"]);
+        assert_eq!(plan_redo("prop", &["model"], "", "").unwrap(), ["finished"]);
+        assert!(plan_redo("character", &["picture"], "", "").is_err());
+        let set = |detail: &str, kind: &str, t| chain_form(&JobReq { detail: detail.into(), kind: kind.into(), texture_size: t, ..Default::default() }, "", &["finished"], 0, None, None)
+            .map(|f| serde_json::from_str::<Value>(&f.into_iter().find(|x| x.0 == "finish_settings").unwrap().1).unwrap());
+        assert_eq!(set("high", "", Some(4096)).unwrap(), json!({"faces": 50000, "high_detail": true, "texture_size": 4096, "atlas": 4096, "height_m": 1.8}));
+        assert_eq!(set("hero", "character", None).unwrap(), json!({"faces": 32000, "hero": true, "height_m": 1.8}));
+        assert!(set("hero", "prop", None).is_err() && set("", "", Some(3000)).is_err());
     }
 
     #[test]

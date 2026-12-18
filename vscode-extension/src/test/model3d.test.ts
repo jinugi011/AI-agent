@@ -20,7 +20,7 @@ test('진행 표시와 파일 이름', () => {
   assert.deepEqual(more3d(j), []);
   assert.deepEqual(more3d({ ...j, status: 'done', downloads: { model: 'a', rigged: 'b' } }).map((x) => x[1]), ['animated']);
   assert.deepEqual(more3d({ ...j, status: 'done', kind: 'prop', downloads: { model: 'a' } }).map((x) => x[1]), ['finished']);
-  assert.deepEqual(more3d({ ...j, status: 'done', rig_detail: 'full', downloads: { model: 'a', rigged: 'b' } }).map((x) => x[1]), ['animated', 'bones']);
+  assert.deepEqual(more3d({ ...j, status: 'done', rig_detail: 'full', downloads: { model: 'a', rigged: 'b' } }).map((x) => x[1]), ['animated', 'refine', 'bones']);
   assert.equal(starter3d({ ...j, source: 'mcp:claude-code/2' }), 'Claude');
   assert.equal(safeName('../a/b:c'), '_a_b_c');
 });

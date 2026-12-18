@@ -5,6 +5,9 @@ const STEP = { picture: '그림', model: '3D · 텍스처', finished: '정리', 
 const STATUS = { preparing: '준비 중', running: '진행 중', done: '완료', error: '실패', cancelled: '취소됨' };
 const LOOK = { done: 'passed', error: 'failed', running: 'running', preparing: 'queued' };
 const BONES = [['full', '정밀 — 손가락 마디까지 (약 52개)'], ['knuckles', '보통 — 손가락마다 1개 (약 32개)'], ['body', '간단 — 손가락 없이 (약 22개)']];
+const DETAIL = [['light', '가볍게 (1만 면)'], ['game', '게임용 (2만 면)'], ['more', '정밀하게 (4만 면)'], ['high', '고정밀 (5만 면 + 표면 다듬기)'], ['hero', '얼굴 정밀 (얼굴을 따로 · 오래 걸림)']];
+const TEXTURE = [[1024, '1024 (가볍게)'], [2048, '2048 (기본)'], [4096, '4096 (선명하게)']];
+const options = (list) => list.map(([id, label]) => <option key={id} value={id}>{label}</option>);
 export const MOVES = [['idle', '대기'], ['walk', '걷기'], ['run', '달리기'], ['jump', '점프'], ['punch', '주먹'], ['kick', '발차기'], ['dance', '춤'], ['wave', '손 흔들기'], ['sit', '앉기'], ['sneak', '살금살금'], ['cheer', '환호'], ['roll', '구르기'], ['death', '쓰러짐']];
 const who = (s) => (s?.startsWith('mcp:') ? ` · ${/claude/i.test(s) ? 'Claude' : '외부 AI'} 가 시작` : s === 'ide' ? ' · 플러그인에서 시작' : '');
 const active = (j) => ['preparing', 'running'].includes(j.status);
@@ -19,7 +22,7 @@ export default function Model3D({ apiBase }) {
   const [file, setFile] = useState(null);
   const [thumb, setThumb] = useState('');
   const [over, setOver] = useState(false);
-  const [form, setForm] = useState({ prompt: '', name: '', kind: 'character', up_to: 'rigged', detail: 'game', bone_names: 'numbered', rig_detail: 'full' });
+  const [form, setForm] = useState({ prompt: '', name: '', kind: 'character', up_to: 'rigged', detail: 'game', texture_size: 2048, bone_names: 'numbered', rig_detail: 'full' });
   const [picked, setPicked] = useState('');
 
   const call = useCallback(async (path, options) => {
@@ -101,7 +104,7 @@ export default function Model3D({ apiBase }) {
           <label className="field"><span>이름</span><input value={form.name} maxLength={60} onChange={set('name')} placeholder="비우면 자동으로 정합니다" /></label>
           <div className="aw-row">
             <label className="field"><span>종류</span>
-              <select value={form.kind} onChange={(e) => setForm({ ...form, kind: e.target.value, up_to: e.target.value === 'prop' ? 'finished' : 'rigged' })}>
+              <select value={form.kind} onChange={(e) => setForm({ ...form, kind: e.target.value, up_to: e.target.value === 'prop' ? 'finished' : 'rigged', detail: e.target.value === 'prop' && form.detail === 'hero' ? 'high' : form.detail })}>
                 <option value="character">사람형 캐릭터</option><option value="prop">물건 · 동물 (리깅 없음)</option></select></label>
             <label className="field"><span>어디까지</span>
               <select value={form.up_to} onChange={set('up_to')}>{steps.map((s) => <option key={s} value={s}>{STEP[s]}</option>)}</select></label>
@@ -109,8 +112,12 @@ export default function Model3D({ apiBase }) {
           <div className="aw-row">
             <label className="field"><span>정밀도</span>
               <select value={form.detail} onChange={set('detail')} disabled={form.up_to === 'model'}>
-                <option value="light">가볍게 (1만 면)</option><option value="game">게임용 (2만 면)</option><option value="more">정밀하게 (4만 면)</option></select></label>
-            {form.kind === 'character' && (
+                {options(DETAIL.filter(([id]) => id !== 'hero' || form.kind === 'character'))}</select></label>
+            <label className="field"><span>텍스처</span>
+              <select value={form.texture_size} onChange={(e) => setForm({ ...form, texture_size: +e.target.value })} disabled={form.up_to === 'model'}>{options(TEXTURE)}</select></label>
+          </div>
+          <div className="aw-row">
+            {form.kind === 'character' && ['rigged', 'animated'].includes(form.up_to) && (
               <label className="field"><span>뼈 이름</span>
                 <select value={form.bone_names} onChange={set('bone_names')}><option value="numbered">번호</option><option value="unity">Unity 휴머노이드</option></select></label>)}
           </div>
@@ -148,6 +155,8 @@ export default function Model3D({ apiBase }) {
 function Result({ job, apiBase, busy, onCancel, onDelete, onMore, onBones }) {
   const [step, setStep] = useState('');
   const [move, setMove] = useState('walk');
+  const [detail, setDetail] = useState('high');
+  const [texture, setTexture] = useState(4096);
   const models = ['model', 'finished', 'rigged', 'animated'].filter((s) => job.downloads[s]);
   const shown = models.includes(step) ? step : models[models.length - 1];
   return (
@@ -192,6 +201,12 @@ function Result({ job, apiBase, busy, onCancel, onDelete, onMore, onBones }) {
               <label>동작 <select value={move} onChange={(e) => setMove(e.target.value)}>{MOVES.map(([id, label]) => <option key={id} value={id}>{label}</option>)}</select></label>
               <button type="button" className="secondary aw-small" disabled={busy} onClick={() => onMore({ up_to: 'animated', move })}>동작 넣기</button>
             </>)}
+        </div>)}
+      {!active(job) && job.downloads.model && (
+        <div className="m3-bar"><strong>다시 정리</strong>
+          <select aria-label="정밀도" value={detail} onChange={(e) => setDetail(e.target.value)}>{options(DETAIL.filter(([id]) => id !== 'hero' || job.kind === 'character'))}</select>
+          <select aria-label="텍스처" value={texture} onChange={(e) => setTexture(+e.target.value)}>{options(TEXTURE)}</select>
+          <button type="button" className="secondary aw-small" disabled={busy} title="같은 모델을 이 정밀도로 다시 정리하고, 리깅 · 동작이 있으면 그것도 다시 합니다. 지금 결과는 그대로 남습니다." onClick={() => onMore({ detail, texture_size: texture })}>새 결과 만들기</button>
         </div>)}
       {!active(job) && <div className="m3-bar"><button type="button" className="secondary aw-small m3-delete" onClick={onDelete}>지우기</button></div>}
     </>

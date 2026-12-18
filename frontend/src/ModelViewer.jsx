@@ -27,6 +27,15 @@ export default function ModelViewer({ apiBase }) {
     if (!/\.glb$/i.test(f.name)) { setError('GLB 파일만 열 수 있습니다.'); return; }
     setError(''); setPicked({ file: f });
   };
+  const remove = async (m) => {
+    if (!window.confirm(`'${m.title}' ${KIND[m.kind]} (${mb(m.size)}) 을(를) 지울까요?${m.kind === 'model' ? '\n이 모델로 다시 정리하거나 이어 만들 수 없게 됩니다.' : ''}`)) return;
+    try {
+      const r = await fetch(`${apiBase}/api/model3d/delete-model`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ path: m.path }) });
+      if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || `HTTP ${r.status}`);
+      if (m.path === picked?.path) setPicked(null);
+      await load();
+    } catch (e) { setError(`지우지 못했습니다: ${e.message}`); }
+  };
   const current = list?.find((m) => m.path === picked?.path);
   const url = current && `${apiBase}/api/model3d/models/${current.path.split('/').map(encodeURIComponent).join('/')}?v=${current.time}`;
   return (
@@ -43,6 +52,7 @@ export default function ModelViewer({ apiBase }) {
                 {items.map((m) => (
                   <li key={m.path} className={m.path === picked?.path ? 'selected' : ''}>
                     <button type="button" className="aw-link" title={m.path} onClick={() => setPicked({ path: m.path })}><strong>{m.title}</strong><small>{when(m.time)} · {mb(m.size)}</small></button>
+                    <button type="button" className="secondary aw-small m3-delete" aria-label={`${m.title} 지우기`} onClick={() => remove(m)}>지우기</button>
                   </li>))}
               </ul></div>);
         })}

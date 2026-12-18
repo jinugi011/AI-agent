@@ -4,7 +4,7 @@ import com.google.gson.JsonObject
 
 /** /3d 명령: 그림이나 글로 3D 모델 만들기 (서버의 /api/model3d). VS Code 는 model3d.ts */
 object Model3D {
-    data class Cmd(val action: String = "make", val kind: String = "character", val upTo: String = "", val text: String = "", val bones: String = "")
+    data class Cmd(val action: String = "make", val kind: String = "character", val upTo: String = "", val text: String = "", val bones: String = "", val detail: String = "", val texture: Int = 0)
 
     val IMAGES = setOf("png", "jpg", "jpeg", "webp")
     private val ACTIONS = mapOf("상태" to "status", "status" to "status", "취소" to "cancel", "cancel" to "cancel", "뷰어" to "viewer", "viewer" to "viewer",
@@ -48,6 +48,12 @@ object Model3D {
     /** 리깅 정밀도: 값 → 표시 */
     val BONES = listOf("full" to "정밀 — 손가락 마디까지 (뼈 약 52개)", "knuckles" to "보통 — 손가락마다 1개 (약 32개)", "body" to "간단 — 손가락 없이 (약 22개)")
 
+    /** 정밀도: 값 → 표시. hero 는 사람형만 */
+    private val DETAIL = listOf("game" to "게임용 (2만 면)", "light" to "가볍게 (1만 면)", "more" to "정밀하게 (4만 면)", "high" to "고정밀 (5만 면 + 표면 다듬기)", "hero" to "얼굴 정밀 (얼굴을 따로 · 오래 걸림)")
+    fun details(character: Boolean) = DETAIL.filter { character || it.first != "hero" }
+    val TEXTURE = listOf(2048 to "2048 (기본)", 4096 to "4096 (선명하게)", 1024 to "1024 (가볍게)")
+    fun character(j: JsonObject) = j.text("kind") != "prop"
+
     /** 이어서 할 수 있는 일: 표시 → up_to */
     fun more(j: JsonObject): List<Pair<String, String>> {
         val d = j.getAsJsonObject("downloads")
@@ -56,6 +62,7 @@ object Model3D {
         return buildList {
             if (person) add((if (d.has("animated")) "다른 동작 넣기" else "동작 넣기") to "animated")
             if (person && !d.has("rigged")) add("리깅하기" to "rigged")
+            if (j.has("rig_detail")) add("정밀도를 바꿔 다시 정리 (고정밀 · 얼굴 정밀 · 텍스처)" to "refine")
             if (d.has("rigged") && j.has("rig_detail")) add("리깅 정밀도 바꾸기 (뼈 개수)" to "bones")
             if (!d.has("finished") && !d.has("rigged")) add("정리하기 (게임용으로 면 줄이기)" to "finished")
         }
