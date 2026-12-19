@@ -78,6 +78,8 @@ pub struct JobReq {
     pub motion: String,
     #[serde(default)]
     pub detail: String,
+    /// 정리한 모델의 면(삼각형) 수를 직접 정한다. 비우면 detail 을 따른다
+    pub faces: Option<u32>,
     /// 정리한 모델의 텍스처 크기 (기본 2048)
     pub texture_size: Option<u32>,
     #[serde(default)]
@@ -254,6 +256,13 @@ fn bones_of(s: &str) -> Result<&'static str, String> {
     }
 }
 
+/// MCP 로 시킨 작업의 기본 정리: 4만 면. 부른 쪽이 고른 값은 그대로 둔다
+fn mcp_finish(req: &mut JobReq) {
+    if req.source.starts_with("mcp:") && req.detail.is_empty() {
+        req.detail = "more".into();
+    }
+}
+
 fn kind_of(s: &str) -> &'static str {
     if s == "prop" { "prop" } else { "character" }
 }
@@ -345,6 +354,12 @@ fn chain_form(req: &JobReq, title: &str, steps: &[&str], seed: u32, motion: Opti
         _ => return Err("detail must be light, game, more, high or hero".into()),
     };
     finish.extend(choice.as_object().cloned().unwrap_or_default());
+    if let Some(n) = req.faces {
+        if !(1_000..=200_000).contains(&n) {
+            return Err("faces must be between 1000 and 200000".into());
+        }
+        finish.insert("faces".into(), json!(n));
+    }
     match req.texture_size {
         None | Some(2048) => {}
         Some(n @ (512 | 1024 | 4096)) => {
@@ -817,7 +832,7 @@ impl Studio {
                 }
             }
             let have: Vec<&str> = made.keys().map(String::as_str).collect();
-            let steps = if req.detail.is_empty() && req.texture_size.is_none() {
+            let steps = if req.detail.is_empty() && req.faces.is_none() && req.texture_size.is_none() {
                 plan_more(&req.kind, &have, &req.up_to, &req.motion)?
             } else {
                 plan_redo(&req.kind, &have, &req.up_to, &req.motion)?
@@ -838,6 +853,9 @@ impl Studio {
         } else {
             plan(&req.kind, &req.up_to)?
         };
+        if steps.contains(&"finished") {
+            mcp_finish(&mut req);
+        }
         let image = if more {
             None
         } else if from_text {
@@ -1601,6 +1619,20 @@ mod tests {
             .map(|f| serde_json::from_str::<Value>(&f.into_iter().find(|x| x.0 == "finish_settings").unwrap().1).unwrap());
         assert_eq!(set("high", "", Some(4096)).unwrap(), json!({"faces": 50000, "high_detail": true, "texture_size": 4096, "atlas": 4096, "height_m": 1.8}));
         assert_eq!(set("hero", "character", None).unwrap(), json!({"faces": 32000, "hero": true, "height_m": 1.8}));
+        // MCP 기본값은 4만 면, 고른 값이 먼저
+        let mcp = |source: &str, detail: &str, faces, texture_size| {
+            let mut r = JobReq { source: source.into(), detail: detail.into(), faces, texture_size, ..Default::default() };
+            mcp_finish(&mut r);
+            chain_form(&r, "", &["finished"], 0, None, None).map(|f| {
+                let v: Value = serde_json::from_str(&f.into_iter().find(|x| x.0 == "finish_settings").unwrap().1).unwrap();
+                (v["faces"].as_u64(), v["texture_size"].as_u64(), v["atlas"].as_u64())
+            })
+        };
+        assert_eq!(mcp("mcp:codex", "", None, None).unwrap(), (Some(40000), None, None));
+        assert_eq!(mcp("mcp:codex", "light", None, Some(1024)).unwrap(), (Some(10000), Some(1024), Some(1024)));
+        assert_eq!(mcp("mcp:codex", "", Some(15000), Some(2048)).unwrap(), (Some(15000), None, None));
+        assert_eq!(mcp("web", "", None, None).unwrap(), (None, None, None));
+        assert!(mcp("mcp:codex", "", Some(500), None).is_err());
         assert!(set("hero", "prop", None).is_err() && set("", "", Some(3000)).is_err());
     }
 

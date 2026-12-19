@@ -115,7 +115,8 @@ fn tools() -> Value {
                 "kind": {"type": "string", "enum": ["character", "prop"], "default": "character", "description": "character = humanoid (can be rigged); prop = anything else, including animals"},
                 "up_to": {"type": "string", "enum": ["model", "finished", "rigged", "animated"], "description": "Last step: model (raw textured 3D), finished (game-ready mesh and texture), rigged, animated. Default: rigged for character, finished for prop"},
                 "move": {"type": "string", "description": "Animation for up_to=animated: idle, walk, run, sprint, jump, wave, punch, kick, dance, sit, sneak, cheer, roll, hit_react, death, zombie_walk, fight_stance (default idle)"},
-                "detail": {"type": "string", "enum": ["light", "game", "more", "high", "hero"], "default": "game", "description": "light/game/more = about 10k/20k/40k triangles; high = 50k with calmer surfaces, cleaner faces from the side; hero = 32k body plus a head rebuilt from a close crop of the picture, for characters whose face matters (characters only, takes much longer)"},
+                "detail": {"type": "string", "enum": ["light", "game", "more", "high", "hero"], "default": "more", "description": "light/game/more = about 10k/20k/40k triangles (default more); high = 50k with calmer surfaces, cleaner faces from the side; hero = 32k body plus a head rebuilt from a close crop of the picture, for characters whose face matters (characters only, takes much longer)"},
+                "faces": {"type": "integer", "minimum": 1000, "maximum": 200000, "description": "Exact triangle count of the finished model, instead of the count that detail gives (default 40000). Lower it for mobile or crowds, raise it for close-ups; for hero it is the body alone"},
                 "texture_size": {"type": "integer", "enum": [512, 1024, 2048, 4096], "description": "Texture of the finished model (default 2048). 4096 = sharper patterns and ornaments, bigger file"},
                 "height_m": {"type": "number", "description": "Real height in metres (default 1.8 for a character)"},
                 "bone_names": {"type": "string", "enum": ["numbered", "unity"], "default": "numbered"},
@@ -130,7 +131,8 @@ fn tools() -> Value {
                 "up_to": {"type": "string", "enum": ["finished", "rigged", "animated"], "description": "Default: animated when move is given, otherwise the next step"},
                 "move": {"type": "string", "description": "idle, walk, run, sprint, jump, wave, punch, kick, dance, sit, sneak, cheer, roll, hit_react, death, zombie_walk, fight_stance"},
                 "bone_names": {"type": "string", "enum": ["numbered", "unity"]},
-                "detail": {"type": "string", "enum": ["light", "game", "more", "high", "hero"], "description": "Finish the same 3D model again at this detail, then rig/animate it again if it was (same meaning as in model3d_create). Height and bone names are kept"},
+                "detail": {"type": "string", "enum": ["light", "game", "more", "high", "hero"], "description": "Finish the same 3D model again at this detail, then rig/animate it again if it was (same meaning and defaults as in model3d_create: what you leave out becomes 40k triangles and a 2048 texture). Height and bone names are kept"},
+                "faces": {"type": "integer", "minimum": 1000, "maximum": 200000, "description": "Exact triangle count of the finished model, instead of the count that detail gives (default 40000). Lower it for mobile or crowds, raise it for close-ups; for hero it is the body alone"},
                 "texture_size": {"type": "integer", "enum": [512, 1024, 2048, 4096], "description": "Texture of the finished model (default 2048). 4096 = sharper patterns and ornaments, bigger file"},
                 "rig_detail": {"type": "string", "enum": ["full", "knuckles", "body"], "description": "Finger bones: full = every finger joint (about 52 bones), knuckles = one bone per finger (about 32), body = no fingers (about 22, for mobile or distant characters). Given alone for an already rigged job, it changes that job's files at once, without a new job"}
             }, "required": ["job_id"]}
@@ -535,6 +537,7 @@ async fn model3d_continue(s: &AppState, a: &Value, client: &str) -> Result<Strin
     let req = crate::studio::JobReq {
         from_job: arg_str(a, "job_id"),
         detail: arg_str(a, "detail"),
+        faces: a["faces"].as_u64().map(|n| n.min(u32::MAX as u64) as u32),
         texture_size: a["texture_size"].as_u64().map(|n| n as u32),
         up_to: arg_str(a, "up_to"),
         motion: arg_str(a, "move"),
@@ -547,7 +550,7 @@ async fn model3d_continue(s: &AppState, a: &Value, client: &str) -> Result<Strin
         return Err("job_id is required (see model3d_list)".into());
     }
     let rigged = s.studio.job(&req.from_job).is_some_and(|j| j["files"]["rigged"].is_string());
-    if rigged && !req.rig_detail.is_empty() && req.up_to.is_empty() && req.motion.is_empty() && req.bone_names.is_empty() && req.detail.is_empty() && req.texture_size.is_none() {
+    if rigged && !req.rig_detail.is_empty() && req.up_to.is_empty() && req.motion.is_empty() && req.bone_names.is_empty() && req.detail.is_empty() && req.faces.is_none() && req.texture_size.is_none() {
         let j = s.studio.set_bones(&req.from_job, &req.rig_detail).await?;
         return Ok(format!("Done, no new job needed. The files of this job now have the chosen bones:\n{}", serde_json::to_string_pretty(&j).unwrap_or_default()));
     }
