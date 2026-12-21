@@ -7,10 +7,11 @@ object Model3D {
     data class Cmd(val action: String = "make", val kind: String = "character", val upTo: String = "", val text: String = "", val bones: String = "", val detail: String = "", val texture: Int = 0, val extra: String = "")
 
     val IMAGES = setOf("png", "jpg", "jpeg", "webp")
+    val ASSETS = setOf("fbx", "glb")
     private val ACTIONS = mapOf("상태" to "status", "status" to "status", "취소" to "cancel", "cancel" to "cancel", "뷰어" to "viewer", "viewer" to "viewer",
-        "저장" to "save", "save" to "save", "그림" to "pick", "파일" to "pick", "pick" to "pick")
+        "저장" to "save", "save" to "save", "그림" to "pick", "파일" to "pick", "pick" to "pick", "복사" to "copy", "copy" to "copy")
     private val UP_TO = mapOf("모델만" to "model", "정리" to "finished", "리깅" to "rigged", "동작" to "animated")
-    private val STEP = mapOf("picture" to "그림", "model" to "3D·텍스처", "finished" to "정리", "rigged" to "리깅", "animated" to "동작")
+    private val STEP = mapOf("picture" to "그림", "model" to "3D·텍스처", "finished" to "정리", "rigged" to "리깅", "animated" to "동작", "copied" to "리깅·동작 복사")
     private val STATUS = mapOf("preparing" to "준비 중", "running" to "만드는 중", "done" to "완료", "error" to "실패", "cancelled" to "취소됨")
 
     const val HELP = """**3D 모델 만들기** (Qwen4 가 꺼집니다. 다시 코딩하려면 `/model start`)
@@ -18,6 +19,7 @@ object Model3D {
 - `/3d 이름 | 도포에 금색 자수` → 그림을 글대로 다듬은 뒤 만들기
 - `/3d a small red dragon toy` → 글로 만들기 (영어가 더 정확)
 - 앞에 붙이는 말: `물건`(사람형이 아닌 것) · `모델만` `정리` `리깅` `동작`(어디까지) — 예) `/3d 동작 기수` · `/3d 물건 나무 상자`
+- `/3d 복사` → 기존 에셋(만든 모델 · FBX · GLB)의 리깅과 동작을 만든 캐릭터에 옮기기
 - `/3d 상태` · `/3d 취소` · `/3d 저장 [폴더]` 프로젝트에 GLB 저장 · `/3d 뷰어` 브라우저로 보기"""
 
     fun parse(arg: String): Cmd {
@@ -57,6 +59,20 @@ object Model3D {
     val TEXTURE = listOf(2048 to "2048 (기본)", 4096 to "4096 (선명하게)", 1024 to "1024 (가볍게)")
     fun character(j: JsonObject) = j.text("kind") != "prop"
 
+    /** 무엇을 옮길까: 값 → 표시 */
+    val COPY_MODE = listOf("rig" to "뼈대까지 — 원본과 같은 뼈 이름 · 구조 (같은 게임 애니메이터에 쓸 때)", "motion" to "동작만 — 이 모델의 뼈대는 그대로")
+
+    private fun missing(j: JsonObject) = j.get("missing")?.takeIf { it.isJsonPrimitive }?.asBoolean
+
+    /** 리깅·동작을 옮겨 받을 수 있는 작업 (복사 기능이 있는 서버는 missing 을 알려 준다) */
+    fun canCopy(j: JsonObject) = !active(j) && character(j) && j.getAsJsonObject("downloads")?.has("model") == true && missing(j) == false
+
+    /** 고를 수 있는 원본: 가져온 에셋, 그다음 리깅된 다른 작업. 표시 → id */
+    fun copySources(assets: List<JsonObject>, jobs: List<JsonObject>, self: String): List<Pair<String, String>> =
+        assets.map { "${it.text("name")}   가져온 에셋 · 뼈 ${it.text("bones")}개 · 동작 ${it.getAsJsonArray("clips")?.size() ?: 0}개" to id(it) } +
+            jobs.filter { j -> id(j) != self && !active(j) && missing(j) != true && j.getAsJsonObject("downloads")?.let { d -> d.has("rigged") || d.has("animated") || d.has("copied") } == true }
+                .map { j -> "${title(j)}   만든 모델 · ${if (j.getAsJsonObject("downloads").let { d -> d.has("animated") || d.has("copied") }) "동작 있음" else "리깅만"}" to id(j) }
+
     /** 이어서 할 수 있는 일: 표시 → up_to */
     fun more(j: JsonObject): List<Pair<String, String>> {
         val d = j.getAsJsonObject("downloads")
@@ -65,6 +81,7 @@ object Model3D {
         return buildList {
             if (person) add((if (d.has("animated")) "다른 동작 넣기" else "동작 넣기") to "animated")
             if (person && !d.has("rigged")) add("리깅하기" to "rigged")
+            if (canCopy(j)) add("기존 에셋에서 리깅 · 동작 복사" to "copy")
             if (j.has("rig_detail")) add("정밀도를 바꿔 다시 정리 (고정밀 · 얼굴 정밀 · 텍스처)" to "refine")
             if (d.has("rigged") && j.has("rig_detail")) add("리깅 정밀도 바꾸기 (뼈 개수)" to "bones")
             if (!d.has("finished") && !d.has("rigged")) add("정리하기 (게임용으로 면 줄이기)" to "finished")
@@ -80,7 +97,7 @@ object Model3D {
     /** 가장 많이 진행된 결과 파일: 단계와 주소 */
     fun result(j: JsonObject): Pair<String, String>? {
         val d = j.getAsJsonObject("downloads") ?: return null
-        return listOf("animated", "rigged", "finished", "model").firstOrNull { d.has(it) }?.let { it to d.get(it).asString }
+        return listOf("copied", "animated", "rigged", "finished", "model").firstOrNull { d.has(it) }?.let { it to d.get(it).asString }
     }
 
     fun describe(j: JsonObject): String {

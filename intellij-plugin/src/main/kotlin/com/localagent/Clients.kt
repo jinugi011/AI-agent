@@ -132,6 +132,17 @@ object Clients {
         if (res.statusCode() >= 400) throw HttpError(res.statusCode(), "내려받기 실패 (HTTP ${res.statusCode()})")
         return res.body()
     }
+    /** 파일 그대로 올리기 (3D 에셋). 큰 파일도 메모리에 다 올리지 않는다 */
+    fun upload(path: String, file: java.nio.file.Path, timeoutSec: Long = 600): JsonObject {
+        if (backendBase.isEmpty()) throw HttpError(0, "원격 서버 주소가 설정되지 않았습니다 (Settings → Tools → Yang Coding)")
+        val b = HttpRequest.newBuilder(URI.create(backendBase + path)).timeout(Duration.ofSeconds(timeoutSec))
+            .header("Content-Type", "application/octet-stream").POST(HttpRequest.BodyPublishers.ofFile(file))
+        authHeaders().forEach { (k, v) -> b.header(k, v) }
+        val res = http.send(b.build(), HttpResponse.BodyHandlers.ofString())
+        val json = runCatching { JsonParser.parseString(res.body()).asJsonObject }.getOrDefault(JsonObject())
+        if (res.statusCode() >= 400) throw HttpError(res.statusCode(), json.get("detail")?.takeIf { it.isJsonPrimitive }?.asString ?: "올리기 실패 (HTTP ${res.statusCode()})")
+        return json
+    }
     /** 웹 관리 페이지 주소 */
     fun page(menu: String) = "$backendBase/#$menu"
     fun backendAlive(): Boolean = runCatching { get("/api/health", if (remote) 8 else 2) }

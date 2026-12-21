@@ -196,6 +196,13 @@ export const backend = {
     request<T>(cfg().backend, path, { method: 'PUT', body: JSON.stringify(body), timeoutMs }),
   del: <T = any>(path: string, timeoutMs?: number) =>
     request<T>(cfg().backend, path, { method: 'DELETE', timeoutMs }),
+  /** 파일 그대로 올리기 (3D 에셋) */
+  async upload<T = any>(path: string, data: Uint8Array, timeoutMs = 600_000): Promise<T> {
+    const res = await fetch(`${cfg().backend}${path}`, { method: 'POST', body: data, headers: { ...authHeaders(), 'Content-Type': 'application/octet-stream' }, signal: AbortSignal.timeout(timeoutMs) });
+    const got: any = await res.json().catch(() => ({}));
+    if (!res.ok) throw new HttpError(res.status, got.detail || `올리기 실패 (HTTP ${res.status})`);
+    return got as T;
+  },
   /** 파일 내려받기 (3D 모델) */
   async bytes(path: string, timeoutMs = 300_000): Promise<Uint8Array> {
     const res = await fetch(`${cfg().backend}${path}`, { headers: authHeaders(), signal: AbortSignal.timeout(timeoutMs) });

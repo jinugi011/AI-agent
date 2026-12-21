@@ -557,6 +557,7 @@ class ChatPanel(private val project: Project) : Disposable {
         when (c.action) {
             "viewer" -> return com.intellij.ide.BrowserUtil.browse(Clients.page("viewer3d"))
             "pick" -> return pickImage3d { make3d(c, it) }
+            "copy" -> return copy3d(null)
             "status", "cancel", "save" -> {
                 val j = Clients.get("/api/model3d/jobs").getAsJsonArray("jobs").firstOrNull()?.asJsonObject
                     ?: return notice("아직 만든 3D 모델이 없습니다.\n\n" + Model3D.HELP)
@@ -605,6 +606,7 @@ class ChatPanel(private val project: Project) : Disposable {
             add("그림 파일로 만들기…" to { pickImage3d { ask3d(it) } })
             add("글로 만들기…" to { ask3d(null) })
             add("만든 모델에 리깅 · 동작 넣기 · 정밀도 바꾸기…" to { more3d() })
+            add("기존 에셋에서 리깅 · 동작 복사…" to { copy3d(null) })
             for ((label, word) in listOf("진행 상태" to "상태", "최근 결과를 프로젝트에 저장" to "저장", "모델 뷰어 열기 (브라우저)" to "뷰어", "진행 중인 작업 취소" to "취소"))
                 add(label to { command3d(word, emptyList()) })
             add("Claude 등 외부 AI 연결 (MCP)…" to { ApplicationManager.getApplication().invokeLater { connectAgents(project) } })
@@ -674,7 +676,8 @@ class ChatPanel(private val project: Project) : Disposable {
         }
         choose("이어서 작업할 모델", jobs.map { "${Model3D.title(it)}   ${Model3D.describe(it).lines()[1]}" to it }) { job ->
             choose(Model3D.title(job), Model3D.more(job)) { upTo ->
-                if (upTo == "refine") choose("${Model3D.title(job)} — 정밀도", Model3D.details(Model3D.character(job)).map { (id, label) -> label to id }) { detail ->
+                if (upTo == "copy") copy3d(job)
+                else if (upTo == "refine") choose("${Model3D.title(job)} — 정밀도", Model3D.details(Model3D.character(job)).map { (id, label) -> label to id }) { detail ->
                     choose("${Model3D.title(job)} — 텍스처", Model3D.TEXTURE.map { (size, label) -> label to size }) { size ->
                         val j = Clients.post("/api/model3d/jobs", mapOf("from_job" to Model3D.id(job), "detail" to detail, "texture_size" to size, "source" to "ide"))
                         notice(Model3D.describe(j)); follow3d(j)
@@ -686,6 +689,39 @@ class ChatPanel(private val project: Project) : Disposable {
                 else start(job, upTo, "")
             }
         }
+    }
+
+    /** 기존 에셋의 리깅·동작을 만든 캐릭터에 옮긴다. to 를 안 주면 받을 모델부터 고른다 */
+    private fun copy3d(to: com.google.gson.JsonObject?) {
+        val jobs = Clients.get("/api/model3d/jobs").getAsJsonArray("jobs").map { it.asJsonObject }
+        if (to == null) {
+            val rows = jobs.filter(Model3D::canCopy)
+            if (rows.isEmpty()) return notice("리깅 · 동작을 옮겨 받을 사람형 모델이 없습니다. 먼저 캐릭터를 만드세요.")
+            return choose("리깅 · 동작을 옮겨 받을 모델", rows.map { "${Model3D.title(it)}   ${Model3D.describe(it).lines()[1]}" to it }) { copy3d(it) }
+        }
+        fun start(source: String) = choose("${Model3D.title(to)} — 무엇을 옮길까요", Model3D.COPY_MODE.map { (id, label) -> label to id }) { mode ->
+            val j = Clients.post("/api/model3d/jobs", mapOf("from_job" to Model3D.id(to), "copy_from" to source, "copy_mode" to mode, "source" to "ide"))
+            notice(Model3D.describe(j)); follow3d(j)
+        }
+        val assets = Clients.get("/api/model3d/assets").getAsJsonArray("assets").map { it.asJsonObject }
+        choose("${Model3D.title(to)} ← 원본", listOf("FBX · GLB 파일 가져오기…" to "") + Model3D.copySources(assets, jobs, Model3D.id(to))) { source ->
+            if (source.isEmpty()) importAsset3d { start(it) } else start(source)
+        }
+    }
+
+    /** FBX · GLB 를 고르게 하고 서버에서 뼈대와 동작만 뽑는다. 뽑은 에셋의 id 를 넘긴다 */
+    private fun importAsset3d(use: (String) -> Unit) = ApplicationManager.getApplication().invokeLater {
+        val d = com.intellij.openapi.fileChooser.FileChooserDescriptor(true, false, false, false, false, false)
+            .withTitle("Yang Coding: 리깅 · 동작을 가져올 에셋").withDescription("사람형 캐릭터의 FBX · GLB, 250MB 까지")
+            .withFileFilter { it.extension?.lowercase() in Model3D.ASSETS }
+        com.intellij.openapi.fileChooser.FileChooser.chooseFile(d, project, null) { f -> pooled { safe3d {
+            val p = f.toNioPath()
+            if (Files.size(p) > 250L * 1024 * 1024) error("파일은 250MB 까지 쓸 수 있습니다")
+            notice("'${f.name}' 에서 뼈대와 동작을 읽는 중입니다…")
+            val a = Clients.upload("/api/model3d/assets?name=" + java.net.URLEncoder.encode(f.name, Charsets.UTF_8).replace("+", "%20"), p)
+            notice("'${a.get("name").asString}' 에서 뼈 ${a.get("bones").asInt}개, 동작 ${a.getAsJsonArray("clips").size()}개를 읽었습니다.")
+            use(Model3D.id(a))
+        } } }
     }
 
     private fun save3d(j: com.google.gson.JsonObject, folder: String) {

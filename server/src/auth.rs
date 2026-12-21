@@ -47,6 +47,8 @@ const REMOTE_ALLOW: &[(&str, &str)] = &[
     ("POST", r"/api/vision/inspect"),
     ("GET", r"/api/index/status"),
     ("POST", r"/api/model3d/images"),
+    ("GET", r"/api/model3d/assets"),
+    ("POST", r"/api/model3d/assets"),
     ("GET", r"/api/model3d/jobs(/[0-9a-f]{32})?"),
     ("POST", r"/api/model3d/jobs(/[0-9a-f]{32}/(cancel|bones))?"),
     ("GET", r"/api/model3d/jobs/[0-9a-f]{32}/(preview\.png|files/(picture\.png|(model|finished|rigged|animated|copied)\.glb))"),
@@ -240,6 +242,9 @@ mod tests {
 
     #[test]
     fn allowlist_matches_whole_path() {
+        assert!(remote_allowed("GET", "/api/model3d/assets") && remote_allowed("POST", "/api/model3d/assets"));
+        assert!(!remote_allowed("POST", "/api/model3d/assets/0123456789abcdef0123456789abcdef/delete"));
+        assert!(!remote_allowed("POST", "/api/model3d/delete-many"));
         assert!(remote_allowed("POST", "/api/llm/generate"));
         assert!(remote_allowed("DELETE", "/api/rules/r0123abcd"));
         assert!(!remote_allowed("POST", "/api/engine/start"));

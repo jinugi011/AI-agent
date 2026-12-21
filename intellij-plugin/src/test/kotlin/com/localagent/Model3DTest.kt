@@ -26,4 +26,20 @@ class Model3DTest {
         assertEquals("Claude", Model3D.starter(j))
         assertEquals("_a_b_c", Model3D.safeName("../a/b:c"))
     }
+
+    @Test fun `리깅 동작 복사`() {
+        fun job(id: String, downloads: String, missing: String = "false") =
+            JsonParser.parseString("""{"id":"$id","title":"기수","kind":"character","steps":["copied"],"status":"done","error":"","downloads":$downloads,"missing":$missing,"elapsed":3}""").asJsonObject
+        val j = job("a", """{"model":"/m","rigged":"/r","copied":"/c"}""")
+        assertEquals("copy", Model3D.parse("복사").action)
+        assertEquals("make", Model3D.parse("copy of a sword").action)
+        assertEquals("copied" to "/c", Model3D.result(j))
+        assertTrue(Model3D.describe(j).contains("✓ 리깅·동작 복사"))
+        assertTrue(Model3D.more(j).any { it.second == "copy" })
+        assertEquals(false, Model3D.canCopy(job("a", """{"model":"/m"}""", "true")))
+        val asset = JsonParser.parseString("""{"id":"f","name":"Ally","bones":141,"clips":["Run","Idle"]}""").asJsonObject
+        val from = Model3D.copySources(listOf(asset), listOf(j, job("b", """{"rigged":"/r"}"""), job("c", """{"rigged":"/r"}""", "true"), job("d", """{"model":"/m"}""")), "a")
+        assertEquals(listOf("f", "b"), from.map { it.second })
+        assertTrue(from[0].first.contains("뼈 141개 · 동작 2개"))
+    }
 }

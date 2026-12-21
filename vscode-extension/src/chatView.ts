@@ -2,7 +2,7 @@
 import { ApprovalKind } from './agentWorkflow';
 import * as path from 'path';
 import * as vscode from 'vscode';
-import { BONES, DETAIL, TEXTURE, Cmd3D, active3d, describe3d, HELP_3D, Job3D, lastStep, more3d, MOVES, parse3d, safeName, starter3d } from './model3d';
+import { Asset3D, BONES, canCopy3d, copySources, COPY_MODE, DETAIL, TEXTURE, Cmd3D, active3d, describe3d, HELP_3D, Job3D, lastStep, more3d, MOVES, parse3d, safeName, starter3d } from './model3d';
 import { AgentEvent, AgentLog, AgentSession, Attachment, EditorContext } from './agent';
 import { backend, engine, isRemote, lastBackendError, serverUrl, getDefaultServer, refreshServerTimeouts, timeouts } from './clients';
 import { analyzeProject, ensureRemoteIndex, remoteProjectName } from './remoteIndex';
@@ -662,6 +662,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     const c = parse3d(arg);
     const latest = async () => (await backend.get<{ jobs: Job3D[] }>('/api/model3d/jobs')).jobs[0] as Job3D | undefined;
     if (c.action === 'viewer') { await vscode.env.openExternal(vscode.Uri.parse(backend.page('viewer3d'))); return; }
+    if (c.action === 'copy') return this.copy3d();
     if (c.action === 'status' || c.action === 'cancel' || c.action === 'save') {
       const j = await latest();
       if (!j) return say('아직 만든 3D 모델이 없습니다.\n\n' + HELP_3D);
@@ -706,6 +707,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         item('pick', '$(folder-opened) 그림 파일로 만들기', 'PNG · JPG · WebP'),
         item('text', '$(edit) 글로 만들기', '설명을 적으면 그림부터 그립니다'),
         item('more', '$(person) 만든 모델에 리깅 · 동작 넣기 · 정밀도 바꾸기', '웹이나 Claude 가 만든 것도 가능'),
+        item('copy', '$(combine) 기존 에셋에서 리깅 · 동작 복사', '만든 모델 · FBX · GLB → 만든 캐릭터'),
         line,
         item('status', '$(pulse) 진행 상태'), item('save', '$(save) 최근 결과를 프로젝트에 저장', 'assets/models'),
         item('viewer', '$(eye) 모델 뷰어 열기', '브라우저'), item('cancel', '$(circle-slash) 진행 중인 작업 취소'),
@@ -718,6 +720,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         case 'pick': { const image = await this.pickImage3d(); return image && this.ask3d(image); }
         case 'text': return this.ask3d();
         case 'more': return this.more3d();
+        case 'copy': return this.copy3d();
         case 'status': return this.command3d('상태', []);
         case 'save': return this.command3d('저장', []);
         case 'viewer': return this.command3d('뷰어', []);
@@ -824,6 +827,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     if (!row) return;
     const todo = await vscode.window.showQuickPick(more3d(row.j).map(([label, id]) => ({ label, id })), { title: row.label });
     if (!todo) return;
+    if (todo.id === 'copy') return this.copy3d(row.j);
     if (todo.id === 'refine') {
       const fine = await this.askDetail(row.label, row.j.kind !== 'prop');
       if (!fine) return;
@@ -843,6 +847,41 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     const j = await backend.post<Job3D>('/api/model3d/jobs', { from_job: row.j.id, up_to: todo.id, move: move?.id ?? '', source: 'ide' });
     this.post({ type: 'notice', level: 'info', text: describe3d(j) });
     this.follow3d(j);
+  }
+
+  /** 기존 에셋의 리깅·동작을 만든 캐릭터에 옮긴다. to 를 안 주면 받을 모델부터 고른다 */
+  private async copy3d(to?: Job3D) {
+    const { jobs } = await backend.get<{ jobs: Job3D[] }>('/api/model3d/jobs');
+    if (!to) {
+      const rows = jobs.filter(canCopy3d).map((j) => ({ label: j.title, description: describe3d(j).split('\n')[1], j }));
+      if (!rows.length) { this.post({ type: 'notice', level: 'info', text: '리깅 · 동작을 옮겨 받을 사람형 모델이 없습니다. 먼저 캐릭터를 만드세요.' }); return; }
+      to = (await vscode.window.showQuickPick(rows, { title: '리깅 · 동작 복사 (1/3) — 옮겨 받을 모델' }))?.j;
+      if (!to) return;
+    }
+    const { assets } = await backend.get<{ assets: Asset3D[] }>('/api/model3d/assets');
+    const from = await vscode.window.showQuickPick([
+      { id: '', label: '$(folder-opened) FBX · GLB 파일 가져오기…', description: '뼈대와 동작만 서버에 남깁니다' },
+      ...copySources(assets, jobs, to.id),
+    ], { title: `${to.title} ← 원본 (2/3)`, placeHolder: '뼈대와 동작을 가져올 사람형 에셋을 고르세요', matchOnDescription: true });
+    if (!from) return;
+    const source = from.id || (await this.importAsset3d())?.id;
+    if (!source) return;
+    const mode = await vscode.window.showQuickPick(COPY_MODE.map(([id, label, detail]) => ({ id, label, detail })), { title: `${to.title} — 무엇을 옮길까요 (3/3)`, ignoreFocusOut: true });
+    if (!mode) return;
+    const j = await backend.post<Job3D>('/api/model3d/jobs', { from_job: to.id, copy_from: source, copy_mode: mode.id, source: 'ide' });
+    this.post({ type: 'notice', level: 'info', text: describe3d(j) });
+    this.follow3d(j);
+  }
+
+  private async importAsset3d(): Promise<Asset3D | undefined> {
+    const [uri] = await vscode.window.showOpenDialog({ title: 'Yang Coding: 리깅 · 동작을 가져올 에셋', openLabel: '가져오기', filters: { '3D 에셋': ['fbx', 'glb'] } }) ?? [];
+    if (!uri) return undefined;
+    if ((await vscode.workspace.fs.stat(uri)).size > 250 * 1024 * 1024) throw new Error('파일은 250MB 까지 쓸 수 있습니다');
+    const name = path.basename(uri.path);
+    const a = await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: `${name}: 뼈대와 동작을 읽는 중…` },
+      async () => backend.upload<Asset3D>(`/api/model3d/assets?name=${encodeURIComponent(name)}`, await vscode.workspace.fs.readFile(uri)));
+    this.post({ type: 'notice', level: 'info', text: `'${a.name}' 에서 뼈 ${a.bones}개, 동작 ${a.clips.length}개를 읽었습니다.` });
+    return a;
   }
 
   private async save3d(j: Job3D, folder: string) {
