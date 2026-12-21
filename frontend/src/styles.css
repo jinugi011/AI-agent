@@ -1235,7 +1235,7 @@ a.ra-btn.disabled { opacity: .45; }
 .m3-switch { grid-template-columns: minmax(0, 760px); }
 .m3-switch .aw-link small { white-space: normal; }
 .aw-form .m3-drop { margin: 12px 0; }
-.m3-page { grid-template-columns: minmax(220px, 300px) minmax(0, 1fr); }
+.m3-page { grid-template-columns: minmax(260px, 380px) minmax(0, 1fr); }
 .m3-page > .aw-error { grid-column: 1 / -1; }
 .m3-page h4 { margin: 16px 0 6px; font-size: 13px; opacity: 0.75; }
 .m3-page .aw-link { min-width: 0; }
@@ -1251,3 +1251,18 @@ a.ra-btn.disabled { opacity: .45; }
 .status-dot.off { background: #8a93a6; box-shadow: none; }
 .engine-toggle { width: 100%; margin: 0 0 14px; padding: 10px; }
 button.m3-delete { color: #ff9d9d; border-color: rgba(255, 120, 120, 0.45); }
+
+.m3-storage { grid-column: 1 / -1; padding-block: 10px; }
+.m3-storage .m3-bar { margin: 0; font-size: 14px; }
+.m3-storage .tm-help { margin: 8px 0 0; overflow-wrap: anywhere; }
+.m3-gap { flex: 1; }
+.m3-bulk { margin: 0 0 8px; }
+.m3-scroll { color-scheme: dark; max-height: 300px; overflow-y: auto; scrollbar-gutter: stable; padding-right: 4px; }
+.m3-scroll.aw-list { margin: 0 0 18px; }
+.m3-page .m3-bulk { margin-top: 16px; }
+.m3-scroll.tall { max-height: max(320px, calc(100vh - 420px)); }
+.m3-scroll li > input[type='checkbox'] { width: auto; flex: none; margin: 0; }
+
+.m3-copy { margin-top: 12px; }
+.m3-copy summary { cursor: pointer; font-weight: 700; }
+.m3-copy .field { margin-top: 8px; }

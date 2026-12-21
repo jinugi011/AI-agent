@@ -120,12 +120,14 @@ fn tools() -> Value {
                 "texture_size": {"type": "integer", "enum": [512, 1024, 2048, 4096], "description": "Texture of the finished model (default 2048). 4096 = sharper patterns and ornaments, bigger file"},
                 "height_m": {"type": "number", "description": "Real height in metres (default 1.8 for a character)"},
                 "bone_names": {"type": "string", "enum": ["numbered", "unity"], "default": "numbered"},
-                "rig_detail": {"type": "string", "enum": ["full", "knuckles", "body"], "description": "Finger bones: full = every finger joint (about 52 bones), knuckles = one bone per finger (about 32), body = no fingers (about 22, for mobile or distant characters). Default full. Can be changed later without rigging again"}
+                "rig_detail": {"type": "string", "enum": ["full", "knuckles", "body"], "description": "Finger bones: full = every finger joint (about 52 bones), knuckles = one bone per finger (about 32), body = no fingers (about 22, for mobile or distant characters). Default full. Can be changed later without rigging again"},
+                "copy_from": {"type": "string", "description": "Copy the skeleton and all animations of an existing humanoid asset onto this model: absolute path of an .fbx or .glb on the server Mac, or the job_id of another rigged 3D job. Works between different body shapes and bone names. Happens after rigging; do not combine with move"},
+                "copy_mode": {"type": "string", "enum": ["rig", "motion"], "default": "rig", "description": "rig = the result gets the source's bone names and hierarchy (fitted to this body) plus its animations, so it fits the same game animator; motion = keep this model's own skeleton and add only the animations"}
             }}
         },
         {
             "name": "model3d_continue",
-            "description": "Continue a finished 3D job, whoever made it (you, the user on the web page or in the IDE): clean it up, rig it, or add/replace an animation, reusing the files already made (minutes, not a new model). Example: the user says 'make the one I just made walk' -> model3d_list, then model3d_continue with that job_id and move='walk'. Returns a new job id; poll model3d_status. Rigging and animation work on characters only.",
+            "description": "Continue a finished 3D job, whoever made it (you, the user on the web page or in the IDE): clean it up, rig it, add/replace an animation, or copy the rig and animations of an existing asset (copy_from), reusing the files already made (minutes, not a new model). Example: the user says 'make the one I just made walk' -> model3d_list, then model3d_continue with that job_id and move='walk'. Returns a new job id; poll model3d_status. Rigging and animation work on characters only.",
             "inputSchema": {"type": "object", "properties": {
                 "job_id": {"type": "string", "description": "From model3d_list"},
                 "up_to": {"type": "string", "enum": ["finished", "rigged", "animated"], "description": "Default: animated when move is given, otherwise the next step"},
@@ -134,7 +136,9 @@ fn tools() -> Value {
                 "detail": {"type": "string", "enum": ["light", "game", "more", "high", "hero"], "description": "Finish the same 3D model again at this detail, then rig/animate it again if it was (same meaning and defaults as in model3d_create: what you leave out becomes 40k triangles and a 2048 texture). Height and bone names are kept"},
                 "faces": {"type": "integer", "minimum": 1000, "maximum": 200000, "description": "Exact triangle count of the finished model, instead of the count that detail gives (default 40000). Lower it for mobile or crowds, raise it for close-ups; for hero it is the body alone"},
                 "texture_size": {"type": "integer", "enum": [512, 1024, 2048, 4096], "description": "Texture of the finished model (default 2048). 4096 = sharper patterns and ornaments, bigger file"},
-                "rig_detail": {"type": "string", "enum": ["full", "knuckles", "body"], "description": "Finger bones: full = every finger joint (about 52 bones), knuckles = one bone per finger (about 32), body = no fingers (about 22, for mobile or distant characters). Given alone for an already rigged job, it changes that job's files at once, without a new job"}
+                "rig_detail": {"type": "string", "enum": ["full", "knuckles", "body"], "description": "Finger bones: full = every finger joint (about 52 bones), knuckles = one bone per finger (about 32), body = no fingers (about 22, for mobile or distant characters). Given alone for an already rigged job, it changes that job's files at once, without a new job"},
+                "copy_from": {"type": "string", "description": "Copy the skeleton and all animations of an existing humanoid asset onto this model: absolute path of an .fbx or .glb on the server Mac, or the job_id of another rigged 3D job. Works between different body shapes and bone names. For an already rigged job this takes under a minute and needs no 3D engine; otherwise the job is rigged first. Do not combine with move"},
+                "copy_mode": {"type": "string", "enum": ["rig", "motion"], "default": "rig", "description": "rig = the result gets the source's bone names and hierarchy (fitted to this body) plus its animations, so it fits the same game animator; motion = keep this model's own skeleton and add only the animations"}
             }, "required": ["job_id"]}
         },
         {
@@ -500,6 +504,7 @@ async fn model3d_create(s: &AppState, a: &Value, client: &str, local: bool) -> R
     req.prompt = arg_str(a, "description");
     req.source = format!("mcp:{client}");
     req.from_job.clear();
+    copy_allowed(&req.copy_from, local)?;
     let images = [!path.is_empty(), !b64.is_empty(), !req.image_id.is_empty()].iter().filter(|x| **x).count();
     if images > 1 || (images == 0 && req.prompt.is_empty()) {
         return Err("give one of image_path, image_id, image_base64 (with an optional description of changes), or a description alone".into());
@@ -528,12 +533,20 @@ async fn model3d_create(s: &AppState, a: &Value, client: &str, local: bool) -> R
     started(s.studio.submit(req))
 }
 
+/// 파일 경로는 이 맥에서 온 요청만 쓴다
+fn copy_allowed(from: &str, local: bool) -> Result<(), String> {
+    if from.starts_with('/') && !local {
+        return Err("a file path in copy_from only works on the server Mac. From another computer, use a job_id, or ask the user to upload the asset on the web page ('3D 만들기' -> 리깅·동작 복사).".into());
+    }
+    Ok(())
+}
+
 fn started(r: Result<Value, String>) -> Result<String, String> {
     let j = r.map_err(|e| if e.starts_with("another 3D job") { format!("{e}. Wait for it with model3d_status (wait_seconds), then try again; do not cancel it unless the user asks.") } else { e })?;
     Ok(format!("Started 3D job {} (steps: {}).\nPoll model3d_status with this job_id. The user sees the progress in the IDE chat and on the web page.", j["id"].as_str().unwrap_or(""), j["steps"]))
 }
 
-async fn model3d_continue(s: &AppState, a: &Value, client: &str) -> Result<String, String> {
+async fn model3d_continue(s: &AppState, a: &Value, client: &str, local: bool) -> Result<String, String> {
     let req = crate::studio::JobReq {
         from_job: arg_str(a, "job_id"),
         detail: arg_str(a, "detail"),
@@ -543,13 +556,16 @@ async fn model3d_continue(s: &AppState, a: &Value, client: &str) -> Result<Strin
         motion: arg_str(a, "move"),
         bone_names: arg_str(a, "bone_names"),
         rig_detail: arg_str(a, "rig_detail"),
+        copy_from: arg_str(a, "copy_from"),
+        copy_mode: arg_str(a, "copy_mode"),
         source: format!("mcp:{client}"),
         ..Default::default()
     };
     if req.from_job.is_empty() {
         return Err("job_id is required (see model3d_list)".into());
     }
-    let rigged = s.studio.job(&req.from_job).is_some_and(|j| j["files"]["rigged"].is_string());
+    copy_allowed(&req.copy_from, local)?;
+    let rigged = req.copy_from.is_empty() && s.studio.job(&req.from_job).is_some_and(|j| j["files"]["rigged"].is_string());
     if rigged && !req.rig_detail.is_empty() && req.up_to.is_empty() && req.motion.is_empty() && req.bone_names.is_empty() && req.detail.is_empty() && req.faces.is_none() && req.texture_size.is_none() {
         let j = s.studio.set_bones(&req.from_job, &req.rig_detail).await?;
         return Ok(format!("Done, no new job needed. The files of this job now have the chosen bones:\n{}", serde_json::to_string_pretty(&j).unwrap_or_default()));
@@ -558,7 +574,7 @@ async fn model3d_continue(s: &AppState, a: &Value, client: &str) -> Result<Strin
 }
 
 async fn model3d_status(s: &AppState, a: &Value, progress: &Progress) -> Result<Value, String> {
-    let get = |id: &str| s.studio.job(id).ok_or_else(|| "no such 3D job (only the last 20 are kept; files stay in image-to-3dlab/output)".to_string());
+    let get = |id: &str| s.studio.job(id).ok_or_else(|| "no such 3D job (only the last 100 are kept; files stay in image-to-3dlab/output)".to_string());
     let mut j = get(&arg_str(a, "job_id"))?;
     let id = j["id"].as_str().unwrap_or("").to_string();
     let wait = a["wait_seconds"].as_u64().unwrap_or(0).min(1800);
@@ -595,8 +611,8 @@ async fn call_tool(s: &AppState, name: &str, a: &Value, client: &str, progress: 
         "ide_task" => ide_task(s, a, client, progress).await,
         "get_task" => s.tasks.get(&arg_str(a, "task_id")).map(|t| describe_task(&t)).map_err(|e| e.1),
         "model3d_create" => model3d_create(s, a, client, local).await,
-        "model3d_continue" => model3d_continue(s, a, client).await,
-        "model3d_list" => Ok(serde_json::to_string_pretty(&s.studio.jobs_public()).unwrap_or_default()),
+        "model3d_continue" => model3d_continue(s, a, client, local).await,
+        "model3d_list" => Ok(serde_json::to_string_pretty(&s.studio.jobs_public().into_iter().take(20).collect::<Vec<_>>()).unwrap_or_default()),
         "model3d_cancel" => s.studio.cancel(&arg_str(a, "job_id")).await.map(|_| "Cancelling. Files finished so far are kept.".to_string()),
         other => Err(format!("unknown tool '{other}'")),
     };
@@ -628,7 +644,7 @@ pub async fn handle(s: &AppState, msg: &Value, client: &str, progress: &Progress
                 "protocolVersion": v,
                 "capabilities": {"tools": {"listChanged": false}},
                 "serverInfo": {"name": "yang-coding", "title": "Yang Coding (local Qwen coding model)", "version": env!("CARGO_PKG_VERSION")},
-                "instructions": "Local coding sub-agent on the user's Mac. Use search_code to find code, code_task to get a patch from the local model (you apply it), ide_task to let the IDE agent edit and verify files. model3d_create turns a picture from the chat (or a description) into a textured, rigged 3D model (the coding model is off while it runs); model3d_list shows every 3D job including the user's own, and model3d_continue adds rigging or an animation to one of them. Write tasks in English."
+                "instructions": "Local coding sub-agent on the user's Mac. Use search_code to find code, code_task to get a patch from the local model (you apply it), ide_task to let the IDE agent edit and verify files. model3d_create turns a picture from the chat (or a description) into a textured, rigged 3D model (the coding model is off while it runs); model3d_list shows every 3D job including the user's own, and model3d_continue adds rigging or an animation to one of them, or copies the rig and animations of an existing FBX/GLB asset onto it (copy_from). Write tasks in English."
             }))
         }
         "ping" => ok(&id, json!({})),

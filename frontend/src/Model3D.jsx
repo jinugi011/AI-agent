@@ -1,7 +1,9 @@
 import { lazy, Suspense, useCallback, useEffect, useState } from 'react';
+import CopyRig from './CopyRig';
+import { BulkBar, StorageBar, toggle } from './Storage3D';
 
 const Viewer3D = lazy(() => import('./Viewer3D'));
-const STEP = { picture: '그림', model: '3D · 텍스처', finished: '정리', rigged: '리깅', animated: '동작' };
+const STEP = { picture: '그림', model: '3D · 텍스처', finished: '정리', rigged: '리깅', animated: '동작', copied: '리깅·동작 복사' };
 const STATUS = { preparing: '준비 중', running: '진행 중', done: '완료', error: '실패', cancelled: '취소됨' };
 const LOOK = { done: 'passed', error: 'failed', running: 'running', preparing: 'queued' };
 const BONES = [['full', '정밀 — 손가락 마디까지 (약 52개)'], ['knuckles', '보통 — 손가락마다 1개 (약 32개)'], ['body', '간단 — 손가락 없이 (약 22개)']];
@@ -24,6 +26,8 @@ export default function Model3D({ apiBase }) {
   const [over, setOver] = useState(false);
   const [form, setForm] = useState({ prompt: '', name: '', kind: 'character', up_to: 'rigged', detail: 'game', texture_size: 2048, bone_names: 'numbered', rig_detail: 'full' });
   const [picked, setPicked] = useState('');
+  const [checked, setChecked] = useState(() => new Set());
+  const [wiped, setWiped] = useState(0);
 
   const call = useCallback(async (path, options) => {
     const r = await fetch(`${apiBase}${path}`, options);
@@ -80,6 +84,7 @@ export default function Model3D({ apiBase }) {
   return (
     <div className="aw-grid tm-grid">
       {error && <div className="aw-error" role="alert">{error}</div>}
+      <StorageBar apiBase={apiBase} stamp={`${wiped}/${jobs.length}/${working}`} onError={setError} />
       <section className="panel aw-card">
         <div className="panel-header"><h3>새로 만들기</h3><span>코딩 모델(Qwen4)은 꺼집니다</span></div>
         <form className="aw-form" onSubmit={submit}>
@@ -133,6 +138,19 @@ export default function Model3D({ apiBase }) {
       </section>
 
       <section className="panel aw-card">
+        {jobs.length > 0 && (
+          <>
+            <BulkBar apiBase={apiBase} field="jobs" what="작업" ids={jobs.filter((j) => !active(j)).map((j) => j.id)} checked={checked} setChecked={setChecked}
+              onError={setError} onDone={() => { setPicked(''); setWiped((n) => n + 1); load(); }} />
+            <ul className="aw-list m3-scroll" tabIndex={0} aria-label="만든 3D 작업">
+            {jobs.map((j) => (
+              <li key={j.id} className={j.id === job.id ? 'selected' : ''}>
+                <input type="checkbox" aria-label={`${j.title} 고르기`} disabled={active(j)} checked={checked.has(j.id)} onChange={() => setChecked(toggle(checked, j.id))} />
+                <button type="button" className="aw-link" onClick={() => setPicked(j.id)}><strong>{j.title}</strong><small>{time(j.elapsed)}{j.missing && ' · 파일 없음'}</small></button>
+                <span className={`aw-status ${LOOK[j.status] ?? ''}`}>{STATUS[j.status]}</span>
+              </li>))}
+            </ul>
+          </>)}
         {job ? <Result key={job.id} job={job} apiBase={apiBase} busy={busy || working}
             onBones={(rig_detail) => act(() => call(`/api/model3d/jobs/${job.id}/bones`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ rig_detail }) }))}
             onMore={(more) => act(async () => {
@@ -143,14 +161,6 @@ export default function Model3D({ apiBase }) {
               act(async () => { await call(`/api/model3d/jobs/${job.id}/delete`, { method: 'POST' }); if (!active(job)) setPicked(''); });
             }} onCancel={() => act(() => call(`/api/model3d/jobs/${job.id}/cancel`, { method: 'POST' }))} />
           : <p className="aw-empty">{st ? '아직 만든 3D 모델이 없습니다.' : '불러오는 중…'}</p>}
-        {jobs.length > 1 && (
-          <ul className="aw-list" style={{ marginTop: 18 }}>
-            {jobs.map((j) => (
-              <li key={j.id} className={j.id === job.id ? 'selected' : ''}>
-                <button type="button" className="aw-link" onClick={() => setPicked(j.id)}><strong>{j.title}</strong><small>{time(j.elapsed)}</small></button>
-                <span className={`aw-status ${LOOK[j.status] ?? ''}`}>{STATUS[j.status]}</span>
-              </li>))}
-          </ul>)}
       </section>
     </div>
   );
@@ -161,7 +171,7 @@ function Result({ job, apiBase, busy, onCancel, onDelete, onMore, onBones }) {
   const [move, setMove] = useState('walk');
   const [detail, setDetail] = useState('high');
   const [texture, setTexture] = useState(4096);
-  const models = ['model', 'finished', 'rigged', 'animated'].filter((s) => job.downloads[s]);
+  const models = ['model', 'finished', 'rigged', 'animated', 'copied'].filter((s) => job.downloads[s]);
   const shown = models.includes(step) ? step : models[models.length - 1];
   return (
     <>
@@ -206,6 +216,8 @@ function Result({ job, apiBase, busy, onCancel, onDelete, onMore, onBones }) {
               <button type="button" className="secondary aw-small" disabled={busy} onClick={() => onMore({ up_to: 'animated', move })}>동작 넣기</button>
             </>)}
         </div>)}
+      {!active(job) && job.downloads.model && job.kind === 'character' && (
+        <CopyRig apiBase={apiBase} busy={busy} rigged={!!job.downloads.rigged} self={job.files} onCopy={(copy_from, copy_mode) => onMore({ copy_from, copy_mode })} />)}
       {!active(job) && job.downloads.model && (
         <div className="m3-bar"><strong>다시 정리</strong>
           <select aria-label="정밀도" value={detail} onChange={(e) => setDetail(e.target.value)}>{options(DETAIL.filter(([id]) => id !== 'hero' || job.kind === 'character'))}</select>
