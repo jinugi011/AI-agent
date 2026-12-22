@@ -53,7 +53,8 @@ if step == "cut":
     clip, rate = frames_of(video)
     if not clip:
         raise SystemExit("NO_FRAMES")
-    clip[0].convert("RGB").save(out / "poster.png")
+    if opt.get("poster", True):
+        clip[0].convert("RGB").save(out / "poster.png")
     made = {"frames": len(clip), "seconds": round(len(clip) / float(rate), 2), "size": list(clip[0].size)}
     if opt.get("prev"):
         before, _ = frames_of(opt["prev"])

@@ -986,11 +986,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     if (!shape) return;
     const camera = await vscode.window.showQuickPick(CAMERAS_2D.map(([id, label]) => ({ label, id })), { title, placeHolder: '카메라' });
     if (!camera) return;
-    const len = await vscode.window.showQuickPick(LENGTH_2D.cutscene.map(([n, label, description]) => ({ label, description: shape.id === 'small' ? '작은 화면이라 더 빠름' : description, n })), { title, placeHolder: '길이' });
+    const len = await vscode.window.showQuickPick(LENGTH_2D.cutscene.map(([n, label, description]) => ({ label, description: shape.id === 'small' ? `${description} · 작은 화면이라 약 절반` : description, n })), { title, placeHolder: '길이 (5초가 넘으면 5초씩 이어 만듭니다)' });
     if (!len) return;
     const prompt = await vscode.window.showInputBox({ title, prompt: '장면에서 일어나는 일 (영어로 쓰면 더 정확합니다 · 장면 바꿈 없이 한 번에)', placeHolder: 'The swordsman draws his glowing blue sword as red lanterns flicker', validateInput: (v) => (v.trim() ? undefined : '장면을 적으세요') });
     if (!prompt) return;
-    await this.make2d({ kind: 'cutscene', shape: shape.id, camera: camera.id, frames: len.n, prompt: prompt.trim() }, image);
+    await this.make2d({ kind: 'cutscene', shape: shape.id, camera: camera.id, seconds: len.n, prompt: prompt.trim() }, image);
   }
 
   private async askSprite(attached?: { name: string; data: string }) {
@@ -1018,7 +1018,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     if (!len) return;
     const prompt = await vscode.window.showInputBox({ title: row.label, prompt: '다음 장면에서 일어나는 일 (영어 권장)', validateInput: (v) => (v.trim() ? undefined : '장면을 적으세요') });
     if (!prompt) return;
-    await this.make2d({ kind: 'cutscene', from_job: row.j.id, camera: camera.id, frames: len.n, prompt: prompt.trim() });
+    await this.make2d({ kind: 'cutscene', from_job: row.j.id, camera: camera.id, seconds: len.n, prompt: prompt.trim() });
   }
 
   private async make2d(body: Record<string, unknown>, image?: { name: string; data: string }) {

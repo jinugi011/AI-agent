@@ -2,9 +2,10 @@ import { useCallback, useEffect, useState } from 'react';
 
 const STATUS = { preparing: '준비 중', running: '진행 중', done: '완료', error: '실패', cancelled: '취소됨' };
 const LOOK = { done: 'passed', error: 'failed', running: 'running', preparing: 'queued' };
-const LENGTH = { cutscene: [[49, '2초'], [81, '3.4초'], [121, '5초']], sprite: [[17, '0.7초'], [33, '1.4초'], [49, '2초'], [81, '3.4초']] };
+// 컷신은 초: 5초가 넘으면 5초씩 이어 만든다 (최대 30초)
+const LENGTH = { cutscene: [[2, '2초'], [3.4, '3.4초'], [5, '5초'], [10, '10초 (5초 × 2)'], [15, '15초 (5초 × 3)'], [20, '20초 (5초 × 4)'], [30, '30초 (5초 × 6)']], sprite: [[17, '0.7초'], [33, '1.4초'], [49, '2초'], [81, '3.4초']] };
 // 이 맥(M3 Max)에서 잰 대략의 시간 (분): 길이 · 화면에 따라
-const GUESS = { cutscene: { 49: 6, 81: 12, 121: 22 }, sprite: { 17: 2, 33: 3, 49: 4, 81: 11 } };
+const GUESS = { cutscene: { 2: 6, 3.4: 12, 5: 22, 10: 45, 15: 68, 20: 90, 30: 135 }, sprite: { 17: 2, 33: 3, 49: 4, 81: 11 } };
 const active = (j) => ['preparing', 'running'].includes(j.status);
 const time = (s) => (s >= 60 ? `${Math.floor(s / 60)}분 ${Math.round(s % 60)}초` : `${Math.round(s)}초`);
 const who = (s) => (s?.startsWith('mcp:') ? ` · ${/claude/i.test(s) ? 'Claude' : '외부 AI'} 가 시작` : s === 'ide' ? ' · 플러그인에서 시작' : '');
@@ -19,7 +20,7 @@ export default function Anim2D({ apiBase }) {
   const [file, setFile] = useState(null);
   const [thumb, setThumb] = useState('');
   const [over, setOver] = useState(false);
-  const [form, setForm] = useState({ kind: 'cutscene', prompt: '', name: '', shape: 'wide', camera: 'static', move: 'idle', frames: 121, cells: 12, cell: 256, pixel: 0 });
+  const [form, setForm] = useState({ kind: 'cutscene', prompt: '', name: '', shape: 'wide', camera: 'static', move: 'idle', frames: 33, seconds: 5, cells: 12, cell: 256, pixel: 0 });
   const [picked, setPicked] = useState('');
 
   const call = useCallback(async (path, options) => {
@@ -56,7 +57,7 @@ export default function Anim2D({ apiBase }) {
   };
   const set = (k, num) => (e) => setForm({ ...form, [k]: num ? +e.target.value : e.target.value });
   const cut = form.kind === 'cutscene';
-  const kind = (k) => setForm({ ...form, kind: k, frames: k === 'cutscene' ? 121 : 33 });
+  const kind = (k) => setForm({ ...form, kind: k });
 
   const submit = (e) => {
     e.preventDefault();
@@ -64,7 +65,7 @@ export default function Anim2D({ apiBase }) {
     if (cut && !form.prompt.trim()) { setError('장면에서 무슨 일이 일어나는지 적으세요.'); return; }
     act(async () => {
       const body = { ...form };
-      if (cut) { delete body.move; delete body.cells; delete body.cell; delete body.pixel; } else { delete body.shape; delete body.camera; }
+      if (cut) { delete body.move; delete body.cells; delete body.cell; delete body.pixel; delete body.frames; } else { delete body.shape; delete body.camera; delete body.seconds; }
       if (file) {
         body.image_id = (await call('/api/model3d/images', { method: 'POST', body: file })).image_id;
         body.name = form.name || file.name.replace(/\.[^.]+$/, '');
@@ -76,7 +77,8 @@ export default function Anim2D({ apiBase }) {
   const jobs = list?.jobs ?? [];
   const working = jobs.some(active);
   const job = jobs.find((j) => j.id === picked) ?? jobs[0];
-  const guess = GUESS[form.kind][form.frames] && Math.round(GUESS[form.kind][form.frames] * (cut && form.shape === 'small' ? 0.55 : 1));
+  const len = cut ? form.seconds : form.frames;
+  const guess = GUESS[form.kind][len] && Math.round(GUESS[form.kind][len] * (cut && form.shape === 'small' ? 0.55 : 1));
 
   return (
     <div className="aw-grid tm-grid">
@@ -111,7 +113,7 @@ export default function Anim2D({ apiBase }) {
             <label className="field"><span>동작</span><select value={form.move} onChange={set('move')}>{opts.moves.map((m) => <option key={m.id} value={m.id}>{m.label}{m.loop ? ' · 반복' : ''}</option>)}</select></label>
           )}
           <div className="aw-row">
-            <label className="field"><span>길이</span><select value={form.frames} onChange={set('frames', true)}>{LENGTH[form.kind].map(([n, l]) => <option key={n} value={n}>{l}</option>)}</select></label>
+            <label className="field"><span>길이</span><select value={len} onChange={set(cut ? 'seconds' : 'frames', true)}>{LENGTH[form.kind].map(([n, l]) => <option key={n} value={n}>{l}</option>)}</select></label>
             {!cut && <label className="field"><span>시트 장 수</span><select value={form.cells} onChange={set('cells', true)}>{[8, 12, 16, 24, 0].map((n) => <option key={n} value={n}>{n || '전부'}</option>)}</select></label>}
           </div>
           {!cut && (
@@ -145,14 +147,14 @@ export default function Anim2D({ apiBase }) {
 
 function Result({ job, apiBase, busy, onCancel, onDelete, onSheet, onContinue }) {
   const f = (n) => job.files[n] && `${apiBase}${job.files[n]}`;
-  const [next, setNext] = useState({ prompt: '', camera: job.settings?.camera || 'static', frames: 121 });
+  const [next, setNext] = useState({ prompt: '', camera: job.settings?.camera || 'static', seconds: 5 });
   const [sheet, setSheet] = useState({ cells: job.sheet?.cells ?? 12, cell: job.sheet?.cell ?? 256, pixel: job.sheet?.pixel ?? 0, fps: job.sheet?.fps ?? 12 });
   const cut = job.kind === 'cutscene';
   const video = f('full.mp4') || f('clip.mp4');
   return (
     <>
       <div className="panel-header"><h3>{job.title}</h3><span className={`aw-status ${LOOK[job.status] ?? ''}`}>{STATUS[job.status]}</span></div>
-      <p className="tm-help">{cut ? '컷신' : '스프라이트'} · {job.settings?.width}×{job.settings?.height} · {job.settings?.frames}장 · {time(job.elapsed)}{who(job.source)}
+      <p className="tm-help">{cut ? '컷신' : '스프라이트'} · {job.settings?.width}×{job.settings?.height} · {cut && job.settings?.seconds ? `${job.settings.seconds}초${job.settings.parts?.length > 1 ? ` (${job.settings.parts.length}구간)` : ''}` : `${job.settings?.frames}장`} · {time(job.elapsed)}{who(job.source)}
         {active(job) && job.message && ` · ${job.message}`}</p>
       {active(job) && job.percent > 0 && <progress className="a2-progress" max={100} value={job.percent} />}
       {job.error && <div className="aw-error">{job.error}</div>}
@@ -182,7 +184,7 @@ function Result({ job, apiBase, busy, onCancel, onDelete, onSheet, onContinue })
           <div className="m3-bar">
             <select aria-label="카메라" value={next.camera} onChange={(e) => setNext({ ...next, camera: e.target.value })}>
               {[['static', '고정'], ['push_in', '다가가기'], ['pull_out', '물러나기'], ['pan_left', '왼쪽으로'], ['pan_right', '오른쪽으로'], ['orbit', '돌기'], ['handheld', '손으로 든 듯']].map(([id, l]) => <option key={id} value={id}>{l}</option>)}</select>
-            <select aria-label="길이" value={next.frames} onChange={(e) => setNext({ ...next, frames: +e.target.value })}>{LENGTH.cutscene.map(([n, l]) => <option key={n} value={n}>{l}</option>)}</select>
+            <select aria-label="길이" value={next.seconds} onChange={(e) => setNext({ ...next, seconds: +e.target.value })}>{LENGTH.cutscene.map(([n, l]) => <option key={n} value={n}>{l}</option>)}</select>
             <button type="button" className="secondary aw-small" disabled={busy || !next.prompt.trim()} onClick={() => onContinue(next)}>이어 만들기</button>
           </div>
         </div>)}

@@ -65,7 +65,7 @@ class Make2DDialog(project: Project, private val sprite: Boolean, private val im
     /** 서버에 보낼 값 */
     fun body(): Map<String, Any> = buildMap {
         put("kind", if (sprite) "sprite" else "cutscene")
-        put("frames", (if (sprite) Anim2D.SPRITE_LENGTH else Anim2D.CUT_LENGTH)[length.selectedIndex].first)
+        if (sprite) put("frames", Anim2D.SPRITE_LENGTH[length.selectedIndex].first) else put("seconds", Anim2D.CUT_LENGTH[length.selectedIndex].first)
         put("prompt", prompt.text.trim())
         if (sprite) { put("move", Anim2D.MOVES[move.selectedIndex].first); put("pixel", Anim2D.PIXEL[pixel.selectedIndex].first); if (name.text.isNotBlank()) put("name", name.text.trim()) }
         else { put("camera", Anim2D.CAMERAS[camera.selectedIndex].first); if (after == null) put("shape", Anim2D.SHAPES[shape.selectedIndex].first) }

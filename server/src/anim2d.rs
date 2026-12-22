@@ -89,6 +89,11 @@ pub struct AnimReq {
     /// 컷신 카메라 (CAMERAS)
     #[serde(default)]
     pub camera: String,
+    /// 컷신 길이(초, 2-30). 5초가 넘으면 5초씩 이어 만든다. frames 대신
+    pub seconds: Option<f64>,
+    /// 컷신 구간별 장면 설명 (순서대로). 비우면 모든 구간이 prompt 를 이어 간다
+    #[serde(default)]
+    pub scenes: Vec<String>,
     #[serde(default)]
     pub name: String,
     /// MOVES 의 값. 비우면 prompt 만 쓴다
@@ -256,6 +261,36 @@ pub fn compose_cut(text: &str, camera: &str, from_picture: bool) -> Result<Strin
     Ok(format!("Cinematic game cutscene. {text}. {}{look} Smooth natural motion, consistent characters.", cam.2))
 }
 
+/// 긴 컷신: 한 번에 만들 수 있는 것은 5초(121장)라, 구간을 이어 붙인다
+pub const MAX_SECONDS: f64 = 30.0;
+const PART_FRAMES: [u64; 3] = [49, 81, 121];
+
+/// 구간 나누기: 길이(초)와 구간별 설명 → 구간마다 장 수. 구간 사이 한 장은 겹친다 (다음 구간의 첫 장 = 앞 구간의 끝 장)
+pub fn split_parts(seconds: f64, scenes: usize) -> Result<Vec<u64>, String> {
+    if !(2.0..=MAX_SECONDS).contains(&seconds) {
+        return Err(format!("seconds must be 2-{MAX_SECONDS}"));
+    }
+    let n = if scenes > 0 { scenes } else { (seconds / 5.0).ceil() as usize };
+    if n as f64 * 5.0 + 0.01 < seconds {
+        return Err(format!("{n} scenes are at most {} s (5 s each); give more scenes or a shorter length", n * 5));
+    }
+    if n > 6 {
+        return Err("at most 6 scenes".into());
+    }
+    // 구간 하나의 길이: 남은 초를 구간 수로 나눈 것 이상인 가장 짧은 장 수
+    let each = seconds / n as f64;
+    let f = *PART_FRAMES.iter().find(|&&f| (f - 1) as f64 / 24.0 + 0.05 >= each).unwrap_or(&121);
+    Ok(vec![f; n])
+}
+
+/// 저장된 설정에서 구간 목록: (말, 장 수). 예전 작업(구간 없음)은 한 구간
+fn plan_of(s: &Value) -> Vec<(String, u64)> {
+    match s["parts"].as_array() {
+        Some(p) if !p.is_empty() => p.iter().map(|x| (x["prompt"].as_str().unwrap_or("").to_string(), x["frames"].as_u64().unwrap_or(121))).collect(),
+        _ => vec![(s["prompt"].as_str().unwrap_or("").to_string(), s["frames"].as_u64().unwrap_or(121))],
+    }
+}
+
 fn frames_of(n: Option<u32>, cut: bool) -> Result<u32, String> {
     match n.unwrap_or(if cut { 121 } else { 33 }) {
         n @ (17 | 33 | 49 | 65 | 81) => Ok(n),
@@ -397,13 +432,38 @@ impl Anim {
                 Some(a) => SHAPES.iter().find(|x| x.2 as u64 == a["width"].as_u64().unwrap_or(0) && x.3 as u64 == a["height"].as_u64().unwrap_or(0)).unwrap_or(&SHAPES[0]),
                 None => SHAPES.iter().find(|x| x.0 == if req.shape.is_empty() { "wide" } else { req.shape.as_str() }).ok_or_else(|| format!("shape must be one of {}", SHAPES.map(|x| x.0).join(", ")))?,
             };
-            (compose_cut(&req.prompt, &req.camera, picture.is_some() || after.is_some())?, shape.2, shape.3)
+            (String::new(), shape.2, shape.3)
         } else {
             let size = size_of(req.size)?;
             (compose(&req.motion, &req.prompt)?, size, size)
         };
         let looped = !cut && req.looped.unwrap_or_else(|| MOVES.iter().any(|m| m.0 == req.motion && m.3));
-        let frames = frames_of(req.frames, cut)?;
+        // 컷신 구간: 길이(seconds)나 구간별 설명(scenes)이 있으면 5초씩 나눠 이어 만든다
+        let scenes: Vec<String> = req.scenes.iter().map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect();
+        if scenes.iter().any(|x| x.chars().count() > 1000) {
+            return Err("each scene is at most 1000 characters".into());
+        }
+        let parts: Vec<(String, u64)> = if cut {
+            let lens = if req.seconds.is_some() || !scenes.is_empty() {
+                split_parts(req.seconds.unwrap_or(5.0 * scenes.len() as f64), scenes.len())?
+            } else {
+                vec![frames_of(req.frames, cut)? as u64]
+            };
+            let base = if req.prompt.trim().is_empty() { scenes.first().cloned().unwrap_or_default() } else { req.prompt.clone() };
+            let first_pic = picture.is_some() || after.is_some();
+            lens.iter().enumerate().map(|(i, f)| {
+                let text = match scenes.get(i) {
+                    Some(x) => x.clone(),
+                    None if i > 0 => format!("The same shot continues: {}", base.trim()),
+                    None => base.clone(),
+                };
+                compose_cut(&text, &req.camera, first_pic || i > 0).map(|p| (p, *f))
+            }).collect::<Result<_, _>>()?
+        } else {
+            vec![(compose(&req.motion, &req.prompt)?, frames_of(req.frames, cut)? as u64)]
+        };
+        let prompt = if cut { parts[0].0.clone() } else { prompt };
+        let frames = parts.iter().map(|p| p.1).sum::<u64>() - (parts.len() as u64 - 1);
         let steps = req.steps.unwrap_or(25);
         if !(4..=50).contains(&steps) {
             return Err("steps must be 4-50".into());
@@ -417,7 +477,7 @@ impl Anim {
         let seed = req.seed.unwrap_or(u32::from_le_bytes(seed) as u64 >> 1);
         let title = match req.name.trim() {
             "" if !req.from_job.is_empty() => self.jobs.lock().unwrap().iter().find(|j| j.id == req.from_job).map(|j| format!("{} (이어서)", j.title)).unwrap_or_default(),
-            "" if cut => take(req.prompt.trim(), 30),
+            "" if cut => take(if req.prompt.trim().is_empty() { scenes.first().map(String::as_str).unwrap_or("") } else { req.prompt.trim() }, 30),
             "" => MOVES.iter().find(|m| m.0 == req.motion).map_or("animation".to_string(), |m| m.1.split(' ').next().unwrap_or("").to_string()),
             n => take(n, 60),
         };
@@ -428,7 +488,9 @@ impl Anim {
             id: id.clone(), kind: if cut { "cutscene" } else { "sprite" }, title, source: take(&req.source, 60), motion: if cut { String::new() } else { req.motion.clone() }, looped,
             status: "preparing", message: "준비 중".into(), error: String::new(), percent: None,
             settings: json!({"prompt": prompt, "frames": frames, "width": width, "height": height, "steps": steps, "seed": seed, "camera": if cut { req.camera.as_str() } else { "" },
-                             "description": take(req.prompt.trim(), 1000), "from_job": req.from_job, "from_picture": picture.is_some()}),
+                             "description": take(req.prompt.trim(), 1000), "from_job": req.from_job, "from_picture": picture.is_some(),
+                             "seconds": ((frames as f64 - 1.0) / 24.0 * 10.0).round() / 10.0,
+                             "parts": if cut { json!(parts.iter().map(|(p, f)| json!({"prompt": p, "frames": f})).collect::<Vec<_>>()) } else { Value::Null }}),
             sheet: if cut { Value::Null } else { sheet }, made: Value::Null, started: now_secs(), ended: None, cancel: false,
         };
         let out = job.public(&self.folder(&id));
@@ -471,10 +533,10 @@ impl Anim {
         let s = &job.settings;
         let cut = job.kind == "cutscene";
         let prep = dir.join("picture.png");
-        let before = s["from_job"].as_str().filter(|f| !f.is_empty()).map(|f| self.folder(f));
-        if let Some(b) = &before {
+        let video_of = |d: &Path| if d.join("full.mp4").is_file() { d.join("full.mp4") } else { d.join("clip.mp4") };
+        let before = s["from_job"].as_str().filter(|f| !f.is_empty()).map(|f| video_of(&self.folder(f)));
+        if let Some(prev) = &before {
             self.edit(id, |j| j.message = "앞 장면의 마지막 프레임을 꺼내는 중".into());
-            let prev = if b.join("full.mp4").is_file() { b.join("full.mp4") } else { b.join("clip.mp4") };
             self.python(id, Py::Video, &["last", &prev.to_string_lossy(), &prep.to_string_lossy(), "{}"]).await?;
         } else if let Some(p) = picture {
             if cut {
@@ -489,21 +551,63 @@ impl Anim {
         if self.cancelled(id) {
             return Err("cancelled".into());
         }
-        self.edit(id, |j| (j.status, j.message) = ("running", "영상을 만드는 중 (모델 읽기)".into()));
+        self.edit(id, |j| j.status = "running");
         let clip = dir.join("clip.mp4");
+        if !cut {
+            let frames = s["frames"].as_u64().unwrap_or(33);
+            self.generate(id, &job, Some(&prep), s["prompt"].as_str().unwrap_or(""), frames, &clip, (0, 1)).await?;
+            self.edit(id, |j| (j.percent, j.message) = (None, "배경을 지우고 스프라이트 시트를 만드는 중".into()));
+            return self.sheet_now(id).await;
+        }
+        // 컷신: 구간마다 만들고, 다음 구간은 앞 구간의 마지막 장면에서 시작해 full.mp4 로 잇는다
+        let parts = plan_of(s);
+        let n = parts.len();
+        let mut start = prep.is_file().then(|| prep.clone());
+        let full = dir.join("full.mp4");
+        for (i, (prompt, frames)) in parts.iter().enumerate() {
+            let out = if i == 0 { clip.clone() } else { dir.join(format!("part_{:02}.mp4", i + 1)) };
+            self.generate(id, &job, start.as_deref(), prompt, *frames, &out, (i, n)).await?;
+            let prev = if i == 0 { before.clone() } else { Some(if full.is_file() { full.clone() } else { clip.clone() }) };
+            self.edit(id, |j| j.message = if n > 1 { format!("{}/{n} 구간을 잇는 중", i + 1) } else { "표지 그림을 만드는 중".into() });
+            let opt = json!({"prev": prev.map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(), "poster": i == 0});
+            let mut made = self.python(id, Py::Video, &["cut", &out.to_string_lossy(), &dir.to_string_lossy(), &opt.to_string()]).await?;
+            if i + 1 < n {
+                let last = dir.join(format!("last_{:02}.png", i + 1));
+                self.python(id, Py::Video, &["last", &out.to_string_lossy(), &last.to_string_lossy(), "{}"]).await?;
+                start = Some(last);
+            }
+            if n > 1 {
+                made["parts_done"] = json!(i + 1);
+            }
+            let m = made.clone();
+            self.edit(id, |j| j.made = m);
+        }
+        Ok(())
+    }
+
+    /// 영상 한 구간을 만든다. part = (몇 번째, 모두 몇 개): 진행률을 전체에 맞춘다
+    #[allow(clippy::too_many_arguments)]
+    async fn generate(&self, id: &str, job: &Job, start: Option<&Path>, prompt: &str, frames: u64, out: &Path, part: (usize, usize)) -> Result<(), String> {
+        let s = &job.settings;
+        let cut = job.kind == "cutscene";
+        let (i, n) = part;
+        let head = if n > 1 { format!("{}/{n} 구간 ", i + 1) } else { String::new() };
+        self.edit(id, |j| j.message = format!("{head}영상을 만드는 중 (모델 읽기)"));
         let num = |k: &str| s[k].as_u64().unwrap_or(0).to_string();
+        let mut one = s.clone();
+        one["frames"] = json!(frames);
         let mut cmd = Command::new(self.mlxgen());
         cmd.args(["generate", "--model", MODEL]);
-        if prep.is_file() {
+        if let Some(p) = start {
             // 5B 는 끝 장면 지정(--last-image)이 없어 반복은 후처리에서 맞춘다. 컷신 그림은 화면에 맞게 가운데를 자른다
-            cmd.args(["--task", "image-to-video", "--canvas-policy", "exact-resize", "--resize-mode", "crop", "--image-path"]).arg(&prep);
+            cmd.args(["--task", "image-to-video", "--canvas-policy", "exact-resize", "--resize-mode", "crop", "--image-path"]).arg(p);
         } else {
             cmd.args(["--task", "text-to-video"]);
         }
-        cmd.args(["--prompt", s["prompt"].as_str().unwrap_or(""), "--negative-prompt", if cut { CUT_NEGATIVE } else { NEGATIVE }])
-            .args(["--width", &num("width"), "--height", &num("height"), "--frames", &num("frames"), "--fps", "24", "--steps", &num("steps"), "--seed", &num("seed")])
-            .args(["--guidance", "5", "--flow-shift", if cut { "5" } else { "3" }, speed(&job.settings), "--json-events", "--no-progress", "--replace", "--output"])
-            .arg(&clip)
+        cmd.args(["--prompt", prompt, "--negative-prompt", if cut { CUT_NEGATIVE } else { NEGATIVE }])
+            .args(["--width", &num("width"), "--height", &num("height"), "--frames", &frames.to_string(), "--fps", "24", "--steps", &num("steps"), "--seed", &num("seed")])
+            .args(["--guidance", "5", "--flow-shift", if cut { "5" } else { "3" }, speed(&one), "--json-events", "--no-progress", "--replace", "--output"])
+            .arg(out)
             .current_dir(&self.dir)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -523,15 +627,16 @@ impl Anim {
             tail.join("\n")
         }));
         let started = std::time::Instant::now();
+        let whole = |p: f64| ((i as f64 + p / 100.0) / n as f64 * 100.0).clamp(0.0, 100.0);
         let watch = async {
             loop {
                 tokio::select! {
                     line = lines.next_line() => match line {
                         Ok(Some(l)) => match phase(&l).as_deref() {
                             Some("denoise") => if let Some(p) = progress(&l) {
-                                self.edit(id, |j| (j.percent, j.message) = (Some(p), format!("영상을 만드는 중 {}%", p.round())));
+                                self.edit(id, |j| (j.percent, j.message) = (Some(whole(p)), format!("{head}영상을 만드는 중 {}%", p.round())));
                             },
-                            Some("decode" | "convert" | "generated" | "save") => self.edit(id, |j| (j.percent, j.message) = (Some(100.0), "영상을 마무리하는 중".into())),
+                            Some("decode" | "convert" | "generated" | "save") => self.edit(id, |j| (j.percent, j.message) = (Some(whole(100.0)), format!("{head}영상을 마무리하는 중"))),
                             _ => {}
                         },
                         _ => break,
@@ -553,20 +658,11 @@ impl Anim {
             Some(h) => h.await.unwrap_or_default(),
             None => String::new(),
         };
-        if !status.success() || !clip.is_file() {
+        if !status.success() || !out.is_file() {
             let why = tail.lines().rev().find(|l| l.contains("Error") || l.contains("error")).or(tail.lines().last()).unwrap_or("알 수 없는 오류");
-            return Err(format!("영상을 만들지 못했습니다: {}", take(why, 300)));
+            return Err(format!("{head}영상을 만들지 못했습니다: {}", take(why, 300)));
         }
-        if cut {
-            self.edit(id, |j| (j.percent, j.message) = (None, "표지 그림을 만드는 중".into()));
-            let prev = before.map(|b| if b.join("full.mp4").is_file() { b.join("full.mp4") } else { b.join("clip.mp4") });
-            let opt = json!({"prev": prev.map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()});
-            let made = self.python(id, Py::Video, &["cut", &clip.to_string_lossy(), &dir.to_string_lossy(), &opt.to_string()]).await?;
-            self.edit(id, |j| j.made = made);
-            return Ok(());
-        }
-        self.edit(id, |j| (j.percent, j.message) = (None, "배경을 지우고 스프라이트 시트를 만드는 중".into()));
-        self.sheet_now(id).await
+        Ok(())
     }
 
     /// anim_post.py 를 돌린다. 마지막 줄의 JSON 을 돌려준다

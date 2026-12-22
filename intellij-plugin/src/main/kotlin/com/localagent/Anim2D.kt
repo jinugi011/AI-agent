@@ -11,7 +11,9 @@ object Anim2D {
     val SHAPES = listOf("wide" to "가로 16:9 (832×480)", "tall" to "세로 9:16 (480×832)", "square" to "정사각 (608×608)", "small" to "가로 작게 (640×352, 약 2배 빠름)")
     val CAMERAS = listOf("static" to "고정", "push_in" to "천천히 다가가기", "pull_out" to "천천히 물러나기", "pan_left" to "왼쪽으로 훑기", "pan_right" to "오른쪽으로 훑기", "orbit" to "주위를 돌기", "handheld" to "손으로 든 듯")
     /** 길이: 장 수 to 표시 (이 맥에서 걸리는 대략의 시간) */
-    val CUT_LENGTH = listOf(121 to "5초 (약 22분)", 81 to "3.4초 (약 12분)", 49 to "2초 (약 6분)")
+    /** 컷신은 초 (5초가 넘으면 서버가 5초씩 이어 만든다, 최대 30초) */
+    val CUT_LENGTH = listOf(5.0 to "5초 (약 22분)", 10.0 to "10초 (5초 × 2 · 약 45분)", 15.0 to "15초 (5초 × 3 · 약 70분)", 20.0 to "20초 (5초 × 4 · 약 1시간 30분)",
+        30.0 to "30초 (5초 × 6 · 약 2시간 15분)", 3.4 to "3.4초 (약 12분)", 2.0 to "2초 (약 6분)")
     val SPRITE_LENGTH = listOf(33 to "1.4초 (약 3분)", 17 to "0.7초 (약 2분)", 49 to "2초 (약 4분)", 81 to "3.4초 (약 11분)")
     val PIXEL = listOf(0 to "그림 그대로", 64 to "픽셀아트 64px", 32 to "픽셀아트 32px", 128 to "픽셀아트 128px")
 
