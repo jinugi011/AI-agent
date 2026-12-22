@@ -102,6 +102,7 @@ class SwingChatView(private val send: (String) -> Unit) {
                 add(JButton("하네스·방향성").apply { toolTipText = "현재 적용 중인 하네스 · 코딩 방향성 · 규칙 확인"; addActionListener { msg("getDirection") } })
                 add(JButton("첨부").apply { toolTipText = "이미지 · PDF · MD 파일 첨부"; addActionListener { msg("pickFiles") } })
                 add(JButton("🧊 3D").apply { toolTipText = "그림이나 글로 3D 모델 만들기 · 진행 상태 · 저장 · 뷰어 · Qwen4 켜기/끄기"; addActionListener { msg("menu3d", "attachments" to pendingAtts.toList()) } })
+                add(JButton("🎬 2D").apply { toolTipText = "게임 컷신 영상 · 캐릭터 스프라이트 시트 만들기 · 진행 상태 · 저장 · 엔진 전환"; addActionListener { msg("menu2d", "attachments" to pendingAtts.toList()) } })
                 add(JButton("🔌 MCP").apply { toolTipText = "외부 AI 연결 (Claude · Codex · Antigravity)"; addActionListener { msg("connectAgents") } })
                 add(JButton("새 대화").apply { addActionListener { msg("new") } })
                 add(stopBtn); add(sendBtn)

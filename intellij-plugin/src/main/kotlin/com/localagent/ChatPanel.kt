@@ -40,6 +40,8 @@ private val HELP = """**사용법** — 자연어로 요청하면 됩니다. 예
 - `/new` 새 대화 · `/stop` 중단 · `/undo` 마지막 턴의 파일 변경 되돌리기 · `/log` 작업 로그 콘솔 열기
 - `/model` 엔진 상태 · `/model start` Qwen4 켜기 · `/model stop` 끄기 (다시 켤 때까지 꺼져 있음)
 - **🧊 3D** 버튼 또는 `/3d` 그림이나 글로 3D 모델 · 텍스처 · 리깅 만들기 (그림을 첨부하고 `/3d 이름`)
+- **🎬 2D** 버튼 또는 `/2d` 게임 컷신 영상 · 캐릭터 스프라이트 시트 (`/2d` 만 치면 도움말)
+- `/model 3d` · `/model 2d` · `/model off` 엔진 전환 (메모리 때문에 Qwen4 · 3D · 2D 중 하나만 켜집니다)
 - `/rule 내용` 이 프로젝트 규칙 추가 (승인 후 저장) · `/rule global 내용` 모든 프로젝트 · `/rules` 목록 · `/rule delete id`
 - `/reindex` 서버 색인 다시 만들기
 - `/arch 분석` 코드·문서 색인 + 코딩 스타일 + 아키텍처 분석 (1~3분) · `/arch` 보기 · `/arch 저장` (.yang/architecture.md 를 고친 뒤)
@@ -229,7 +231,7 @@ class ChatPanel(private val project: Project) : Disposable {
 
     private fun pushStatus(refreshModels: Boolean = true) {
         val backendUp = Clients.backendAlive()
-        if (backendUp) pooled { runCatching { peek3d() } }
+        if (backendUp) pooled { runCatching { peek3d() }; runCatching { peek2d() } }
         val eng = Clients.engineHealth()?.getAsJsonObject("model")
         if (backendUp && refreshModels) runCatching { Clients.get("/api/models", 3).getAsJsonArray("catalog") }.getOrNull()?.let { cachedModels = it }
         val models = if (backendUp) cachedModels else null
@@ -359,6 +361,7 @@ class ChatPanel(private val project: Project) : Disposable {
             "pickFiles" -> ApplicationManager.getApplication().invokeLater { pickFiles() }
             "connectAgents" -> ApplicationManager.getApplication().invokeLater { connectAgents(project) }
             "menu3d" -> menu3d(m.getAsJsonArray("attachments")?.map { it.asString } ?: emptyList())
+            "menu2d" -> menu2d(m.getAsJsonArray("attachments")?.map { it.asString } ?: emptyList())
             "attachData" -> pooled { uploadAttachment(s("key"), s("name"), s("data")) }
             "attachUris" -> m.getAsJsonArray("uris")?.map { it.asString }?.let { uris ->
                 pooled {
@@ -504,6 +507,9 @@ class ChatPanel(private val project: Project) : Disposable {
     /** 이 창에서 알린 마지막 3D 작업 (다른 곳에서 시작한 새 작업을 알아채는 데 쓴다) */
     @Volatile private var seen3d = ""
     @Volatile private var peeked3d = 0L
+    private val follow2d = java.util.concurrent.atomic.AtomicInteger()
+    @Volatile private var seen2d = ""
+    @Volatile private var peeked2d = 0L
     @Volatile private var closed = false
 
     private fun pickFiles() {
@@ -724,6 +730,133 @@ class ChatPanel(private val project: Project) : Disposable {
         } } }
     }
 
+    // ---- 2D 애니메이션 (/2d) ------------------------------------------------------------
+    private fun safe2d(block: () -> Unit) { runCatching(block).onFailure { notice("2D: ${it.message}") } }
+
+    private fun jobs2d() = Clients.get("/api/anim2d/jobs").getAsJsonArray("jobs").map { it.asJsonObject }
+
+    private fun command2d(arg: String, attachmentIds: List<String>) {
+        val c = Anim2D.parse(arg)
+        if (c.action == "page") return com.intellij.ide.BrowserUtil.browse(Clients.page("anim2d"))
+        if (c.action == "make" && c.text.isEmpty() && c.move.isEmpty()) return notice(Anim2D.HELP)
+        if (c.action != "make") {
+            val j = (if (c.action == "more") jobs2d().firstOrNull { Anim2D.cut(it) && Anim2D.status(it) == "done" } else jobs2d().firstOrNull())
+                ?: return notice((if (c.action == "more") "이어 만들 컷신이 없습니다." else "아직 만든 2D 작업이 없습니다.") + "\n\n" + Anim2D.HELP)
+            when (c.action) {
+                "save" -> save2d(j, c.text)
+                "more" -> if (c.text.isEmpty()) notice("다음 장면에서 일어날 일을 적으세요: `/2d 이어서 He sheathes the sword and walks away`")
+                    else make2d(mapOf("kind" to "cutscene", "from_job" to Anim2D.id(j), "prompt" to c.text), null)
+                "status" -> { notice(Anim2D.describe(j)); if (Anim2D.active(j)) follow2d(j) }
+                else -> if (!Anim2D.active(j)) notice("진행 중인 2D 작업이 없습니다.")
+                    else { Clients.post("/api/anim2d/jobs/${Anim2D.id(j)}/cancel", emptyMap<String, Any>()); notice("2D 작업 '${Anim2D.title(j)}' 을(를) 취소합니다.") }
+            }
+            return
+        }
+        val image = attachmentIds.firstNotNullOfOrNull { rawImages[it] } ?: spareImage
+        if (c.kind == "sprite" && image == null) return notice("캐릭터 그림을 첨부하고 다시 보내세요 (예: 그림 첨부 + `/2d 걷기`).")
+        make2d(if (c.kind == "cutscene") mapOf("kind" to "cutscene", "prompt" to c.text) else mapOf("kind" to "sprite", "move" to c.move.ifEmpty { "idle" }, "prompt" to c.text), image)
+    }
+
+    /** 메뉴 (채팅의 🎬 2D 버튼 · 창 위쪽 아이콘 · Tools 메뉴) */
+    fun menu2d(attachmentIds: List<String> = emptyList()) { pooled {
+        val attached = attachmentIds.firstNotNullOfOrNull { rawImages[it] } ?: spareImage
+        val items = buildList<Pair<String, () -> Unit>> {
+            add("컷신 만들기 — 글로만…" to { ask2d(false, null) })
+            add("컷신 만들기 — 첫 장면 그림 고르기…" to { pickImage3d { ask2d(false, it) } })
+            if (attached != null) add("컷신 만들기 — 첨부한 그림이 첫 장면 (${attached.name})…" to { ask2d(false, attached) })
+            add("캐릭터 동작 (스프라이트 시트) — 그림 고르기…" to { pickImage3d { ask2d(true, it) } })
+            if (attached != null) add("캐릭터 동작 (스프라이트 시트) — 첨부한 그림 (${attached.name})…" to { ask2d(true, attached) })
+            add("컷신 이어 만들기 (마지막 장면에서)…" to { more2d() })
+            for ((label, word) in listOf("진행 상태" to "상태", "최근 결과를 프로젝트에 저장" to "저장", "웹 화면 열기 (브라우저)" to "화면", "진행 중인 작업 취소" to "취소"))
+                add(label to { command2d(word, emptyList()) })
+            add("엔진 전환 (Qwen4 · 3D · 2D)…" to { pickEngine() })
+        }
+        choose("2D 애니메이션 (만들면 Qwen4 · 3D 스튜디오는 꺼집니다)", items) { it() }
+    } }
+
+    /** 엔진 전환: 메모리 때문에 Qwen4 · 3D · 2D 중 하나만 */
+    fun pickEngine() { pooled {
+        val now = runCatching { Clients.get("/api/mode", 8).get("mode")?.asString }.getOrNull() ?: "?"
+        fun mark(m: String) = if (m == now) " — 지금 켜짐" else ""
+        choose("엔진 전환 (지금: $now)", listOf("Qwen4 (코딩)${mark("coding")}" to "start", "3D 작업${mark("3d")}" to "3d", "2D 영상${mark("2d")}" to "2d", "모두 끄기${mark("off")}" to "off")) {
+            notice(direct(ToolCall.Model(it, "")))
+        }
+    } }
+
+    private fun ask2d(sprite: Boolean, image: RawImage?, after: com.google.gson.JsonObject? = null) = ApplicationManager.getApplication().invokeLater {
+        val dlg = Make2DDialog(project, sprite, image?.name, after?.let(Anim2D::title))
+        if (dlg.showAndGet()) { val body = dlg.body() + (after?.let { mapOf("from_job" to Anim2D.id(it)) } ?: emptyMap()); pooled { safe2d { make2d(body, image) } } }
+    }
+
+    private fun more2d() {
+        val rows = jobs2d().filter { Anim2D.cut(it) && Anim2D.status(it) == "done" }
+        if (rows.isEmpty()) return notice("이어 만들 컷신이 없습니다. 먼저 컷신을 만드세요.")
+        choose("이어 만들 컷신", rows.map { Anim2D.title(it) to it }) { ask2d(false, null, it) }
+    }
+
+    private fun make2d(body: Map<String, Any>, image: RawImage?) {
+        val all = body + (image?.let { mapOf("image_base64" to it.data) + (if ("name" in body) emptyMap() else mapOf("name" to it.name.substringBeforeLast('.'))) } ?: emptyMap()) + mapOf("source" to "ide")
+        val j = Clients.post("/api/anim2d/jobs", all, 120)
+        if (image != null) { spareImage = null; post(mapOf("type" to "attachments-used")) }
+        notice(Anim2D.describe(j) + "\nQwen4 와 3D 스튜디오는 꺼집니다. `/2d 상태` · `/2d 취소`")
+        follow2d(j)
+    }
+
+    /** 단계가 바뀌거나 끝나면 알린다 (마지막으로 시작한 작업 하나만) */
+    private fun follow2d(job: com.google.gson.JsonObject) {
+        val mine = follow2d.incrementAndGet()
+        seen2d = Anim2D.id(job)
+        pooled {
+            var last = Anim2D.mark(job)
+            var misses = 0
+            while (!closed && follow2d.get() == mine) {
+                Thread.sleep(5000)
+                val j = try {
+                    Clients.get("/api/anim2d/jobs/${Anim2D.id(job)}").also { misses = 0 }
+                } catch (e: Exception) {
+                    if (++misses >= 12) { notice("2D 작업 상태를 확인하지 못했습니다: ${e.message} (`/2d 상태` 로 다시 확인)"); return@pooled }
+                    continue
+                }
+                if (Anim2D.mark(j) != last && !closed) { last = Anim2D.mark(j); notice(Anim2D.describe(j)) }
+                if (!Anim2D.active(j)) return@pooled
+            }
+        }
+    }
+
+    /** Claude(MCP)나 웹에서 시작한 2D 작업도 이 채팅에 알리고 따라간다 */
+    private fun peek2d() {
+        if (System.currentTimeMillis() - peeked2d < 10_000) return
+        peeked2d = System.currentTimeMillis()
+        val j = runCatching { Clients.get("/api/anim2d/jobs", 5).getAsJsonArray("jobs").firstOrNull()?.asJsonObject }.getOrNull() ?: return // 예전 서버면 없음
+        if (Anim2D.id(j) == seen2d || !Anim2D.active(j)) return
+        notice("${Anim2D.starter(j).ifEmpty { "다른 창" }}에서 시작한 2D 작업입니다.\n" + Anim2D.describe(j))
+        follow2d(j)
+    }
+
+    private fun save2d(j: com.google.gson.JsonObject, folder: String) {
+        val root = projectRoot(project)?.toAbsolutePath()?.normalize() ?: return notice("프로젝트를 먼저 여세요.")
+        if (Anim2D.status(j) != "done") return notice("아직 끝나지 않았습니다.")
+        val dir = root.resolve(folder.ifEmpty { "assets/animations" }).normalize()
+        if (!dir.startsWith(root)) return notice("프로젝트 안의 폴더만 쓸 수 있습니다.")
+        val name = Model3D.safeName(Anim2D.title(j))
+        var base = name
+        var n = 2
+        while (Files.exists(dir.resolve(if (Anim2D.cut(j)) "$base.mp4" else base))) base = "${name}_${n++}" // 있는 것은 덮어쓰지 않는다
+        val list = Anim2D.saveList(j, base)
+        if (list.isEmpty()) return notice("저장할 파일이 없습니다.")
+        var bytes = 0L
+        for ((from, to) in list) {
+            val data = Clients.bytes(from)
+            val target = dir.resolve(to)
+            Files.createDirectories(target.parent)
+            Files.write(target, data)
+            bytes += data.size
+        }
+        val shown = dir.resolve(if (Anim2D.cut(j)) "$base.mp4" else base)
+        com.intellij.openapi.vfs.LocalFileSystem.getInstance().refreshAndFindFileByNioFile(shown)
+        notice("저장했습니다: `${root.relativize(shown)}` (파일 ${list.size}개 · ${"%.1f".format(bytes / 1048576.0)}MB)")
+    }
+
     private fun save3d(j: com.google.gson.JsonObject, folder: String) {
         val root = projectRoot(project)?.toAbsolutePath()?.normalize() ?: return notice("프로젝트를 먼저 여세요.")
         val (step, url) = Model3D.result(j) ?: return notice("아직 저장할 파일이 없습니다.")
@@ -759,6 +892,7 @@ class ChatPanel(private val project: Project) : Disposable {
                     notice(direct(ToolCall.Model(parts.getOrElse(1) { "status" }.lowercase(), parts.drop(2).joinToString(" "))))
                 }
                 "/3d" -> pooled { runCatching { command3d(arg, attachmentIds) }.onFailure { notice("3D: ${it.message}") } }
+                "/2d" -> pooled { runCatching { command2d(arg, attachmentIds) }.onFailure { notice("2D: ${it.message}") } }
                 "/rule", "/규칙" -> pooled { ruleCommand(parts.drop(1)) }
                 "/rules" -> pooled { listRules() }
                 "/refine", "/다듬기" -> if (arg.isBlank()) notice("/refine 하고 싶은 일 — 예) /refine BIZALERT 등록하면 담당자한테 알림 보내줘 → 정리한 요청을 입력창에 넣어 드립니다")

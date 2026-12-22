@@ -600,7 +600,12 @@
   const btnMcp = document.createElement('button');
   btnMcp.type = 'button'; btnMcp.id = 'connect-mcp'; btnMcp.className = 'secondary'; btnMcp.textContent = '🔌 MCP';
   btnMcp.title = '외부 AI 연결 (Claude · Codex · Antigravity)';
-  btn3d.after(btnMcp);
+  const btn2d = document.createElement('button');
+  btn2d.type = 'button'; btn2d.id = 'anim2d'; btn2d.className = 'secondary'; btn2d.textContent = '🎬 2D';
+  btn2d.title = '게임 컷신 영상 · 캐릭터 스프라이트 시트 만들기 · 진행 상태 · 저장 · 엔진 전환';
+  btn3d.after(btn2d);
+  btn2d.addEventListener('click', () => vscode.postMessage({ type: 'menu2d', attachments: [...atts.values()].filter((a) => a.id).map((a) => a.id) }));
+  btn2d.after(btnMcp);
   btnMcp.addEventListener('click', () => vscode.postMessage({ type: 'connectAgents' }));
 
   const KIND = { image: '이미지', pdf: 'PDF', text: '문서' };

@@ -338,7 +338,7 @@ fun executeTool(call: ToolCall, host: ToolHost): String {
         host.emit(mapOf("type" to "tool", "id" to id, "title" to title, "status" to status, "detail" to detail, "diff" to diff))
 
     // 원격 모드: 서버(맥)의 엔진을 켜고 끄는 기능은 쓸 수 없다
-    val serverSide = call is ToolCall.Model && call.action in setOf("start", "stop")
+    val serverSide = call is ToolCall.Model && call.action in setOf("start", "stop", "3d", "2d", "off")
     if (Clients.remote && serverSide) {
         emit(call.kind, "denied", "원격 모드에서는 사용할 수 없음")
         return "[${call.kind.uppercase()}] 원격 모드에서는 사용할 수 없습니다 (서버에서 코드를 실행/설정하는 기능은 보안상 차단). " +
@@ -691,6 +691,14 @@ fun executeTool(call: ToolCall, host: ToolHost): String {
                     val res = Clients.post("/api/engine/stop", emptyMap<String, Any>())
                     emit("Engine stop", "done", res.str("status"))
                     "[MODEL stop] ${res.str("status")}"
+                }
+                "3d", "2d", "off" -> { // 엔진 전환: 메모리 때문에 Qwen4 · 3D · 2D 중 하나만
+                    val label = mapOf("3d" to "3D 작업", "2d" to "2D 영상", "off" to "모두 끄기")[call.action]
+                    emit("엔진 → $label", "running", "전환 중")
+                    val res = Clients.post("/api/mode", mapOf("mode" to call.action), 240)
+                    emit("엔진 → $label", "done", "지금: ${res.str("mode")}")
+                    val on = { o: String -> res.getAsJsonObject(o)?.get("running")?.asBoolean == true }
+                    "[MODEL ${call.action}] 지금 모드: ${res.str("mode")} (Qwen4 ${if (on("engine")) "켜짐" else "꺼짐"} · 3D 스튜디오 ${if (on("studio")) "켜짐" else "꺼짐"})"
                 }
                 else -> "[MODEL] 알 수 없는 동작: ${call.action}"
             }

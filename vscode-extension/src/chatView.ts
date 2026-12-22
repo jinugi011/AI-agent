@@ -2,6 +2,7 @@
 import { ApprovalKind } from './agentWorkflow';
 import * as path from 'path';
 import * as vscode from 'vscode';
+import { active2d, CAMERAS_2D, Cmd2D, describe2d, files2d, HELP_2D, Job2D, LENGTH_2D, MOVES_2D, parse2d, SHAPES_2D, starter2d } from './anim2d';
 import { Asset3D, BONES, canCopy3d, copySources, COPY_MODE, DETAIL, TEXTURE, Cmd3D, active3d, describe3d, HELP_3D, Job3D, lastStep, more3d, MOVES, parse3d, safeName, starter3d } from './model3d';
 import { AgentEvent, AgentLog, AgentSession, Attachment, EditorContext } from './agent';
 import { backend, engine, isRemote, lastBackendError, serverUrl, getDefaultServer, refreshServerTimeouts, timeouts } from './clients';
@@ -24,6 +25,8 @@ const HELP = `**사용법** — 자연어로 요청하면 됩니다. 예:
 - \`/new\` 새 대화 · \`/stop\` 중단 · \`/undo\` 마지막 턴의 파일 변경 되돌리기
 - \`/model\` 엔진 상태 · \`/model start\` Qwen4 켜기 · \`/model stop\` 끄기 (다시 켤 때까지 꺼져 있음)
 - **🧊 3D** 버튼 또는 \`/3d\` 그림이나 글로 3D 모델 · 텍스처 · 리깅 만들기 (그림을 첨부하고 \`/3d 이름\`)
+- **🎬 2D** 버튼 또는 \`/2d\` 게임 컷신 영상 · 캐릭터 스프라이트 시트 (\`/2d\` 만 치면 도움말)
+- \`/model 3d\` · \`/model 2d\` · \`/model off\` 엔진 전환 (메모리 때문에 Qwen4 · 3D · 2D 중 하나만 켜집니다)
 - \`/rules\` 규칙 목록 · \`/rule 내용\` 규칙 추가 · \`/rule delete r1234abcd\` 삭제 · \`/reindex\` 서버 색인 다시 만들기
 
 **프로젝트 분석 · 같은 스타일로 코딩**
@@ -55,6 +58,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   /** 분석은 못 했지만(Qwen4 꺼짐 등) /3d 에는 쓸 수 있는 마지막 그림 */
   private spareImage?: { name: string; data: string };
   private watch3d?: NodeJS.Timeout;
+  private watch2d?: NodeJS.Timeout;
+  private seen2d = '';
+  private peeked2d = 0;
   /** 이 창에서 알린 마지막 3D 작업 (다른 곳에서 시작한 새 작업을 알아채는 데 쓴다) */
   private seen3d = '';
   private peeked3d = 0;
@@ -184,7 +190,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       busy = true;
       try {
       const [backendUp, eng] = await Promise.all([backend.alive(), engine.health()]);
-      if (backendUp) void this.peek3d();
+      if (backendUp) { void this.peek3d(); void this.peek2d(); }
       if (backendUp && (downloading || !models || k % (every * 5) === 0)) models = await backend.get('/api/models', 3000).catch(() => models);
       this.post({
         type: 'status',
@@ -237,6 +243,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         return void vscode.commands.executeCommand('localAgent.connectAgents');
       case 'menu3d':
         return this.menu3d(Array.isArray(m.attachments) ? m.attachments.map(String) : []);
+      case 'menu2d':
+        return this.menu2d(Array.isArray(m.attachments) ? m.attachments.map(String) : []);
       case 'attachData':
         return this.uploadAttachment(String(m.key), String(m.name), String(m.data ?? ''));
       case 'attachUris':
@@ -388,6 +396,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           return this.runDirect({ kind: 'model', action: action.toLowerCase(), arg: a.join(' ') });
         }
         case '/3d': return this.command3d(arg, attachmentIds).catch((e: any) => this.post({ type: 'notice', level: 'error', text: `3D: ${e?.message ?? e}` }));
+        case '/2d': return this.command2d(arg, attachmentIds).catch((e: any) => this.post({ type: 'notice', level: 'error', text: `2D: ${e?.message ?? e}` }));
         case '/rule': case '/규칙': return this.ruleCommand(rest);
         case '/rules': return this.listRules();
         case '/compact': case '/compress': case '/압축': {
@@ -882,6 +891,195 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       async () => backend.upload<Asset3D>(`/api/model3d/assets?name=${encodeURIComponent(name)}`, await vscode.workspace.fs.readFile(uri)));
     this.post({ type: 'notice', level: 'info', text: `'${a.name}' 에서 뼈 ${a.bones}개, 동작 ${a.clips.length}개를 읽었습니다.` });
     return a;
+  }
+
+  // ---- 2D 애니메이션 (/2d) ------------------------------------------------------
+  private async command2d(arg: string, attachmentIds: string[]) {
+    const say = (text: string) => this.post({ type: 'notice', level: 'info', text });
+    const c = parse2d(arg);
+    const latest = async () => (await backend.get<{ jobs: Job2D[] }>('/api/anim2d/jobs')).jobs[0] as Job2D | undefined;
+    if (c.action === 'page') { await vscode.env.openExternal(vscode.Uri.parse(backend.page('anim2d'))); return; }
+    if (c.action === 'make' && !c.text && !c.move) return say(HELP_2D);
+    if (c.action !== 'make') {
+      const j = c.action === 'more'
+        ? (await backend.get<{ jobs: Job2D[] }>('/api/anim2d/jobs')).jobs.find((x) => x.kind === 'cutscene' && x.status === 'done')
+        : await latest();
+      if (!j) return say((c.action === 'more' ? '이어 만들 컷신이 없습니다.' : '아직 만든 2D 작업이 없습니다.') + '\n\n' + HELP_2D);
+      if (c.action === 'save') return this.save2d(j, c.text);
+      if (c.action === 'cancel') {
+        if (!active2d(j)) return say('진행 중인 2D 작업이 없습니다.');
+        await backend.post(`/api/anim2d/jobs/${j.id}/cancel`, {});
+        return say(`2D 작업 '${j.title}' 을(를) 취소합니다.`);
+      }
+      if (c.action === 'more') {
+        if (!c.text) return say('다음 장면에서 일어날 일을 적으세요: `/2d 이어서 He sheathes the sword and walks away`');
+        return this.make2d({ kind: 'cutscene', from_job: j.id, prompt: c.text });
+      }
+      say(describe2d(j));
+      if (active2d(j)) this.follow2d(j);
+      return;
+    }
+    const image = attachmentIds.map((id) => this.rawImages.get(id)).find(Boolean) ?? this.spareImage;
+    if (c.kind === 'sprite' && !image) return say('캐릭터 그림을 첨부하고 다시 보내세요 (예: 그림 첨부 + `/2d 걷기`).');
+    return this.make2d(c.kind === 'cutscene' ? { kind: 'cutscene', prompt: c.text } : { kind: 'sprite', move: c.move || 'idle', prompt: c.text }, image);
+  }
+
+  /** 메뉴 (채팅의 🎬 2D 버튼 · 명령 팔레트) */
+  async menu2d(attachmentIds: string[] = []) {
+    const run = async () => {
+      await vscode.commands.executeCommand('localAgent.chat.focus');
+      const attached = attachmentIds.map((id) => this.rawImages.get(id)).find(Boolean) ?? this.spareImage;
+      const item = (id: string, label: string, description = '') => ({ id, label, description });
+      const line = { id: '', label: '', kind: vscode.QuickPickItemKind.Separator };
+      const picked = await vscode.window.showQuickPick([
+        item('cut', '$(device-camera-video) 컷신 만들기', attached ? `첫 장면: ${attached.name}` : '글로만, 또는 다음에서 그림 고르기'),
+        item('sprite', '$(person) 캐릭터 동작 (스프라이트 시트)', attached ? attached.name : '캐릭터 그림을 고릅니다'),
+        item('more', '$(debug-continue) 컷신 이어 만들기', '끝난 컷신의 마지막 장면에서'),
+        line,
+        item('status', '$(pulse) 진행 상태'), item('save', '$(save) 최근 결과를 프로젝트에 저장', 'assets/animations'),
+        item('page', '$(globe) 웹 화면 열기', '영상 · 시트 보기'), item('cancel', '$(circle-slash) 진행 중인 작업 취소'),
+        line,
+        item('engine', '$(server-process) 엔진 전환', 'Qwen4 · 3D · 2D 중 하나만 켜집니다'),
+      ], { title: 'Yang Coding: 2D 애니메이션', placeHolder: '할 일을 고르세요 (만들면 Qwen4 · 3D 스튜디오는 꺼집니다)' });
+      switch (picked?.id) {
+        case 'cut': return this.askCut(attached);
+        case 'sprite': return this.askSprite(attached);
+        case 'more': return this.askMore2d();
+        case 'status': return this.command2d('상태', []);
+        case 'save': return this.command2d('저장', []);
+        case 'page': return this.command2d('화면', []);
+        case 'cancel': return this.command2d('취소', []);
+        case 'engine': return this.pickEngine();
+      }
+    };
+    await run().catch((e: any) => this.post({ type: 'notice', level: 'error', text: `2D: ${e?.message ?? e}` }));
+  }
+
+  /** 엔진 전환: 3D · 2D · 모두 끄기 · Qwen4 켜기 */
+  async pickEngine() {
+    const st: any = await backend.get('/api/mode', 8000).catch(() => undefined);
+    const now = st?.mode as string | undefined;
+    const rows = [
+      { label: '$(play) Qwen4 (코딩)', description: now === 'coding' ? '지금 켜짐' : '켜면 3D · 2D 는 꺼집니다', id: 'start' },
+      { label: '$(package) 3D 작업', description: now === '3d' ? '지금 켜짐' : 'Qwen4 를 끄고 3D 스튜디오를 켭니다', id: '3d' },
+      { label: '$(device-camera-video) 2D 영상', description: now === '2d' ? '지금 켜짐' : 'Qwen4 와 3D 스튜디오를 끕니다', id: '2d' },
+      { label: '$(debug-stop) 모두 끄기', description: now === 'off' ? '지금 꺼짐' : '', id: 'off' },
+    ];
+    const pick = await vscode.window.showQuickPick(rows, { title: 'Yang Coding: 엔진 전환', placeHolder: `지금: ${now ?? '알 수 없음'}${st?.studio?.busy || st?.anim2d?.busy ? ` · ${st.studio.busy ?? st.anim2d.busy} 진행 중` : ''}` });
+    if (pick) await this.runDirect({ kind: 'model', action: pick.id, arg: '' });
+  }
+
+  private async pickImage2d(title: string) {
+    const [uri] = await vscode.window.showOpenDialog({ title, openLabel: '이 그림으로', filters: { 그림: ['png', 'jpg', 'jpeg', 'webp'] } }) ?? [];
+    return uri && this.readImage3d(uri);
+  }
+
+  private async askCut(attached?: { name: string; data: string }) {
+    const title = '2D 컷신';
+    let image = attached;
+    if (!image) {
+      const how = await vscode.window.showQuickPick([{ label: '글로만', description: '장면을 글로 그립니다', id: 'text' }, { label: '첫 장면 그림 고르기', description: '그 그림체 그대로 움직입니다', id: 'pick' }], { title, placeHolder: '어떻게 시작할까요?' });
+      if (!how) return;
+      if (how.id === 'pick') { image = await this.pickImage2d('컷신 첫 장면'); if (!image) return; }
+    }
+    const shape = await vscode.window.showQuickPick(SHAPES_2D.map(([id, label, description]) => ({ label, description, id })), { title, placeHolder: '화면' });
+    if (!shape) return;
+    const camera = await vscode.window.showQuickPick(CAMERAS_2D.map(([id, label]) => ({ label, id })), { title, placeHolder: '카메라' });
+    if (!camera) return;
+    const len = await vscode.window.showQuickPick(LENGTH_2D.cutscene.map(([n, label, description]) => ({ label, description: shape.id === 'small' ? '작은 화면이라 더 빠름' : description, n })), { title, placeHolder: '길이' });
+    if (!len) return;
+    const prompt = await vscode.window.showInputBox({ title, prompt: '장면에서 일어나는 일 (영어로 쓰면 더 정확합니다 · 장면 바꿈 없이 한 번에)', placeHolder: 'The swordsman draws his glowing blue sword as red lanterns flicker', validateInput: (v) => (v.trim() ? undefined : '장면을 적으세요') });
+    if (!prompt) return;
+    await this.make2d({ kind: 'cutscene', shape: shape.id, camera: camera.id, frames: len.n, prompt: prompt.trim() }, image);
+  }
+
+  private async askSprite(attached?: { name: string; data: string }) {
+    const title = '2D 캐릭터 동작';
+    const image = attached ?? await this.pickImage2d('캐릭터 그림 (한 명, 전신)');
+    if (!image) return;
+    const move = await vscode.window.showQuickPick(MOVES_2D.map(([id, label]) => ({ label, description: ['idle', 'walk', 'run'].includes(id) ? '반복' : '', id })), { title, placeHolder: '동작' });
+    if (!move) return;
+    const pixel = await vscode.window.showQuickPick([{ label: '그림 그대로', id: 0 }, { label: '픽셀아트 64px', id: 64 }, { label: '픽셀아트 32px', id: 32 }, { label: '픽셀아트 128px', id: 128 }], { title, placeHolder: '시트 모양 (나중에 웹에서 바꿀 수 있습니다)' });
+    if (!pixel) return;
+    const name = await vscode.window.showInputBox({ title, prompt: '이름', value: `${image.name.replace(/\.[^.]+$/, '')}_${move.id}` });
+    if (name === undefined) return;
+    await this.make2d({ kind: 'sprite', move: move.id, pixel: pixel.id, name }, image);
+  }
+
+  private async askMore2d() {
+    const { jobs } = await backend.get<{ jobs: Job2D[] }>('/api/anim2d/jobs');
+    const rows = jobs.filter((j) => j.kind === 'cutscene' && j.status === 'done').map((j) => ({ label: j.title, description: describe2d(j).split('\n')[0].replace(/^.*?완료 · /, ''), j }));
+    if (!rows.length) { this.post({ type: 'notice', level: 'info', text: '이어 만들 컷신이 없습니다. 먼저 컷신을 만드세요.' }); return; }
+    const row = await vscode.window.showQuickPick(rows, { title: '이어 만들 컷신' });
+    if (!row) return;
+    const camera = await vscode.window.showQuickPick(CAMERAS_2D.map(([id, label]) => ({ label, id })), { title: row.label, placeHolder: '카메라' });
+    if (!camera) return;
+    const len = await vscode.window.showQuickPick(LENGTH_2D.cutscene.map(([n, label, description]) => ({ label, description, n })), { title: row.label, placeHolder: '길이' });
+    if (!len) return;
+    const prompt = await vscode.window.showInputBox({ title: row.label, prompt: '다음 장면에서 일어나는 일 (영어 권장)', validateInput: (v) => (v.trim() ? undefined : '장면을 적으세요') });
+    if (!prompt) return;
+    await this.make2d({ kind: 'cutscene', from_job: row.j.id, camera: camera.id, frames: len.n, prompt: prompt.trim() });
+  }
+
+  private async make2d(body: Record<string, unknown>, image?: { name: string; data: string }) {
+    if (image) { body.image_base64 = image.data; body.name ??= image.name.replace(/\.[^.]+$/, ''); }
+    const j = await backend.post<Job2D>('/api/anim2d/jobs', { ...body, source: 'ide' }, 120_000);
+    if (image) { this.spareImage = undefined; this.post({ type: 'attachments-used' }); }
+    this.post({ type: 'notice', level: 'info', text: `${describe2d(j)}\nQwen4 와 3D 스튜디오는 꺼집니다. \`/2d 상태\` · \`/2d 취소\`` });
+    this.follow2d(j);
+  }
+
+  /** 단계가 바뀌거나 끝나면 알린다 (퍼센트는 20% 마다) */
+  private follow2d(job: Job2D) {
+    if (this.watch2d) clearTimeout(this.watch2d);
+    this.seen2d = job.id;
+    const mark = (j: Job2D) => `${j.status}/${j.message.replace(/\d+%/, (p) => `${Math.floor(parseInt(p) / 20) * 20}%`)}`;
+    let [last, misses] = [mark(job), 0];
+    const tick = async () => {
+      try {
+        const j = await backend.get<Job2D>(`/api/anim2d/jobs/${job.id}`);
+        misses = 0;
+        if (mark(j) !== last) { last = mark(j); this.post({ type: 'notice', level: j.status === 'error' ? 'error' : 'info', text: describe2d(j) }); }
+        if (!active2d(j)) { this.watch2d = undefined; return; }
+      } catch (e: any) {
+        if (++misses >= 12) { this.post({ type: 'notice', level: 'warn', text: `2D 작업 상태를 확인하지 못했습니다: ${e?.message ?? e} (\`/2d 상태\` 로 다시 확인)` }); this.watch2d = undefined; return; }
+      }
+      this.watch2d = setTimeout(tick, 5000);
+    };
+    this.watch2d = setTimeout(tick, 5000);
+  }
+
+  /** Claude(MCP)나 웹에서 시작한 2D 작업도 이 채팅에 알리고 따라간다 */
+  private async peek2d() {
+    if (this.watch2d || Date.now() - this.peeked2d < 10_000) return;
+    this.peeked2d = Date.now();
+    const j = await backend.get<{ jobs: Job2D[] }>('/api/anim2d/jobs', 5000).then((r) => r.jobs[0], () => undefined); // 예전 서버면 없음
+    if (!j || this.watch2d || j.id === this.seen2d || !active2d(j)) return;
+    this.post({ type: 'notice', level: 'info', text: `${starter2d(j) || '다른 창'}에서 시작한 2D 작업입니다.\n${describe2d(j)}` });
+    this.follow2d(j);
+  }
+
+  private async save2d(j: Job2D, folder: string) {
+    const root = vscode.workspace.workspaceFolders?.[0]?.uri;
+    if (!root) return this.post({ type: 'notice', level: 'warn', text: '폴더를 먼저 여세요.' });
+    if (j.status !== 'done') return this.post({ type: 'notice', level: 'warn', text: '아직 끝나지 않았습니다.' });
+    const dir = path.resolve(root.fsPath, folder || 'assets/animations');
+    if (dir !== root.fsPath && !dir.startsWith(root.fsPath + path.sep)) return this.post({ type: 'notice', level: 'warn', text: '프로젝트 안의 폴더만 쓸 수 있습니다.' });
+    const exists = (p: string) => vscode.workspace.fs.stat(vscode.Uri.file(p)).then(() => true, () => false);
+    let base = safeName(j.title);
+    for (let n = 2; await exists(path.join(dir, j.kind === 'cutscene' ? `${base}.mp4` : base)); n++) base = `${safeName(j.title)}_${n}`; // 있는 것은 덮어쓰지 않는다
+    const list = files2d(j, base);
+    if (!list.length) return this.post({ type: 'notice', level: 'warn', text: '저장할 파일이 없습니다.' });
+    let bytes = 0;
+    for (const [from, to] of list) {
+      const data = await backend.bytes(from);
+      const target = vscode.Uri.file(path.join(dir, to));
+      await vscode.workspace.fs.createDirectory(vscode.Uri.file(path.dirname(target.fsPath)));
+      await vscode.workspace.fs.writeFile(target, data);
+      bytes += data.length;
+    }
+    const shown = vscode.workspace.asRelativePath(vscode.Uri.file(path.join(dir, j.kind === 'cutscene' ? `${base}.mp4` : base)));
+    this.post({ type: 'notice', level: 'info', text: `저장했습니다: \`${shown}\` (파일 ${list.length}개 · ${(bytes / 1048576).toFixed(1)}MB)` });
   }
 
   private async save3d(j: Job3D, folder: string) {

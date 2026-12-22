@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
@@ -41,6 +42,9 @@ pub enum Mode {
     Coding,
     #[serde(rename = "3d")]
     Model3d,
+    /// 2D 애니메이션 · 컷신 (Wan 2.2 TI2V-5B). Qwen4 와 3D 스튜디오는 꺼 둔다
+    #[serde(rename = "2d")]
+    Anim2d,
     #[serde(rename = "off")]
     Off,
 }
@@ -51,6 +55,7 @@ impl Mode {
         match self {
             Mode::Coding => None,
             Mode::Model3d => Some("3D 작업 모드라 Qwen4 가 꺼져 있습니다. 관리 페이지에서 'Qwen4 켜기'를 누르면 다시 쓸 수 있습니다."),
+            Mode::Anim2d => Some("2D 애니메이션 모드라 Qwen4 가 꺼져 있습니다. 관리 페이지에서 'Qwen4 켜기'를 누르면 다시 쓸 수 있습니다."),
             Mode::Off => Some("Qwen4 를 직접 꺼 두었습니다. 관리 페이지에서 'Qwen4 켜기'를 누르면 켜집니다."),
         }
     }
@@ -187,6 +192,10 @@ pub struct Studio {
     mode: StdMutex<Mode>,
     progress: StdMutex<String>,
     jobs: StdMutex<Vec<Job>>,
+    /// 2D 애니메이션이 메모리를 쓰는 중 (그동안 3D 작업 · Qwen4 켜기를 막는다)
+    pub busy_2d: AtomicBool,
+    /// 다른 모드로 바로 바꾸려고 2D 작업을 끊으라는 표시 (Anim 이 본다)
+    pub cancel_2d: AtomicBool,
 }
 
 /// output/ 안의 파일이 속한 실행 폴더 (그림을 올린 것은 파일 하나). 공용 폴더 자체는 돌려주지 않는다
@@ -524,7 +533,7 @@ impl Studio {
             .ok()
             .and_then(|t| serde_json::from_str::<Value>(&t).ok())
             .and_then(|v| serde_json::from_value(v["mode"].clone()).ok())
-            .unwrap_or(Mode::Coding);
+            .unwrap_or(Mode::Off); // 처음에는 모두 꺼 둔다: Qwen4 는 사람이 켤 때만
         engine.sup.set_hold(mode.hold_reason());
         let jobs = std::fs::read_to_string(state_dir.join("model3d/jobs.json"))
             .ok()
@@ -542,6 +551,8 @@ impl Studio {
             mode: StdMutex::new(mode),
             progress: StdMutex::new(String::new()),
             jobs: StdMutex::new(jobs),
+            busy_2d: AtomicBool::new(false),
+            cancel_2d: AtomicBool::new(false),
         })
     }
 
@@ -664,6 +675,29 @@ impl Studio {
         Self::kill(&mut *self.child.lock().await).await;
     }
 
+    /// 2D 애니메이션 전에: Qwen4 를 내린다 (3D 와 같은 3d 모드. 켜는 것은 사람이 직접)
+    pub async fn free_memory(self: &Arc<Self>) -> Result<(), String> {
+        if self.mode() != Mode::Anim2d {
+            self.apply(Mode::Anim2d, false).await?;
+        }
+        Ok(())
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// 진행 중인 3D 작업의 이름
+    pub fn active_title(&self) -> Option<String> {
+        self.active_job().map(|j| j.title)
+    }
+
+    /// 올려 둔 그림의 파일
+    pub fn upload_path(&self, id: &str) -> Option<PathBuf> {
+        let p = self.uploads().join(format!("{id}.png"));
+        (is_hex32(id) && p.is_file()).then_some(p)
+    }
+
     /// 사람이 고른 전환. force: 하던 일을 기다리지 않고 끊는다
     pub async fn switch(self: &Arc<Self>, to: Mode, force: bool) -> Result<(), String> {
         if to != Mode::Model3d && !force {
@@ -689,6 +723,43 @@ impl Studio {
 
     async fn apply_locked(&self, to: Mode, force: bool) -> Result<(), String> {
         let from = self.mode();
+        // 2D 가 메모리를 쓰는 동안에는 다른 엔진을 올리지 않는다 (force 면 2D 를 끊고 기다린다)
+        if to != Mode::Anim2d && self.busy_2d.load(Ordering::SeqCst) {
+            if !force {
+                return Err("2D 애니메이션을 만드는 중입니다. 끝난 뒤 바꾸거나, 작업을 중단하고 바꾸세요.".into());
+            }
+            self.say("2D 작업을 멈추는 중…");
+            self.cancel_2d.store(true, Ordering::SeqCst);
+            let t = Instant::now();
+            while self.busy_2d.load(Ordering::SeqCst) && t.elapsed() < Duration::from_secs(30) {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+            if self.busy_2d.load(Ordering::SeqCst) {
+                return Err("2D 작업이 멈추지 않습니다. 잠시 뒤 다시 하세요.".into());
+            }
+        }
+        if to == Mode::Anim2d {
+            if force {
+                self.cancel_all().await;
+            } else if let Some(j) = self.active_job() {
+                return Err(format!("3D 작업 '{}' 이(가) 진행 중입니다. 끝난 뒤 바꾸거나, 작업을 중단하고 바꾸세요.", j.title));
+            }
+            if let Some(what) = self.busy().await {
+                if !force {
+                    return Err(format!("{what} 이(가) 진행 중입니다. 끝난 뒤 바꾸거나, 작업을 중단하고 바꾸세요."));
+                }
+            }
+            self.say("Qwen4 를 끄는 중…");
+            self.engine.hold(to.hold_reason().unwrap_or(""), true).await;
+            self.say("3D 스튜디오를 끄는 중…");
+            self.stop_studio().await;
+            if let Some(what) = self.busy().await {
+                self.engine.sup.set_hold(from.hold_reason());
+                return Err(format!("{what} 이(가) 이 서버 밖에서 켠 3D 스튜디오에서 돌고 있어 끌 수 없습니다. 그 창에서 먼저 끝내세요."));
+            }
+            self.set_mode(to);
+            return Ok(());
+        }
         if to == Mode::Model3d {
             if !self.installed() {
                 return Err(format!("3D 스튜디오(AssetFurnace)가 {} 에 없습니다", self.dir.display()));
@@ -733,7 +804,7 @@ impl Studio {
         let r = match self.mode() {
             Mode::Coding => self.engine.sup.ensure(LOAD_TIMEOUT).await,
             Mode::Model3d => self.apply(Mode::Model3d, false).await,
-            Mode::Off => Ok(()),
+            Mode::Anim2d | Mode::Off => Ok(()),
         };
         if let Err(e) = r {
             tracing::warn!("시작 준비 실패: {e}");
@@ -872,6 +943,9 @@ impl Studio {
     }
 
     pub fn submit(self: &Arc<Self>, req: JobReq) -> Result<Value, String> {
+        if self.busy_2d.load(Ordering::SeqCst) {
+            return Err("a 2D animation is being made. Wait for it, then try again".into());
+        }
         // 그림과 글을 함께 주면 그림을 글대로 다듬은 뒤 만든다
         let edit = !req.prompt.trim().is_empty() && !req.image_id.is_empty();
         let from_text = !req.prompt.trim().is_empty() && !edit;
@@ -1580,13 +1654,20 @@ fn body<T: serde::de::DeserializeOwned>(b: &Bytes) -> Result<T, Response> {
     serde_json::from_slice(b).map_err(|e| bad(422, format!("잘못된 요청: {e}")))
 }
 
+/// 세 엔진(Qwen4 · 3D · 2D)의 상태
+pub async fn mode_status(s: &AppState) -> Value {
+    let mut v = s.studio.status().await;
+    v["anim2d"] = s.anim.status();
+    v
+}
+
 async fn set_mode(State(s): State<AppState>, b: Bytes) -> Response {
     let req: SwitchReq = match body(&b) {
         Ok(r) => r,
         Err(r) => return r,
     };
     match s.studio.switch(req.mode, req.force).await {
-        Ok(()) => Json(s.studio.status().await).into_response(),
+        Ok(()) => Json(mode_status(&s).await).into_response(),
         Err(e) => bad(409, e),
     }
 }
@@ -1871,7 +1952,7 @@ async fn send_file(path: &Path, mime: &str, name: &str) -> Response {
 
 pub fn router() -> Router<AppState> {
     Router::new()
-        .route("/api/mode", get(|State(s): State<AppState>| async move { Json(s.studio.status().await) }).post(set_mode))
+        .route("/api/mode", get(|State(s): State<AppState>| async move { Json(mode_status(&s).await) }).post(set_mode))
         .route("/api/model3d/images", post(upload))
         .route("/api/model3d/assets", get(|State(s): State<AppState>| async move { Json(json!({"assets": s.studio.assets()})) }).post(import_asset))
         .route("/api/model3d/assets/{id}/delete", post(|State(s): State<AppState>, UrlPath(id): UrlPath<String>| async move {

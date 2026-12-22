@@ -119,8 +119,9 @@ scripts/agent.sh start
 | 메뉴 | 내용 |
 |---|---|
 | Yang Coding | 원격 프로젝트 등록·색인 상태 · 아키텍처·코딩 규칙 보기 · **작업 전달**(특정 PC의 IDE에 작업 보내기) · 규칙 |
-| 모델 전환 | Qwen4 켜기 · 끄기 · 3D 작업으로 전환 (4.6) |
+| 모델 전환 | Qwen4 · 3D · 2D 중 하나를 켜기 · 끄기 (4.6) |
 | 3D 만들기 | 그림이나 글로 3D 모델 · 텍스처 · 리깅 · 동작을 만들고 브라우저에서 돌려 보고 GLB 로 받기 (4.6) |
+| 2D 애니메이션 | 게임 컷신 영상(그림이나 글로, 이어 만들기) · 캐릭터 스프라이트 시트 (4.7) |
 | 모델 뷰어 | 만든 3D 모델 목록과 보기: 텍스처 · 툰 · 형태만, 뼈대, 폴리곤 선, 동작 재생, 삼각형·뼈 수. 내 GLB 를 끌어다 놓아도 열린다 |
 | 코드 질문 | 색인된 프로젝트의 코드·구조와 Yang Coding 자체(하네스 규칙·엔진 컨텍스트 크기 등)를 자연어로 묻고 답하기. 답의 파일 경로를 누르면 원문, 답마다 프롬프트·캐시 토큰 / 컨텍스트 창 표시. 파일은 고치지 않음 (4.5) |
 | 원격 접속 | Tailscale 경로 상태 · 최근 원격 접속 기록 |
@@ -157,6 +158,8 @@ Claude Code · Codex · Google Antigravity 중 고르면 플러그인이 지금 
 | `ide_task` · `get_task` | 그 프로젝트가 열린 IDE 플러그인에 작업을 보내 하네스 검증까지 거쳐 파일을 고친다. IDE가 꺼져 있으면 바로 오류와 함께 `code_task`를 권한다 |
 | `model3d_create` · `model3d_status` · `model3d_cancel` | 채팅에 붙인 그림(또는 글)으로 텍스처·리깅된 3D 모델을 만든다 (4.6) |
 | `model3d_list` · `model3d_continue` | 웹·플러그인에서 직접 만든 것까지 최근 3D 작업을 보고, 거기에 리깅·동작을 이어서 넣는다 (4.6) |
+| `anim2d_create` · `anim2d_status` · `anim2d_list` · `anim2d_cancel` · `anim2d_sheet` | 게임 컷신 영상 · 스프라이트 시트를 만든다 (4.7) |
+| `engine_status` · `engine_switch` | 지금 메모리를 쓰는 엔진(코딩 · 3d · 2d · off)을 보고, 3d · 2d · off 로 바꾼다. Qwen4 켜기는 사람이 직접 |
 
 - `task`는 영어로, 대상 파일·기대 결과·제약을 구체적으로 쓴다. 답 언어는 `answer_language`(기본 `en`).
 - 모델은 한 번에 요청 하나다. **IDE 대화 요청이 대기 중인 MCP 요청보다 먼저** 처리되고, MCP는 대기 순번을 진행 알림으로 받는다.
@@ -174,13 +177,16 @@ Claude Code · Codex · Google Antigravity 중 고르면 플러그인이 지금 
 
 ### 4.6 모델 켜고 끄기 · 3D 모델 만들기
 
-Qwen4 와 3D 엔진은 메모리(36GB)에 같이 올라가지 않아 번갈아 쓴다. 웹 관리 화면 **모델 전환**에서 고른다. 고른 상태는 재부팅해도 유지된다. **꺼 둔 Qwen4 는 직접 켤 때만 켜진다**: 왼쪽 메뉴 위의 `Qwen4 켜기/끄기` 버튼, 모델 전환의 코딩, 또는 플러그인의 `/model start`.
+Qwen4 · 3D 엔진 · 2D 영상 모델은 메모리(36GB)에 같이 올라가지 않아 **한 번에 하나만** 쓴다. 웹 관리 화면 **모델 전환**에서 고른다. 고른 상태는 재부팅해도 유지된다. **꺼 둔 Qwen4 는 직접 켤 때만 켜진다**: 왼쪽 메뉴 위의 `Qwen4 켜기/끄기` 버튼, 모델 전환의 코딩, 또는 플러그인의 `/model start`.
 
 | 모드 | Qwen4 | 3D 스튜디오 |
 |---|---|---|
 | 코딩 | 켜짐 | 꺼짐 |
 | 3D 작업 | **바로 꺼짐** (하던 응답은 끊김) | 켜짐 |
+| 2D 영상 | 바로 꺼짐 | 꺼짐 (2D 영상 모델이 메모리를 씀) |
 | 모두 끄기 | 하던 응답이 끝나면 꺼짐 | 꺼짐 |
+
+3D · 2D 작업을 시작하면 그 모드로 저절로 바뀐다. 작업이 도는 동안에는 다른 모드로 바뀌지 않고(3D 작업 중 2D, 2D 작업 중 3D 도 거절), '작업을 중단하고' 버튼(`force`)으로만 끊고 바꾼다.
 
 코딩 모드가 아닐 때 온 코딩 요청은 Qwen4 를 다시 켜지 않고, 꺼져 있다는 안내를 돌려받는다.
 
@@ -258,6 +264,19 @@ Qwen4 와 3D 엔진은 메모리(36GB)에 같이 올라가지 않아 번갈아 �
 
 3D 엔진은 `~/image-to-3dlab`(AssetFurnace, 위치는 `STUDIO_3D_DIR` 로 변경)의 FLUX.2 klein 4B(그림) · BiRefNet(배경 제거) · Pixal3D(3D·텍스처) · SkinTokens(리깅)이다. 로그는 `data/studio3d.log`.
 
+### 4.7 2D 애니메이션 — 게임 컷신 · 스프라이트
+
+웹 관리 화면 **2D 애니메이션**, 또는 MCP `anim2d_create`. 모델은 **Wan 2.2 TI2V-5B** 의 MLX 8비트판(`AbstractFramework/wan2.2-ti2v-5b-diffusers-8bit`, 17GB, Apache-2.0)이고 `~/anim2d`(`ANIM_2D_DIR`)의 mlx-gen 으로 돌린다. 14B 모델들은 36GB 에 올라가지 않아 쓰지 않는다.
+
+| 종류 | 입력 | 결과 | 이 맥(M3 Max)에서 걸린 시간 |
+|---|---|---|---|
+| 컷신 | 장면 설명(필수, 영어 권장) + 첫 장면 그림(선택) · 화면(가로 832×480 · 세로 480×832 · 정사각 608 · 가로 작게 640×352) · 카메라(고정 · 다가가기 · 물러나기 · 좌우로 훑기 · 돌기 · 손으로 든 듯) | `clip.mp4`(24fps) · `poster.png` | 5초 가로 약 22분 · 2초 약 6분 |
+| 스프라이트 | 캐릭터 그림(필수) + 동작(대기 · 걷기 · 달리기 · 공격 · 연속 공격 · 점프 · 피격 · 쓰러짐 · 기술 · 승리) | 배경을 지운 `frames/*.png` · `sheet.png` + `sheet.json`(칸 위치 · fps · 발 기준점) · `preview.gif` · `clip.mp4` | 1.4초 약 3분 (메모리 약 20GB) |
+
+- 컷신 **이어 만들기**: 끝난 컷신의 마지막 장면에서 다음 장면을 만든다. 화면은 앞부분과 같고, 앞부분과 이은 `full.mp4` 도 만든다. 5초씩 이어 긴 컷신을 만든다.
+- 스프라이트의 대기 · 걷기 · 달리기는 반복된다: 뒤쪽 절반에서 첫 장과 가장 닮은 장에서 끊는다. 시트는 영상을 다시 만들지 않고 장 수 · 칸 크기 · 픽셀아트(한 팔레트, 반투명 없음) · fps 를 바꿔 다시 만들 수 있다(몇 초).
+- 결과는 `data/anim2d/<작업>/` 에 있다. 최근 100개를 남긴다.
+
 ## 5. 원격 PC에서 쓰기 (Tailscale 권장)
 
 ```text
@@ -301,8 +320,9 @@ scripts/remote-setup.sh          # (선택) SSH · 정전 후 자동 재시작
 |---|---|
 | `GET /api/health` · `GET /api/client-config` | 상태 · 플러그인 설정값 |
 | `GET /api/engine/status` · `POST /api/engine/start|stop` · `GET /api/models` | 엔진 (모델은 하나) |
-| `GET /api/mode` · `POST /api/mode` | 모드 조회 · 전환 `{"mode":"coding|3d|off","force":false}` (로컬·본인만) |
+| `GET /api/mode` · `POST /api/mode` | 모드 조회 · 전환 `{"mode":"coding|3d|2d|off","force":false}` (로컬·본인만). `anim2d` 에 2D 상태 |
 | `POST /api/model3d/images` · `/api/model3d/jobs*` | 3D 용 그림 올리기 · 작업 시작/상태/취소/결과 파일 |
+| `GET /api/anim2d/moves` · `/api/anim2d/jobs*` | 2D 동작 · 화면 · 카메라 목록, 작업 시작/상태/취소/지우기, `…/sheet`(시트 다시), `…/files/{name}` · `…/frames/frame_000.png` |
 | `POST /api/llm/generate` | 생성 중계 (일반 · NDJSON 스트림) |
 | `POST /api/context` | 검색 결과 + 규칙 + 아키텍처 + 작업 기록 (`hits[].source/content/score`) |
 | `POST /api/ask` · `GET /api/ask/file` | 웹 코드 질문 (NDJSON 스트림) · 색인된 파일 원문 |

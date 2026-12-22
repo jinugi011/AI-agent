@@ -167,6 +167,8 @@ export async function activate(ctx: vscode.ExtensionContext) {
     vscode.window.registerWebviewViewProvider(ChatViewProvider.id, chat, { webviewOptions: { retainContextWhenHidden: true } }),
     vscode.commands.registerCommand('localAgent.focus', () => vscode.commands.executeCommand('localAgent.chat.focus')),
     vscode.commands.registerCommand('localAgent.model3d', () => chat.menu3d()),
+    vscode.commands.registerCommand('localAgent.anim2d', () => chat.menu2d()),
+    vscode.commands.registerCommand('localAgent.engine', () => chat.pickEngine()),
     vscode.commands.registerCommand('localAgent.model3dFromImage', (uri?: vscode.Uri) => uri && chat.create3dFrom(uri)),
     vscode.commands.registerCommand('localAgent.newChat', () => chat.newChat()),
     vscode.commands.registerCommand('localAgent.startBackend', () =>

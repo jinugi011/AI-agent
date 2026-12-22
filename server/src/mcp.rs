@@ -160,6 +160,74 @@ fn tools() -> Value {
             "name": "model3d_cancel",
             "description": "Stop a running 3D job. Files finished so far are kept.",
             "inputSchema": {"type": "object", "properties": {"job_id": {"type": "string"}}, "required": ["job_id"]}
+        },
+        {
+            "name": "anim2d_create",
+            "description": "Make a 2D video on this Mac with Wan 2.2 TI2V-5B (MLX, 8-bit). kind=cutscene (game cutscene): a scene video with background and camera motion from a picture (first frame) or from a description alone, mp4 + poster.png; continue a finished cutscene from its last frame with from_job (also writes full.mp4 joining the parts). 5 s wide (121 frames, 832x480) takes about 20-25 minutes, 2 s about 6-8. kind=sprite (default): a character animation from ONE picture: background removed from every frame, packed into sheet.png + sheet.json (+ frames/*.png, preview.gif, clip.mp4); about 4-5 minutes. Returns a job id, poll anim2d_status. Switches to 2D mode: the local coding model and the 3D studio are turned off (only one of Qwen4 / 3D / 2D runs at a time, for memory); it fails while a 3D job runs. Use the picture the user gives the same way as model3d_create (image_path on this Mac, otherwise upload to /api/model3d/images and pass image_id).",
+            "inputSchema": {"type": "object", "properties": {
+                "kind": {"type": "string", "enum": ["sprite", "cutscene"], "default": "sprite"},
+                "shape": {"type": "string", "enum": ["wide", "tall", "square", "small"], "default": "wide", "description": "cutscene: wide 832x480 (16:9), tall 480x832 (phone portrait), square 608x608, small 640x352 (about twice as fast). A continued cutscene keeps the shape of the first part"},
+                "camera": {"type": "string", "enum": ["static", "push_in", "pull_out", "pan_left", "pan_right", "orbit", "handheld"], "default": "static", "description": "cutscene camera"},
+                "from_job": {"type": "string", "description": "cutscene: id of a finished cutscene to continue from its last frame (leave out the picture)"},
+                "image_path": {"type": "string", "description": "Absolute path of a PNG/JPG/WebP on the server Mac"},
+                "image_id": {"type": "string", "description": "Id returned by POST /api/model3d/images"},
+                "image_base64": {"type": "string"},
+                "move": {"type": "string", "enum": ["idle", "walk", "run", "attack", "combo", "jump", "hurt", "death", "cast", "victory"], "description": "idle, walk, run (loops); attack, combo, jump, hurt, death, cast, victory (play once)"},
+                "description": {"type": "string", "description": "In English. cutscene (required): what happens in the scene, who does what, mood and light (one continuous shot, no cuts). sprite: extra detail for the motion (e.g. 'swings the spear overhead'), or the whole motion when move is left out"},
+                "name": {"type": "string"},
+                "loop": {"type": "boolean", "description": "sprite: cut the clip where it matches the first frame so it repeats smoothly. Default: true for idle/walk/run"},
+                "frames": {"type": "integer", "enum": [17, 33, 49, 65, 81, 97, 121], "description": "Video length at 24 fps: 33 = 1.4 s (sprite default), 121 = 5 s (cutscene default; 97 and 121 for cutscenes only). Time grows faster than length"},
+                "size": {"type": "integer", "minimum": 256, "maximum": 704, "default": 480, "description": "sprite: square video size, multiple of 32. Larger needs much more memory and time"},
+                "steps": {"type": "integer", "minimum": 4, "maximum": 50, "default": 25},
+                "seed": {"type": "integer", "description": "Same seed + settings = same result; change it for another take"},
+                "cells": {"type": "integer", "description": "Frames in the sheet, picked evenly (default 12; 0 = every frame)"},
+                "cell": {"type": "integer", "minimum": 32, "maximum": 1024, "default": 256, "description": "Cell size in px"},
+                "pixel": {"type": "integer", "description": "Pixel-art look: cell width in pixels (e.g. 64), one shared palette, no soft edges. 0 = off (default)"},
+                "colors": {"type": "integer", "minimum": 4, "maximum": 256, "default": 24, "description": "Palette size for pixel"},
+                "fps": {"type": "number", "default": 12, "description": "Playback speed written to sheet.json and preview.gif"}
+            }}
+        },
+        {
+            "name": "engine_status",
+            "description": "Which engine holds the Mac's memory now: mode coding (Qwen4, needed by code_task/ide_task), 3d (3D studio), 2d (video model) or off, plus what is running. Only one runs at a time.",
+            "inputSchema": {"type": "object", "properties": {}},
+            "annotations": {"readOnlyHint": true}
+        },
+        {
+            "name": "engine_switch",
+            "description": "Switch the engine: 3d, 2d or off (frees the memory of the others). Jobs switch by themselves, so use this only when the user asks. Turning the coding model (Qwen4) on is left to the user (admin page or /model start in the IDE). Fails while a job runs unless force=true, which stops that job; use force only when the user says so.",
+            "inputSchema": {"type": "object", "properties": {
+                "mode": {"type": "string", "enum": ["3d", "2d", "off"]},
+                "force": {"type": "boolean", "default": false}
+            }, "required": ["mode"]}
+        },
+        {
+            "name": "anim2d_sheet",
+            "description": "Make the sprite sheet of a finished 2D animation again with other settings (frame count, cell size, pixel art, fps) without generating the video again (seconds).",
+            "inputSchema": {"type": "object", "properties": {
+                "job_id": {"type": "string"},
+                "cells": {"type": "integer"}, "cell": {"type": "integer"}, "pixel": {"type": "integer"}, "colors": {"type": "integer"}, "fps": {"type": "number"}
+            }, "required": ["job_id"]}
+        },
+        {
+            "name": "anim2d_list",
+            "description": "The 20 most recent 2D animations, newest first (including the user's own from the web page): id, name, move, status, files on the Mac and download URLs.",
+            "inputSchema": {"type": "object", "properties": {}},
+            "annotations": {"readOnlyHint": true}
+        },
+        {
+            "name": "anim2d_status",
+            "description": "Progress or result of a 2D animation, with the sprite sheet picture when done. Without job_id: the latest.",
+            "inputSchema": {"type": "object", "properties": {
+                "job_id": {"type": "string"},
+                "wait_seconds": {"type": "integer", "minimum": 0, "maximum": 1800, "default": 0}
+            }},
+            "annotations": {"readOnlyHint": true}
+        },
+        {
+            "name": "anim2d_cancel",
+            "description": "Stop a running 2D animation.",
+            "inputSchema": {"type": "object", "properties": {"job_id": {"type": "string"}}, "required": ["job_id"]}
         }
     ])
 }
@@ -510,6 +578,17 @@ async fn model3d_create(s: &AppState, a: &Value, client: &str, local: bool) -> R
         return Err("give one of image_path, image_id, image_base64 (with an optional description of changes), or a description alone".into());
     }
     if images == 1 && req.image_id.is_empty() {
+        if req.name.is_empty() {
+            req.name = std::path::Path::new(&path).file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        }
+        req.image_id = save_picture(s, &path, &b64, local).await?;
+    }
+    started(s.studio.submit(req))
+}
+
+/// image_path(이 맥에서만) 나 image_base64 로 받은 그림을 올려 두고 그 id 를 돌려준다
+async fn save_picture(s: &AppState, path: &str, b64: &str, local: bool) -> Result<String, String> {
+    {
         let data = if !path.is_empty() {
             if !local {
                 return Err("image_path only works on the server Mac. From another computer, upload the file first: curl --data-binary @image.png <this server>/api/model3d/images (same Authorization header as /mcp), then pass image_id.".into());
@@ -524,13 +603,64 @@ async fn model3d_create(s: &AppState, a: &Value, client: &str, local: bool) -> R
             let raw = b64.split_once("base64,").map(|x| x.1).unwrap_or(&b64);
             base64::engine::general_purpose::STANDARD.decode(raw.trim()).map_err(|e| format!("image_base64: {e}"))?
         };
+        let st = s.studio.clone();
+        tokio::task::spawn_blocking(move || st.save_image(&data)).await.map_err(|e| e.to_string())?
+    }
+}
+
+/// 엔진 상태를 짧게
+fn engine_summary(v: &Value) -> String {
+    let st = json!({
+        "mode": v["mode"], "switching": v["switching"],
+        "qwen4": {"running": v["engine"]["running"], "model": v["engine"]["model"]},
+        "studio_3d": {"running": v["studio"]["running"], "busy": v["studio"]["busy"]},
+        "video_2d": v["anim2d"],
+        "swap": v["swap"],
+    });
+    serde_json::to_string_pretty(&st).unwrap_or_default()
+}
+
+async fn anim2d_create(s: &AppState, a: &Value, client: &str, local: bool) -> Result<String, String> {
+    let mut req: crate::anim2d::AnimReq = serde_json::from_value(a.clone()).map_err(|e| format!("bad arguments: {e}"))?;
+    let (path, b64) = (arg_str(a, "image_path"), arg_str(a, "image_base64"));
+    req.prompt = arg_str(a, "description");
+    req.looped = a["loop"].as_bool();
+    req.source = format!("mcp:{client}");
+    let pics = [!path.is_empty(), !b64.is_empty(), !req.image_id.is_empty()].iter().filter(|x| **x).count();
+    if pics > 1 {
+        return Err("give at most one of image_path, image_id, image_base64".into());
+    }
+    if pics == 1 && req.image_id.is_empty() {
         if req.name.is_empty() {
             req.name = std::path::Path::new(&path).file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         }
-        let st = s.studio.clone();
-        req.image_id = tokio::task::spawn_blocking(move || st.save_image(&data)).await.map_err(|e| e.to_string())??;
+        req.image_id = save_picture(s, &path, &b64, local).await?;
     }
-    started(s.studio.submit(req))
+    let j = s.anim.submit(req).map_err(|e| if e.contains("is running") { format!("{e}. Wait for it (anim2d_status / model3d_status with wait_seconds), then try again; do not cancel it unless the user asks.") } else { e })?;
+    Ok(format!("Started 2D {} {} ({} frames, {}x{}).\nPoll anim2d_status with this job_id. The user also sees it on the web page ('2D 애니메이션').", j["kind"].as_str().unwrap_or(""), j["id"].as_str().unwrap_or(""), j["settings"]["frames"], j["settings"]["width"], j["settings"]["height"]))
+}
+
+async fn anim2d_status(s: &AppState, a: &Value, progress: &Progress) -> Result<Value, String> {
+    let get = |id: &str| s.anim.job(id).ok_or_else(|| "no such 2D animation".to_string());
+    let mut j = get(&arg_str(a, "job_id"))?;
+    let id = j["id"].as_str().unwrap_or("").to_string();
+    let wait = a["wait_seconds"].as_u64().unwrap_or(0).min(1800);
+    let (t0, mut last) = (Instant::now(), String::new());
+    while matches!(j["status"].as_str(), Some("preparing" | "running")) && t0.elapsed().as_secs() < wait {
+        let line = j["message"].as_str().unwrap_or("").to_string();
+        if line != last {
+            progress.send(&line);
+            last = line;
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        j = get(&id)?;
+    }
+    let mut content = vec![json!({"type": "text", "text": serde_json::to_string_pretty(&j).unwrap_or_default()})];
+    if let Some(png) = s.anim.sheet_bytes(&id) {
+        use base64::Engine as _;
+        content.push(json!({"type": "image", "mimeType": "image/png", "data": base64::engine::general_purpose::STANDARD.encode(png)}));
+    }
+    Ok(json!({"content": content, "isError": j["status"] == "error"}))
 }
 
 /// 파일 경로는 이 맥에서 온 요청만 쓴다
@@ -600,6 +730,9 @@ async fn call_tool(s: &AppState, name: &str, a: &Value, client: &str, progress: 
     if name == "model3d_status" {
         return model3d_status(s, a, progress).await.unwrap_or_else(|e| text_result(e, true));
     }
+    if name == "anim2d_status" {
+        return anim2d_status(s, a, progress).await.unwrap_or_else(|e| text_result(e, true));
+    }
     let r: Result<String, String> = match name {
         "list_projects" => Ok(serde_json::to_string_pretty(&list_projects(s)).unwrap_or_default()),
         "index_status" => project_of(s, a).map(|p| {
@@ -614,6 +747,28 @@ async fn call_tool(s: &AppState, name: &str, a: &Value, client: &str, progress: 
         "model3d_continue" => model3d_continue(s, a, client, local).await,
         "model3d_list" => Ok(serde_json::to_string_pretty(&s.studio.jobs_public().into_iter().take(20).collect::<Vec<_>>()).unwrap_or_default()),
         "model3d_cancel" => s.studio.cancel(&arg_str(a, "job_id")).await.map(|_| "Cancelling. Files finished so far are kept.".to_string()),
+        "anim2d_create" => anim2d_create(s, a, client, local).await,
+        "engine_status" => Ok(engine_summary(&crate::studio::mode_status(s).await)),
+        "engine_switch" => match arg_str(a, "mode").as_str() {
+            m @ ("3d" | "2d" | "off") => {
+                let to = serde_json::from_value(json!(m)).map_err(|e| e.to_string());
+                match to {
+                    Ok(to) => match s.studio.switch(to, a["force"].as_bool().unwrap_or(false)).await {
+                        Ok(()) => Ok(engine_summary(&crate::studio::mode_status(s).await)),
+                        Err(e) => Err(e),
+                    },
+                    Err(e) => Err(e),
+                }
+            }
+            "coding" => Err("turning Qwen4 on is left to the user: the admin page ('Qwen4 켜기') or /model start in the IDE".into()),
+            _ => Err("mode must be 3d, 2d or off".into()),
+        },
+        "anim2d_list" => Ok(serde_json::to_string_pretty(&s.anim.list().into_iter().take(20).collect::<Vec<_>>()).unwrap_or_default()),
+        "anim2d_cancel" => s.anim.cancel(&arg_str(a, "job_id")).map(|_| "Cancelling.".to_string()),
+        "anim2d_sheet" => match serde_json::from_value::<crate::anim2d::SheetReq>(a.clone()) {
+            Ok(r) => s.anim.resheet(&arg_str(a, "job_id"), r).await.map(|j| serde_json::to_string_pretty(&j).unwrap_or_default()),
+            Err(e) => Err(format!("bad arguments: {e}")),
+        },
         other => Err(format!("unknown tool '{other}'")),
     };
     match r {
@@ -644,7 +799,7 @@ pub async fn handle(s: &AppState, msg: &Value, client: &str, progress: &Progress
                 "protocolVersion": v,
                 "capabilities": {"tools": {"listChanged": false}},
                 "serverInfo": {"name": "yang-coding", "title": "Yang Coding (local Qwen coding model)", "version": env!("CARGO_PKG_VERSION")},
-                "instructions": "Local coding sub-agent on the user's Mac. Use search_code to find code, code_task to get a patch from the local model (you apply it), ide_task to let the IDE agent edit and verify files. model3d_create turns a picture from the chat (or a description) into a textured, rigged 3D model (the coding model is off while it runs); model3d_list shows every 3D job including the user's own, and model3d_continue adds rigging or an animation to one of them, or copies the rig and animations of an existing FBX/GLB asset onto it (copy_from). Write tasks in English."
+                "instructions": "Local coding sub-agent on the user's Mac. Use search_code to find code, code_task to get a patch from the local model (you apply it), ide_task to let the IDE agent edit and verify files. model3d_create turns a picture from the chat (or a description) into a textured, rigged 3D model (the coding model is off while it runs); model3d_list shows every 3D job including the user's own, and model3d_continue adds rigging or an animation to one of them, or copies the rig and animations of an existing FBX/GLB asset onto it (copy_from). anim2d_create makes game cutscene videos and 2D sprite-sheet animations (only one of Qwen4 / 3D / 2D runs at a time; engine_status shows which). Write tasks in English."
             }))
         }
         "ping" => ok(&id, json!({})),

@@ -52,6 +52,9 @@ const REMOTE_ALLOW: &[(&str, &str)] = &[
     ("GET", r"/api/model3d/jobs(/[0-9a-f]{32})?"),
     ("POST", r"/api/model3d/jobs(/[0-9a-f]{32}/(cancel|bones))?"),
     ("GET", r"/api/model3d/jobs/[0-9a-f]{32}/(preview\.png|files/(picture\.png|(model|finished|rigged|animated|copied)\.glb))"),
+    ("GET", r"/api/anim2d/(moves|jobs(/[0-9a-f]{32})?)"),
+    ("POST", r"/api/anim2d/jobs(/[0-9a-f]{32}/(cancel|sheet))?"),
+    ("GET", r"/api/anim2d/jobs/[0-9a-f]{32}/(files/(picture\.png|clip\.mp4|sheet\.png|sheet\.json|preview\.gif)|frames/frame_[0-9]{3}\.png)"),
     ("POST", r"/mcp"),
     ("DELETE", r"/mcp"),
 ];
@@ -245,6 +248,9 @@ mod tests {
         assert!(remote_allowed("GET", "/api/model3d/assets") && remote_allowed("POST", "/api/model3d/assets"));
         assert!(!remote_allowed("POST", "/api/model3d/assets/0123456789abcdef0123456789abcdef/delete"));
         assert!(!remote_allowed("POST", "/api/model3d/delete-many"));
+        let j = "/api/anim2d/jobs/0123456789abcdef0123456789abcdef";
+        assert!(remote_allowed("POST", "/api/anim2d/jobs") && remote_allowed("GET", &format!("{j}/files/sheet.png")) && remote_allowed("GET", &format!("{j}/frames/frame_007.png")));
+        assert!(!remote_allowed("POST", &format!("{j}/delete")) && !remote_allowed("GET", &format!("{j}/files/../x")));
         assert!(remote_allowed("POST", "/api/llm/generate"));
         assert!(remote_allowed("DELETE", "/api/rules/r0123abcd"));
         assert!(!remote_allowed("POST", "/api/engine/start"));

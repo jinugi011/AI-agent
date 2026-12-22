@@ -1,3 +1,4 @@
+#![recursion_limit = "256"]
 //! yang-server: Yang Coding 서버 (docs/REFACTOR-PLAN.md 3-1).
 //!
 //!   :8010  관리 API — 원격 보안 검사 + /api/* + 관리 페이지(frontend/dist) + MCP(/mcp)
@@ -6,6 +7,7 @@
 //! llama-server 는 자식 프로세스로 띄우고 지킨다 (engine/supervisor.rs).
 mod api;
 mod arch;
+mod anim2d;
 mod ask;
 mod auth;
 mod config;
@@ -53,13 +55,16 @@ pub struct AppState {
     pub tasks: Arc<remote::tasks::TaskQueue>,
     pub tokens: Arc<remote::access::Tokens>,
     pub studio: Arc<studio::Studio>,
+    pub anim: Arc<anim2d::Anim>,
 }
 
 impl AppState {
     pub fn new(cfg: Config, engine: Arc<Engine>) -> Self {
         let d = cfg.state_dir.clone();
+        let studio = studio::Studio::new(engine.clone(), &d);
         AppState {
-            studio: studio::Studio::new(engine.clone(), &d),
+            anim: anim2d::Anim::new(studio.clone(), &d),
+            studio,
             engine,
             auth: Arc::new(Auth::new(&d)),
             rules: Arc::new(rules::RuleStore::new(&d)),
@@ -189,6 +194,7 @@ pub fn app(state: AppState) -> Router {
         .merge(remote::router())
         .merge(mcp::router())
         .merge(studio::router())
+        .merge(anim2d::router())
         .fallback(fallback)
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .layer(RequestBodyLimitLayer::new(BODY_LIMIT))
@@ -326,6 +332,7 @@ mod tests {
         std::fs::write(dir.join("remote_token"), "la_tok").unwrap();
         let mut st = state(&dir);
         st.studio = crate::studio::Studio::on_port(st.engine.clone(), &dir, 1); // 실제로 떠 있는 3D 스튜디오(8777)를 건드리지 않게
+        st.anim = crate::anim2d::Anim::new(st.studio.clone(), &dir);
         let app = app(st);
         let cf = [("cf-connecting-ip", "203.0.113.7"), ("cf-ray", "x")];
         let tok = [cf[0], cf[1], ("authorization", "Bearer la_tok")];
@@ -349,14 +356,14 @@ mod tests {
         assert_eq!(st, StatusCode::OK);
         assert!(body.contains("\"items\":[]"));
 
-        // 모델 파일이 없으면 엔진 오류가 마지막 줄(done)로 온다
+        // 처음에는 모두 꺼져 있다: 요청이 와도 Qwen4 를 켜지 않고, 안내가 마지막 줄(done)로 온다
         let (st, body) = call(&app, "POST", "/api/llm/generate", &[], r#"{"messages":[{"role":"user","content":"hi"}]}"#).await;
         assert_eq!(st, StatusCode::OK);
         let lines: Vec<serde_json::Value> = body.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
         assert_eq!(lines[0], json!({"ping": 1}));
         let last = lines.last().unwrap();
         assert_eq!(last["done"], true);
-        assert!(last["error"].as_str().unwrap().contains("모델 파일이 없습니다"));
+        assert!(last["error"].as_str().unwrap().contains("직접 꺼 두었습니다"), "{last}");
 
         // 직접 끄면 요청이 와도 켜지지 않고, 그 상태가 파일에 남는다. 원격 토큰으로는 전환할 수 없다
         let (st, body) = call(&app, "POST", "/api/mode", &[], r#"{"mode":"off"}"#).await;

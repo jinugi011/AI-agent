@@ -21,7 +21,7 @@ class ChatToolWindowFactory : ToolWindowFactory, DumbAware {
         toolWindow.contentManager.addContent(content)
         toolWindow.setTitleActions(listOf(object : AnAction("새 대화", "대화 기록을 지우고 새로 시작", com.intellij.icons.AllIcons.General.Add), DumbAware {
             override fun actionPerformed(e: AnActionEvent) = panel.newChat()
-        }, Model3DAction(), ConnectAgentsAction()))
+        }, Model3DAction(), Anim2DAction(), ConnectAgentsAction()))
     }
 }
 

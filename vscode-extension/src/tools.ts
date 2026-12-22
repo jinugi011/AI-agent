@@ -285,7 +285,7 @@ export async function executeTool(call: ToolCall, host: ToolHost, diffProvider: 
     host.emit({ type: 'tool', id, title, status, ...extra });
 
   // 원격 모드: 서버(맥)의 엔진을 켜고 끄는 기능은 쓸 수 없다
-  const serverSide = call.kind === 'model' && ['start', 'stop'].includes(call.action);
+  const serverSide = call.kind === 'model' && ['start', 'stop', '3d', '2d', 'off'].includes(call.action);
   if (isRemote() && serverSide) {
     emit(`${call.kind}`, 'denied', { detail: '원격 모드에서는 사용할 수 없음' });
     return `[${call.kind.toUpperCase()}] 원격 모드에서는 사용할 수 없습니다 (서버에서 코드를 실행/설정하는 기능은 보안상 차단). ` +
@@ -715,6 +715,13 @@ export async function executeTool(call: ToolCall, host: ToolHost, diffProvider: 
           const res = await backend.post('/api/engine/stop', {});
           emit('Engine stop', 'done', { detail: res.status });
           return `[MODEL stop] ${res.status}`;
+        }
+        if (a === '3d' || a === '2d' || a === 'off') { // 엔진 전환: 메모리 때문에 Qwen4 · 3D · 2D 중 하나만
+          const label = { '3d': '3D 작업', '2d': '2D 영상', off: '모두 끄기' }[a];
+          emit(`엔진 → ${label}`, 'running', { detail: '전환 중' });
+          const res = await backend.post('/api/mode', { mode: a }, 240_000);
+          emit(`엔진 → ${label}`, 'done', { detail: `지금: ${res.mode}` });
+          return `[MODEL ${a}] 지금 모드: ${res.mode} (Qwen4 ${res.engine?.running ? '켜짐' : '꺼짐'} · 3D 스튜디오 ${res.studio?.running ? '켜짐' : '꺼짐'})`;
         }
         return `[MODEL] 알 수 없는 동작: ${a}`;
       }
