@@ -4,15 +4,22 @@ import { BulkBar, StorageBar, toggle } from './Storage3D';
 
 const Viewer3D = lazy(() => import('./Viewer3D'));
 const STEP = { picture: '그림', model: '3D · 텍스처', finished: '정리', rigged: '리깅', animated: '동작', copied: '리깅·동작 복사' };
-const STATUS = { preparing: '준비 중', running: '진행 중', done: '완료', error: '실패', cancelled: '취소됨' };
-const LOOK = { done: 'passed', error: 'failed', running: 'running', preparing: 'queued' };
+const STATUS = { queued: '대기 중', preparing: '준비 중', running: '진행 중', done: '완료', error: '실패', cancelled: '취소됨' };
+const LOOK = { done: 'passed', error: 'failed', running: 'running', preparing: 'queued', queued: 'queued' };
 const BONES = [['full', '정밀 — 손가락 마디까지 (약 52개)'], ['knuckles', '보통 — 손가락마다 1개 (약 32개)'], ['body', '간단 — 손가락 없이 (약 22개)']];
 const DETAIL = [['light', '가볍게 (1만 면)'], ['game', '게임용 (2만 면)'], ['more', '정밀하게 (4만 면)'], ['high', '고정밀 (5만 면 + 표면 다듬기)'], ['hero', '얼굴 정밀 (얼굴을 따로 · 오래 걸림)']];
 const TEXTURE = [[1024, '1024 (가볍게)'], [2048, '2048 (기본)'], [4096, '4096 (선명하게)']];
 const options = (list) => list.map(([id, label]) => <option key={id} value={id}>{label}</option>);
-export const MOVES = [['idle', '대기'], ['walk', '걷기'], ['run', '달리기'], ['jump', '점프'], ['punch', '주먹'], ['kick', '발차기'], ['dance', '춤'], ['wave', '손 흔들기'], ['sit', '앉기'], ['sneak', '살금살금'], ['cheer', '환호'], ['roll', '구르기'], ['death', '쓰러짐']];
+export const MOVES = [['idle', '대기'], ['idle_restless', '대기 (두리번)'], ['walk', '걷기'], ['walk_woman', '걷기 (여성)'], ['run', '달리기'], ['sprint', '전력 질주'], ['jump', '점프'],
+  ['fight_stance', '전투 자세'], ['punch', '주먹 (훅)'], ['punch_b', '주먹 (잽)'], ['one_two', '원투'], ['punch_combo', '연타'], ['kick', '발차기'], ['hit_react', '맞기'], ['death', '쓰러짐'], ['death_2', '쓰러짐 2 (무릎 꿇고)'], ['roll', '구르기'],
+  ['sneak', '살금살금'], ['crouch_sneak', '웅크려 걷기'], ['strafe_left', '왼쪽 옆걸음'], ['strafe_right', '오른쪽 옆걸음'], ['zombie_walk', '좀비 걷기'],
+  ['wave', '손 흔들기'], ['sit', '앉기'], ['cheer', '환호'], ['dance', '춤'], ['robot_dance', '로봇 춤']];
+/** 한 파일에 여러 동작 (클립마다 따로) */
+const MOVE_SETS = [['basic', '묶음: 기본 4개 (대기·걷기·달리기·점프)'], ['combat', '묶음: 전투 10개 (자세·이동·공격·맞기·쓰러짐·구르기)'], ['npc', '묶음: NPC 6개 (대기·걷기·인사·앉기·환호)'], ['all', '묶음: 모든 동작 (27개)']];
+const TARGET = [['', '직접 고르기'], ['mobile', '모바일 (캐릭터 1만 · 물건 4천 면, 1024)'], ['pc', 'PC · 콘솔 (캐릭터 2만5천 · 물건 1만2천 면, 2048)'], ['hero', '주인공 · 컷신 (5만 면, 4096)'], ['toon', '카툰 렌더링 (표면 다듬기 · 캐릭터 4만 · 물건 2만 면, 4096)']];
+const moveOptions = <><optgroup label="동작 묶음">{options(MOVE_SETS)}</optgroup><optgroup label="동작 하나">{options(MOVES)}</optgroup></>;
 const who = (s) => (s?.startsWith('mcp:') ? ` · ${/claude/i.test(s) ? 'Claude' : '외부 AI'} 가 시작` : s === 'ide' ? ' · 플러그인에서 시작' : '');
-const active = (j) => ['preparing', 'running'].includes(j.status);
+const active = (j) => ['queued', 'preparing', 'running'].includes(j.status);
 const time = (s) => (s >= 60 ? `${Math.floor(s / 60)}분 ${Math.round(s % 60)}초` : `${Math.round(s)}초`);
 
 /** 그림이나 글로 3D 모델 만들기: 텍스처 → 정리 → 리깅 → 동작 */
@@ -24,7 +31,7 @@ export default function Model3D({ apiBase }) {
   const [file, setFile] = useState(null);
   const [thumb, setThumb] = useState('');
   const [over, setOver] = useState(false);
-  const [form, setForm] = useState({ prompt: '', name: '', kind: 'character', up_to: 'rigged', detail: 'game', texture_size: 2048, bone_names: 'numbered', rig_detail: 'full' });
+  const [form, setForm] = useState({ prompt: '', name: '', kind: 'character', up_to: 'rigged', detail: 'game', texture_size: 2048, bone_names: 'numbered', rig_detail: 'full', target: '', moves: 'idle', in_place: true });
   const [picked, setPicked] = useState('');
   const [checked, setChecked] = useState(() => new Set());
   const [wiped, setWiped] = useState(0);
@@ -65,7 +72,9 @@ export default function Model3D({ apiBase }) {
     if (from === 'image' && !file) { setError('그림을 고르세요.'); return; }
     if (from === 'text' && !form.prompt.trim()) { setError('무엇을 만들지 적으세요.'); return; }
     act(async () => {
-      const body = { ...form };
+      const { target, moves, in_place, ...rest } = form;
+      const body = target ? { ...rest, target, detail: undefined, texture_size: undefined } : { ...rest };
+      if (form.kind === 'character' && form.up_to === 'animated') Object.assign(body, { moves, in_place });
       if (from === 'image') {
         body.image_id = (await call('/api/model3d/images', { method: 'POST', body: file })).image_id;
         body.name = form.name || file.name.replace(/\.[^.]+$/, '');
@@ -118,22 +127,32 @@ export default function Model3D({ apiBase }) {
             <label className="field"><span>어디까지</span>
               <select value={form.up_to} onChange={set('up_to')}>{steps.map((s) => <option key={s} value={s}>{STEP[s]}</option>)}</select></label>
           </div>
+          <label className="field"><span>게임 용도</span>
+            <select value={form.target} onChange={set('target')} disabled={form.up_to === 'model'}>{options(TARGET)}</select></label>
           <div className="aw-row">
             <label className="field"><span>정밀도</span>
-              <select value={form.detail} onChange={set('detail')} disabled={form.up_to === 'model'}>
+              <select value={form.detail} onChange={set('detail')} disabled={form.up_to === 'model' || !!form.target}>
                 {options(DETAIL.filter(([id]) => id !== 'hero' || form.kind === 'character'))}</select></label>
             <label className="field"><span>텍스처</span>
-              <select value={form.texture_size} onChange={(e) => setForm({ ...form, texture_size: +e.target.value })} disabled={form.up_to === 'model'}>{options(TEXTURE)}</select></label>
+              <select value={form.texture_size} onChange={(e) => setForm({ ...form, texture_size: +e.target.value })} disabled={form.up_to === 'model' || !!form.target}>{options(TEXTURE)}</select></label>
           </div>
           <div className="aw-row">
             {form.kind === 'character' && ['rigged', 'animated'].includes(form.up_to) && (
               <label className="field"><span>뼈 이름</span>
                 <select value={form.bone_names} onChange={set('bone_names')}><option value="numbered">번호</option><option value="unity">Unity 휴머노이드</option></select></label>)}
           </div>
+          {form.kind === 'character' && form.up_to === 'animated' && (
+            <div className="aw-row">
+              <label className="field"><span>동작 (묶음은 한 파일에 클립 여러 개)</span>
+                <select value={form.moves} onChange={set('moves')}>{moveOptions}</select></label>
+              <label className="field"><span>이동</span>
+                <select value={form.in_place ? 'yes' : 'no'} onChange={(e) => setForm({ ...form, in_place: e.target.value === 'yes' })}>
+                  <option value="yes">제자리에서 (게임 캐릭터용)</option><option value="no">동작대로 나아가기</option></select></label>
+            </div>)}
           {form.kind === 'character' && ['rigged', 'animated'].includes(form.up_to) && (
             <label className="field"><span>리깅 정밀도 (뼈 개수)</span>
               <select value={form.rig_detail} onChange={set('rig_detail')}>{BONES.map(([id, label]) => <option key={id} value={id}>{label}</option>)}</select></label>)}
-          <button type="submit" disabled={busy || working || !st}>{working ? '다른 3D 작업이 진행 중입니다' : busy ? '보내는 중…' : '만들기'}</button>
+          <button type="submit" disabled={busy || !st}>{busy ? '보내는 중…' : working ? '대기열에 넣기 (앞 작업이 끝나면 시작)' : '만들기'}</button>
         </form>
       </section>
 
@@ -151,7 +170,7 @@ export default function Model3D({ apiBase }) {
               </li>))}
             </ul>
           </>)}
-        {job ? <Result key={job.id} job={job} apiBase={apiBase} busy={busy || working}
+        {job ? <Result key={job.id} job={job} apiBase={apiBase} busy={busy}
             onBones={(rig_detail) => act(() => call(`/api/model3d/jobs/${job.id}/bones`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ rig_detail }) }))}
             onMore={(more) => act(async () => {
               const j = await call('/api/model3d/jobs', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ from_job: job.id, ...more }) });
@@ -201,8 +220,8 @@ function Result({ job, apiBase, busy, onCancel, onDelete, onMore, onBones }) {
       ) : job.downloads.picture && <img className="m3-picture" src={`${apiBase}${job.downloads.picture}`} alt="글로 만든 그림" />}
       {active(job) && (
         <div className="m3-bar">
-          <button type="button" className="secondary aw-small" onClick={onCancel}>멈추기</button>
-          <button type="button" className="secondary aw-small m3-delete" onClick={onDelete}>멈추고 지우기</button>
+          <button type="button" className="secondary aw-small" onClick={onCancel}>{job.status === 'queued' ? '대기 취소' : '멈추기'}</button>
+          <button type="button" className="secondary aw-small m3-delete" onClick={onDelete}>{job.status === 'queued' ? '대기 취소하고 지우기' : '멈추고 지우기'}</button>
         </div>)}
       {!active(job) && job.downloads.rigged && job.rig_detail && (
         <div className="m3-bar"><label>리깅 정밀도 <select value={job.rig_detail} disabled={busy} onChange={(e) => onBones(e.target.value)}>{BONES.map(([id, label]) => <option key={id} value={id}>{label}</option>)}</select></label></div>)}
@@ -212,8 +231,8 @@ function Result({ job, apiBase, busy, onCancel, onDelete, onMore, onBones }) {
           {job.kind === 'character' && (
             <>
               {!job.downloads.rigged && <button type="button" className="secondary aw-small" disabled={busy} onClick={() => onMore({ up_to: 'rigged' })}>리깅하기</button>}
-              <label>동작 <select value={move} onChange={(e) => setMove(e.target.value)}>{MOVES.map(([id, label]) => <option key={id} value={id}>{label}</option>)}</select></label>
-              <button type="button" className="secondary aw-small" disabled={busy} onClick={() => onMore({ up_to: 'animated', move })}>동작 넣기</button>
+              <label>동작 <select value={move} onChange={(e) => setMove(e.target.value)}>{moveOptions}</select></label>
+              <button type="button" className="secondary aw-small" disabled={busy} onClick={() => onMore({ up_to: 'animated', moves: move, in_place: true })}>동작 넣기</button>
             </>)}
         </div>)}
       {!active(job) && job.downloads.model && job.kind === 'character' && (

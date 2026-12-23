@@ -1,7 +1,7 @@
 /** /2d 명령: 게임 컷신 영상 · 캐릭터 스프라이트 (서버의 /api/anim2d). vscode 를 쓰지 않는 부분만 둔다. IntelliJ 는 Anim2D.kt */
 
 export interface Job2D {
-  id: string; kind: 'sprite' | 'cutscene'; title: string; move?: string; status: 'preparing' | 'running' | 'done' | 'error' | 'cancelled';
+  id: string; kind: 'sprite' | 'cutscene'; title: string; move?: string; status: 'queued' | 'preparing' | 'running' | 'done' | 'error' | 'cancelled'; queue?: number | null;
   message: string; error: string; percent?: number | null; elapsed: number; source?: string; folder?: string;
   files: Record<string, string>; settings?: { width?: number; height?: number; frames?: number; camera?: string };
   made?: { count?: number; seconds?: number; full_seconds?: number } | null;
@@ -46,12 +46,12 @@ export function parse2d(arg: string): Cmd2D {
   return out;
 }
 
-export const active2d = (j: Job2D) => j.status === 'preparing' || j.status === 'running';
+export const active2d = (j: Job2D) => j.status === 'queued' || j.status === 'preparing' || j.status === 'running';
 export const starter2d = (j: Job2D) => (j.source?.startsWith('mcp:') ? (/claude/i.test(j.source) ? 'Claude' : '외부 AI') : j.source === 'web' ? '웹 화면' : '');
 
 export function describe2d(j: Job2D): string {
   const time = `${Math.floor(j.elapsed / 60)}분 ${Math.round(j.elapsed % 60)}초`;
-  const head = { preparing: '준비 중', running: '만드는 중', done: '완료', error: '실패', cancelled: '취소됨' }[j.status];
+  const head = { queued: '대기 중', preparing: '준비 중', running: '만드는 중', done: '완료', error: '실패', cancelled: '취소됨' }[j.status];
   const what = j.kind === 'cutscene' ? '컷신' : `스프라이트${j.move ? ` · ${MOVES_2D.find((m) => m[0] === j.move)?.[1] ?? j.move}` : ''}`;
   const s = j.settings ?? {};
   const size = s.width ? ` · ${s.width}×${s.height} · ${s.frames}장` : '';

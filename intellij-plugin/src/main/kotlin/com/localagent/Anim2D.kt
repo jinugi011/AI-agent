@@ -20,7 +20,7 @@ object Anim2D {
     private val ACTIONS = mapOf("상태" to "status", "status" to "status", "취소" to "cancel", "cancel" to "cancel", "화면" to "page", "웹" to "page", "page" to "page",
         "저장" to "save", "save" to "save", "이어서" to "more", "이어" to "more")
     private val MOVE_WORDS = MOVES.associate { it.second to it.first } + MOVES.associate { it.first to it.first } + mapOf("베기" to "attack")
-    private val STATUS = mapOf("preparing" to "준비 중", "running" to "만드는 중", "done" to "완료", "error" to "실패", "cancelled" to "취소됨")
+    private val STATUS = mapOf("queued" to "대기 중", "preparing" to "준비 중", "running" to "만드는 중", "done" to "완료", "error" to "실패", "cancelled" to "취소됨")
 
     const val HELP = """**2D 애니메이션** (Wan 2.2 5B · Qwen4 와 3D 스튜디오는 꺼집니다)
 - `/2d 컷신 장면 설명` → 게임 컷신 영상 (그림을 첨부하면 그 그림이 첫 장면) · 예) `/2d 컷신 The swordsman draws his glowing sword`
@@ -53,7 +53,7 @@ object Anim2D {
     fun status(j: JsonObject) = j.text("status")
     fun kind(j: JsonObject) = j.text("kind").ifEmpty { "sprite" }
     fun message(j: JsonObject) = j.text("message")
-    fun active(j: JsonObject) = status(j) == "preparing" || status(j) == "running"
+    fun active(j: JsonObject) = status(j) in setOf("queued", "preparing", "running")
     fun cut(j: JsonObject) = kind(j) == "cutscene"
     private fun files(j: JsonObject) = j.getAsJsonObject("files") ?: JsonObject()
 

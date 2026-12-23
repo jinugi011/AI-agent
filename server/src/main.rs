@@ -264,6 +264,7 @@ async fn main() {
         tokio::spawn(async move { studio.resume().await }); // 마지막에 쓰던 모드로
     }
     remote::projects::resume_interrupted(&state);
+    studio::resume_queue(&state); // 끝나지 않았던 3D · 2D 작업을 순서대로 다시 세운다
     let studio = state.studio.clone();
     let api = app(state);
     let compat = engine::compat::router(engine.clone()).layer(DefaultBodyLimit::max(BODY_LIMIT));
@@ -323,6 +324,59 @@ mod tests {
         let st = r.status();
         let bytes = r.into_body().collect().await.unwrap().to_bytes();
         (st, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    /// 서버를 다시 켜도 끝나지 않았던 작업이 대기 상태로 돌아온다 (3D · 2D 를 처음 줄 선 순서대로)
+    #[tokio::test]
+    async fn unfinished_jobs_come_back_queued() {
+        let dir = std::env::temp_dir().join(format!("yang-pending-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("model3d")).unwrap();
+        std::fs::create_dir_all(dir.join("anim2d")).unwrap();
+        let three = |id: &str, asked: f64| serde_json::json!({
+            "job": {"id": id, "title": "t", "kind": "prop", "steps": ["model", "finished"], "status": "running", "started": 5.0, "files": {}},
+            "req": {"prompt": "a crate", "kind": "prop", "moves": ["walk"], "target": "mobile"}, "made": {}, "asked": asked});
+        std::fs::write(dir.join("model3d/pending.json"), serde_json::json!([three(&"a".repeat(32), 1.0), three(&"c".repeat(32), 3.0)]).to_string()).unwrap();
+        let two = serde_json::json!([{"job": {"id": "b".repeat(32), "kind": "cutscene", "title": "c", "status": "queued", "settings": {"frames": 49}, "started": 2.0}, "picture": null, "asked": 2.0}]);
+        std::fs::write(dir.join("anim2d/pending.json"), two.to_string()).unwrap();
+        let st = state(&dir);
+        let mut all = st.studio.restore_pending();
+        all.extend(st.anim.restore_pending());
+        all.sort_by(|a, b| a.0.total_cmp(&b.0));
+        assert_eq!(all.iter().map(|x| &x.1[..1]).collect::<String>(), "abc");
+        let j = st.studio.job(&"a".repeat(32)).unwrap();
+        assert_eq!((j["status"].as_str(), j["kind"].as_str()), (Some("queued"), Some("prop")));
+        assert_eq!(st.anim.job(&"b".repeat(32)).unwrap()["status"], "queued");
+        assert!(st.studio.restore_pending().is_empty()); // 두 번 되살리지 않는다
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 3D · 2D 작업 줄: 들어온 순서대로 하나씩, 기다리다 취소하면 빠진다
+    #[tokio::test]
+    async fn jobs_wait_in_one_queue() {
+        let dir = std::env::temp_dir().join(format!("yang-queue-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let st = crate::studio::Studio::on_port(state(&dir).engine.clone(), &dir, 1);
+        for id in ["a", "b", "c"] {
+            st.enqueue(id);
+        }
+        assert_eq!((st.place("a"), st.place("c"), st.waiting()), (Some(1), Some(3), 3));
+        let first = st.wait_turn("a", || false).await.unwrap();
+        // b 는 a 가 끝날 때까지, c 는 b 가 끝날 때까지 기다린다
+        let (s2, s3) = (st.clone(), st.clone());
+        let b = tokio::spawn(async move { s2.wait_turn("b", || false).await.map(|_t| ()) });
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = stop.clone();
+        let c = tokio::spawn(async move { s3.wait_turn("c", move || flag.load(std::sync::atomic::Ordering::SeqCst)).await.map(|_t| ()) });
+        tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+        assert!(!b.is_finished() && !c.is_finished());
+        assert_eq!(st.queue_status()["running"], "a");
+        stop.store(true, std::sync::atomic::Ordering::SeqCst); // c 를 줄에서 뺀다
+        assert_eq!(c.await.unwrap().unwrap_err(), "cancelled");
+        assert_eq!(st.place("c"), None);
+        drop(first);
+        b.await.unwrap().unwrap();
+        assert_eq!((st.waiting(), st.queue_status()["running"].clone()), (0, serde_json::Value::Null));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

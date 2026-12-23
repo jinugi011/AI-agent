@@ -174,10 +174,17 @@ struct Job {
     started: f64,
     ended: Option<f64>,
     cancel: bool,
+    /// 첫 장면 그림 · 처음 줄 선 시각 (서버를 다시 켜도 줄을 이어 간다)
+    picture: Option<PathBuf>,
+    asked: f64,
 }
 
 impl Job {
+    /// 아직 끝나지 않았다 (줄에 서 있는 것도)
     fn active(&self) -> bool {
+        matches!(self.status, "queued" | "preparing" | "running")
+    }
+    fn working(&self) -> bool {
         matches!(self.status, "preparing" | "running")
     }
     fn public(&self, dir: &Path) -> Value {
@@ -215,6 +222,8 @@ impl Job {
             started: v["started"].as_f64()?,
             ended: v["ended"].as_f64(),
             cancel: false,
+            picture: None,
+            asked: 0.0,
         })
     }
 }
@@ -349,17 +358,21 @@ impl Anim {
     }
 
     pub fn busy(&self) -> Option<String> {
-        self.jobs.lock().unwrap().iter().find(|j| j.active()).map(|j| format!("2D 애니메이션 '{}'", j.title))
+        self.jobs.lock().unwrap().iter().find(|j| j.working()).map(|j| format!("2D 애니메이션 '{}'", j.title))
     }
 
     pub fn list(&self) -> Vec<Value> {
-        self.jobs.lock().unwrap().iter().rev().map(|j| j.public(&self.folder(&j.id))).collect()
+        let list: Vec<Value> = self.jobs.lock().unwrap().iter().rev().map(|j| j.public(&self.folder(&j.id))).collect();
+        list.into_iter().map(|mut v| { self.studio.mark_place(&mut v); v }).collect()
     }
 
     pub fn job(&self, id: &str) -> Option<Value> {
         let g = self.jobs.lock().unwrap();
         let j = if id.is_empty() { g.last() } else { g.iter().find(|j| j.id == id) }?;
-        Some(j.public(&self.folder(&j.id)))
+        let mut v = j.public(&self.folder(&j.id));
+        drop(g);
+        self.studio.mark_place(&mut v);
+        Some(v)
     }
 
     fn edit(&self, id: &str, f: impl FnOnce(&mut Job)) {
@@ -486,30 +499,47 @@ impl Anim {
         let id: String = hex.iter().map(|b| format!("{b:02x}")).collect();
         let job = Job {
             id: id.clone(), kind: if cut { "cutscene" } else { "sprite" }, title, source: take(&req.source, 60), motion: if cut { String::new() } else { req.motion.clone() }, looped,
-            status: "preparing", message: "준비 중".into(), error: String::new(), percent: None,
+            status: "queued", message: "대기 중".into(), error: String::new(), percent: None,
             settings: json!({"prompt": prompt, "frames": frames, "width": width, "height": height, "steps": steps, "seed": seed, "camera": if cut { req.camera.as_str() } else { "" },
                              "description": take(req.prompt.trim(), 1000), "from_job": req.from_job, "from_picture": picture.is_some(),
                              "seconds": ((frames as f64 - 1.0) / 24.0 * 10.0).round() / 10.0,
                              "parts": if cut { json!(parts.iter().map(|(p, f)| json!({"prompt": p, "frames": f})).collect::<Vec<_>>()) } else { Value::Null }}),
             sheet: if cut { Value::Null } else { sheet }, made: Value::Null, started: now_secs(), ended: None, cancel: false,
+            picture: picture.clone(), asked: now_secs(),
         };
-        let out = job.public(&self.folder(&id));
         {
             let mut g = self.jobs.lock().unwrap();
-            if let Some(j) = g.iter().find(|j| j.active()) {
-                return Err(format!("another 2D animation is running: '{}' ({})", j.title, j.id));
-            }
-            self.studio.busy_2d.store(true, Ordering::SeqCst);
-            self.studio.cancel_2d.store(false, Ordering::SeqCst);
             if g.len() >= KEEP_JOBS {
-                let old = g.remove(0);
+                // 끝난 것 중 가장 오래된 것을 뺀다
+                let at = g.iter().position(|j| !j.active()).unwrap_or(0);
+                let old = g.remove(at);
                 let _ = std::fs::remove_dir_all(self.folder(&old.id));
             }
             g.push(job);
+            self.studio.enqueue(&id);
         }
+        let out = self.job(&id).unwrap_or(Value::Null);
+        self.save_pending();
+        self.start(id, picture);
+        Ok(out)
+    }
+
+    /// 줄에 선 2D 작업 하나를 돌린다
+    fn start(self: &Arc<Self>, id: String, picture: Option<PathBuf>) {
         let me = self.clone();
         tokio::spawn(async move {
-            let r = me.run(&id, picture.as_deref()).await;
+            let own = || me.jobs.lock().unwrap().iter().any(|j| j.id == id && j.cancel);
+            let turn = me.studio.wait_turn(&id, own).await;
+            let r = match &turn {
+                Ok(_) => {
+                    // 차례가 왔다: 이제부터 2D 가 메모리를 쓴다
+                    me.studio.busy_2d.store(true, Ordering::SeqCst);
+                    me.studio.cancel_2d.store(false, Ordering::SeqCst);
+                    me.edit(&id, |j| (j.status, j.message, j.started) = ("preparing", "준비 중".into(), now_secs()));
+                    me.run(&id, picture.as_deref()).await
+                }
+                Err(e) => Err(e.clone()),
+            };
             me.edit(&id, |j| {
                 j.ended = Some(now_secs());
                 j.percent = None;
@@ -519,11 +549,52 @@ impl Anim {
                     Err(e) => (j.status, j.error) = ("error", e.clone()),
                 }
             });
-            me.studio.busy_2d.store(false, Ordering::SeqCst);
+            if turn.is_ok() {
+                me.studio.busy_2d.store(false, Ordering::SeqCst);
+            }
             me.save();
+            me.save_pending();
+            drop(turn);
             tracing::info!("[2D] {id} {}", r.as_ref().err().map(String::as_str).unwrap_or("완료"));
         });
-        Ok(out)
+    }
+
+    /// 끝나지 않은 2D 작업을 적어 둔다: data/anim2d/pending.json
+    fn save_pending(&self) {
+        let list: Vec<Value> = self.jobs.lock().unwrap().iter().filter(|j| j.active() && !j.cancel)
+            .map(|j| json!({"job": j.saved(), "picture": j.picture, "asked": j.asked})).collect();
+        let r = std::fs::create_dir_all(&self.state).and_then(|_| std::fs::write(self.state.join("pending.json"), json!(list).to_string()));
+        if let Err(e) = r {
+            tracing::warn!("2D 대기 목록을 저장하지 못함: {e}");
+        }
+    }
+
+    /// 서버를 다시 켠 뒤 적어 둔 2D 작업을 대기 상태로 되살린다 (studio::resume_queue 가 줄에 세운다)
+    pub fn restore_pending(&self) -> Vec<(f64, String)> {
+        let list: Vec<Value> = std::fs::read_to_string(self.state.join("pending.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        let mut out = Vec::new();
+        let mut g = self.jobs.lock().unwrap();
+        for e in list {
+            let mut v = e["job"].clone();
+            v["status"] = json!("done");
+            let Some(mut job) = Job::restore(&v) else { continue };
+            if g.iter().any(|j| j.id == job.id) {
+                continue;
+            }
+            job.picture = e["picture"].as_str().map(PathBuf::from);
+            job.asked = e["asked"].as_f64().unwrap_or(job.started);
+            (job.status, job.message, job.ended, job.made) = ("queued", "대기 중 (서버를 다시 켜서 줄을 다시 섰습니다)".into(), None, Value::Null);
+            out.push((job.asked, job.id.clone()));
+            g.push(job);
+        }
+        out
+    }
+
+    pub fn start_restored(self: &Arc<Self>, ids: &[String]) {
+        for id in ids {
+            let picture = self.jobs.lock().unwrap().iter().find(|j| j.id == *id).and_then(|j| j.picture.clone());
+            self.start(id.clone(), picture);
+        }
     }
 
     async fn run(self: &Arc<Self>, id: &str, picture: Option<&Path>) -> Result<(), String> {
@@ -931,7 +1002,7 @@ mod tests {
     fn saved_jobs_come_back_finished_only() {
         let j = Job {
             id: "0123456789abcdef0123456789abcdef".into(), kind: "cutscene", title: "걷기".into(), source: "web".into(), motion: "walk".into(), looped: true, status: "done", message: "완료".into(),
-            error: String::new(), percent: None, settings: json!({"frames": 33}), sheet: json!({"cells": 12}), made: json!({"count": 12}), started: 1.0, ended: Some(9.0), cancel: false,
+            error: String::new(), percent: None, settings: json!({"frames": 33}), sheet: json!({"cells": 12}), made: json!({"count": 12}), started: 1.0, ended: Some(9.0), cancel: false, picture: None, asked: 0.0,
         };
         let back = Job::restore(&j.saved()).unwrap();
         assert_eq!(back.public(Path::new("/nope")), j.public(Path::new("/nope")));

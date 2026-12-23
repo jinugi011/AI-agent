@@ -5,7 +5,7 @@
 //! - 3D 작업(그림 → 3D·텍스처 → 정리 → 리깅 → 동작)은 스스로 3d 모드로 바꾼다. 끝나도 Qwen4 는 꺼진 채로 둔다: 켜는 것은 사람이 직접 한다.
 //!
 //! 스튜디오는 ~/image-to-3dlab (STUDIO_3D_DIR) 의 viewer/serve.py 를 127.0.0.1 로 띄운 것이고, 그 HTTP API 만 쓴다.
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -62,7 +62,7 @@ impl Mode {
 }
 
 /// 3D 작업 요청 (MCP · 관리 페이지 공용). 미리 저장한 그림(image_id) 이나 글(prompt) 중 하나로 시작한다
-#[derive(Deserialize, Default, Clone, Debug)]
+#[derive(Deserialize, Serialize, Default, Clone, Debug)]
 pub struct JobReq {
     #[serde(default)]
     pub image_id: String,
@@ -100,6 +100,74 @@ pub struct JobReq {
     /// rig(원본의 뼈대 + 동작, 기본) · motion(지금 뼈대에 동작만)
     #[serde(default)]
     pub copy_mode: String,
+    /// 한 파일에 함께 넣을 동작들 (클립 여러 개). 묶음 이름도 된다: basic · combat · npc · all
+    #[serde(default, deserialize_with = "one_or_many")]
+    pub moves: Vec<String>,
+    /// 게임 용도: mobile · pc · hero. 면 수 · 텍스처를 따로 고르지 않았을 때 알맞게 채운다
+    #[serde(default)]
+    pub target: String,
+    /// 동작을 제자리에서 (false 면 앞으로 나아간다). 비우면 동작마다의 기본값
+    pub in_place: Option<bool>,
+    /// 동작 재생 속도 0.5-2.0
+    pub speed: Option<f64>,
+    /// 늘어진 팔을 몸에서 벌리는 각도 0-25 (갑옷 · 큰 어깨)
+    pub arms_away: Option<f64>,
+}
+
+/// "basic" 처럼 글 하나로 줘도, 목록으로 줘도 받는다
+pub fn one_or_many<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    Ok(match Value::deserialize(d)? {
+        Value::String(s) => s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect(),
+        Value::Array(a) => a.into_iter().filter_map(|v| v.as_str().map(|x| x.trim().to_string())).filter(|x| !x.is_empty()).collect(),
+        _ => Vec::new(),
+    })
+}
+
+/// 게임에 자주 쓰는 동작 묶음 (이름은 스튜디오 동작 id 또는 별칭)
+pub const MOVE_SETS: [(&str, &[&str]); 4] = [
+    ("basic", &["idle", "walk", "run", "jump"]),
+    ("combat", &["fight_stance", "idle", "walk", "run", "punch", "punch_combo", "kick", "hit_react", "death", "roll"]),
+    ("npc", &["idle", "idle_restless", "walk", "wave", "sit", "cheer"]),
+    ("all", &[]),
+];
+const MAX_MOVES: usize = 30;
+
+/// 묶음 이름을 펼치고 겹치는 것을 뺀다 (all 은 스튜디오의 모든 동작)
+fn expand_moves(list: &[String], every: &[String]) -> Result<Vec<String>, String> {
+    let mut out: Vec<String> = Vec::new();
+    for m in list {
+        let names: Vec<String> = match MOVE_SETS.iter().find(|(n, _)| n == m) {
+            Some(("all", _)) => every.to_vec(),
+            Some((_, l)) => l.iter().map(|x| x.to_string()).collect(),
+            None => vec![m.clone()],
+        };
+        for n in names {
+            if !out.contains(&n) {
+                out.push(n);
+            }
+        }
+    }
+    if out.len() > MAX_MOVES {
+        return Err(format!("at most {MAX_MOVES} moves in one file"));
+    }
+    Ok(out)
+}
+
+/// 게임 용도별 정리 값: (면 수, 텍스처, 고르지 않았을 때의 detail)
+fn target_of(target: &str, character: bool) -> Result<(Option<u32>, Option<u32>, &'static str), String> {
+    Ok(match target {
+        "" => (None, None, ""),
+        // 휴대폰: 가볍게. 캐릭터 1만 · 물건 4천 면, 텍스처 1024
+        "mobile" => (Some(if character { 10_000 } else { 4_000 }), Some(1024), ""),
+        // PC · 콘솔: 캐릭터 2만5천 · 물건 1만2천 면, 텍스처 2048
+        "pc" => (Some(if character { 25_000 } else { 12_000 }), Some(2048), ""),
+        // 주인공 · 컷신 클로즈업: 5만 면에 표면 다듬기, 텍스처 4096
+        "hero" => (None, Some(4096), "high"),
+        // 카툰(툰 셰이딩): 명암이 몇 단계뿐이라 디테일은 윤곽 · 형태와 색 그림에서 나온다.
+        // 표면을 다듬어(high) 명암 경계가 지저분하게 갈라지지 않게 하고, 형태가 무너지지 않을 만큼 면을 두고(캐릭터 4만 · 물건 2만), 4096 텍스처로 그림의 선 · 무늬를 살린다
+        "toon" => (Some(if character { 40_000 } else { 20_000 }), Some(4096), "high"),
+        _ => return Err("target must be mobile, pc, hero or toon".into()),
+    })
 }
 
 #[derive(Clone)]
@@ -109,7 +177,7 @@ struct Job {
     kind: &'static str,
     source: String,
     steps: Vec<&'static str>,
-    status: &'static str, // preparing | running | done | error | cancelled
+    status: &'static str, // queued | preparing | running | done | error | cancelled
     message: String,
     error: String,
     chain: String,
@@ -124,10 +192,25 @@ struct Job {
     cancel: bool,
     /// 멈춘 뒤 지운다
     remove: bool,
+    /// 끝나지 않은 작업을 다시 만들 재료 (서버를 다시 켜도 줄을 이어 간다)
+    plan: Option<Arc<Plan>>,
+}
+
+/// 줄에 선 작업을 서버를 다시 켠 뒤 그대로 다시 세우는 데 필요한 것
+struct Plan {
+    req: JobReq,
+    made: Map<String, Value>,
+    /// 처음 줄을 선 시각 (3D · 2D 를 합쳐 순서를 되살린다)
+    asked: f64,
 }
 
 impl Job {
+    /// 아직 끝나지 않았다 (줄에 서 있는 것도)
     fn active(&self) -> bool {
+        matches!(self.status, "queued" | "preparing" | "running")
+    }
+    /// 지금 엔진을 쓰고 있다
+    fn working(&self) -> bool {
         matches!(self.status, "preparing" | "running")
     }
     fn out(&self, step: &str) -> Option<&str> {
@@ -176,6 +259,7 @@ impl Job {
             ended: v["ended"].as_f64(),
             cancel: false,
             remove: false,
+            plan: None,
         })
     }
 }
@@ -196,6 +280,19 @@ pub struct Studio {
     pub busy_2d: AtomicBool,
     /// 다른 모드로 바로 바꾸려고 2D 작업을 끊으라는 표시 (Anim 이 본다)
     pub cancel_2d: AtomicBool,
+    /// 3D · 2D 작업이 함께 서는 줄 (작업 id, 들어온 순서)
+    queue: StdMutex<VecDeque<String>>,
+    /// 지금 차례인 작업
+    turn: StdMutex<Option<String>>,
+}
+
+/// 차례를 잡고 있는 동안 다른 작업은 기다린다. 놓으면 다음 작업이 시작한다
+pub struct Turn(Arc<Studio>);
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        *self.0.turn.lock().unwrap() = None;
+    }
 }
 
 /// output/ 안의 파일이 속한 실행 폴더 (그림을 올린 것은 파일 하나). 공용 폴더 자체는 돌려주지 않는다
@@ -290,6 +387,7 @@ const TRASH_KEEP: Duration = Duration::from_secs(7 * 24 * 3600);
 const BONES_PY: &str = include_str!("rig_bones.py");
 const READ_PY: &str = include_str!("rig_read.py");
 const COPY_PY: &str = include_str!("rig_copy.py");
+const MERGE_PY: &str = include_str!("anim_merge.py");
 const READ_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// 뼈대·동작의 원본
@@ -341,7 +439,7 @@ fn bones_of(s: &str) -> Result<&'static str, String> {
 
 /// MCP 로 시킨 작업의 기본 정리: 4만 면. 부른 쪽이 고른 값은 그대로 둔다
 fn mcp_finish(req: &mut JobReq) {
-    if req.source.starts_with("mcp:") && req.detail.is_empty() {
+    if req.source.starts_with("mcp:") && req.detail.is_empty() && req.target.is_empty() && req.faces.is_none() {
         req.detail = "more".into();
     }
 }
@@ -360,7 +458,8 @@ fn plan_more(kind: &str, have: &[&str], up_to: &str, motion: &str) -> Result<Vec
         s => s,
     };
     let steps = plan(kind, last)?;
-    if !have.contains(&"model") {
+    // 동작만 넣을 때는 리깅 파일만 있으면 된다 (원본 · 정리 파일을 지운 작업도)
+    if !have.contains(&"model") && !(last == "animated" && have.contains(&"rigged")) {
         return Err("that job has no 3D model to continue from".into());
     }
     if have.contains(&last) {
@@ -427,7 +526,9 @@ pub fn plan(kind: &str, up_to: &str) -> Result<Vec<&'static str>, String> {
 fn chain_form(req: &JobReq, title: &str, steps: &[&str], seed: u32, motion: Option<&str>, prompt: Option<&str>) -> Result<Vec<(String, String)>, String> {
     let character = req.kind != "prop";
     let mut finish = Map::new();
-    let choice = match req.detail.as_str() {
+    let (t_faces, t_texture, t_detail) = target_of(&req.target, character)?;
+    let detail = if req.detail.is_empty() { t_detail } else { req.detail.as_str() };
+    let choice = match detail {
         "" | "game" => json!({}),
         "light" => json!({"faces": 10_000}),
         "more" => json!({"faces": 40_000}),
@@ -437,13 +538,13 @@ fn chain_form(req: &JobReq, title: &str, steps: &[&str], seed: u32, motion: Opti
         _ => return Err("detail must be light, game, more, high or hero".into()),
     };
     finish.extend(choice.as_object().cloned().unwrap_or_default());
-    if let Some(n) = req.faces {
+    if let Some(n) = req.faces.or(t_faces.filter(|_| req.detail.is_empty())) {
         if !(1_000..=200_000).contains(&n) {
             return Err("faces must be between 1000 and 200000".into());
         }
         finish.insert("faces".into(), json!(n));
     }
-    match req.texture_size {
+    match req.texture_size.or(t_texture) {
         None | Some(2048) => {}
         Some(n @ (512 | 1024 | 4096)) => {
             finish.insert("texture_size".into(), json!(n));
@@ -483,7 +584,32 @@ fn chain_form(req: &JobReq, title: &str, steps: &[&str], seed: u32, motion: Opti
     if let Some(m) = motion {
         form.push(("first_move".into(), m.into()));
     }
+    let moves = move_settings(req)?;
+    if steps.contains(&"animated") && !moves.is_empty() {
+        form.push(("move_settings".into(), Value::Object(moves).to_string()));
+    }
     Ok(form)
+}
+
+/// 동작 만들기의 세부 값 (스튜디오 move_settings)
+fn move_settings(req: &JobReq) -> Result<Map<String, Value>, String> {
+    let mut m = Map::new();
+    if let Some(v) = req.speed {
+        if !(0.5..=2.0).contains(&v) {
+            return Err("speed must be between 0.5 and 2.0".into());
+        }
+        m.insert("speed".into(), json!(v));
+    }
+    if let Some(v) = req.arms_away {
+        if !(0.0..=25.0).contains(&v) {
+            return Err("arms_away must be between 0 and 25 (degrees)".into());
+        }
+        m.insert("arm_spread".into(), json!(v));
+    }
+    if let Some(v) = req.in_place {
+        m.insert("in_place".into(), json!(v));
+    }
+    Ok(m)
 }
 
 fn multipart(fields: &[(String, String)], file: Option<(&str, &[u8])>, boundary: &str) -> Vec<u8> {
@@ -553,6 +679,8 @@ impl Studio {
             jobs: StdMutex::new(jobs),
             busy_2d: AtomicBool::new(false),
             cancel_2d: AtomicBool::new(false),
+            queue: StdMutex::new(VecDeque::new()),
+            turn: StdMutex::new(None),
         })
     }
 
@@ -687,6 +815,55 @@ impl Studio {
         &self.dir
     }
 
+    // ---- 작업 줄 (3D · 2D 공용) --------------------------------------------------------
+    /// 줄 끝에 선다. 작업 목록에 넣을 때 함께 불러 순서가 섞이지 않게 한다
+    pub fn enqueue(&self, id: &str) {
+        self.queue.lock().unwrap().push_back(id.to_string());
+    }
+
+    /// 줄에서 몇 번째인가 (1 = 다음 차례)
+    pub fn place(&self, id: &str) -> Option<usize> {
+        self.queue.lock().unwrap().iter().position(|x| x == id).map(|i| i + 1)
+    }
+
+    pub fn waiting(&self) -> usize {
+        self.queue.lock().unwrap().len()
+    }
+
+    /// 화면 · MCP 에 보일 대기 순서를 붙인다
+    pub fn mark_place(&self, v: &mut Value) {
+        let n = v["id"].as_str().and_then(|id| self.place(id));
+        if let Some(n) = n.filter(|_| v["status"] == "queued") {
+            v["message"] = json!(format!("대기 {n}번째 — 앞 작업이 끝나면 시작합니다"));
+        }
+        v["queue"] = json!(n);
+    }
+
+    /// 앞 작업이 모두 끝날 때까지 기다린다. 기다리는 동안 취소되면 줄에서 빠진다
+    pub async fn wait_turn(self: &Arc<Self>, id: &str, cancelled: impl Fn() -> bool) -> Result<Turn, String> {
+        loop {
+            // 작업 목록 잠금을 먼저 풀고 줄을 본다 (submit 은 목록 → 줄 순서로 잠근다)
+            let stop = cancelled();
+            {
+                let mut q = self.queue.lock().unwrap();
+                if stop {
+                    q.retain(|x| x != id);
+                    return Err("cancelled".into());
+                }
+                let mut t = self.turn.lock().unwrap();
+                if t.is_none() && q.front().is_some_and(|x| x == id) {
+                    q.pop_front();
+                    *t = Some(id.to_string());
+                    return Ok(Turn(self.clone()));
+                }
+                if !q.iter().any(|x| x == id) {
+                    return Err("lost its place in the queue".into());
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        }
+    }
+
     /// 진행 중인 3D 작업의 이름
     pub fn active_title(&self) -> Option<String> {
         self.active_job().map(|j| j.title)
@@ -813,7 +990,7 @@ impl Studio {
 
     /// 새 작업부터
     pub fn jobs_public(&self) -> Vec<Value> {
-        self.jobs.lock().unwrap().iter().rev().map(Job::public).collect()
+        self.jobs.lock().unwrap().iter().rev().map(Job::public).map(|mut v| { self.mark_place(&mut v); v }).collect()
     }
 
     pub async fn status(&self) -> Value {
@@ -829,7 +1006,13 @@ impl Studio {
             },
             "swap": swap.ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()),
             "jobs": self.jobs_public(),
+            "queue": self.queue_status(),
         })
+    }
+
+    /// 지금 차례인 작업과 줄에 선 작업 (3D · 2D 공용)
+    pub fn queue_status(&self) -> Value {
+        json!({"running": *self.turn.lock().unwrap(), "waiting": self.queue.lock().unwrap().iter().collect::<Vec<_>>()})
     }
 
     // ---- 그림 ---------------------------------------------------------------------
@@ -876,12 +1059,15 @@ impl Studio {
 
     // ---- 3D 작업 ------------------------------------------------------------------
     fn active_job(&self) -> Option<Job> {
-        self.jobs.lock().unwrap().iter().find(|j| j.active()).cloned()
+        self.jobs.lock().unwrap().iter().find(|j| j.working()).cloned()
     }
 
     pub fn job(&self, id: &str) -> Option<Value> {
         let g = self.jobs.lock().unwrap();
-        if id.is_empty() { g.last() } else { g.iter().find(|j| j.id == id) }.map(Job::public)
+        let mut v = if id.is_empty() { g.last() } else { g.iter().find(|j| j.id == id) }.map(Job::public)?;
+        drop(g);
+        self.mark_place(&mut v);
+        Some(v)
     }
 
     fn edit(&self, id: &str, f: impl FnOnce(&mut Job)) {
@@ -943,9 +1129,6 @@ impl Studio {
     }
 
     pub fn submit(self: &Arc<Self>, req: JobReq) -> Result<Value, String> {
-        if self.busy_2d.load(Ordering::SeqCst) {
-            return Err("a 2D animation is being made. Wait for it, then try again".into());
-        }
         // 그림과 글을 함께 주면 그림을 글대로 다듬은 뒤 만든다
         let edit = !req.prompt.trim().is_empty() && !req.image_id.is_empty();
         let from_text = !req.prompt.trim().is_empty() && !edit;
@@ -954,6 +1137,22 @@ impl Studio {
             return Err("give a picture (with an optional description of changes), a description, or a job to continue".into());
         }
         let mut req = req;
+        // all = 다시 찍은 것(take B)을 뺀 모든 동작
+        let every: Vec<String> = self.move_list()["presets"].as_array().into_iter().flatten().filter(|p| p["alternate_take"] != true).filter_map(|p| p["id"].as_str().map(String::from)).collect();
+        req.moves = expand_moves(&req.moves, &every)?;
+        if !req.moves.is_empty() {
+            // 첫 동작은 스튜디오가 만들고, 나머지는 그 리깅으로 이어 만들어 한 파일에 합친다
+            if req.motion.is_empty() {
+                req.motion = req.moves[0].clone();
+            } else {
+                let first = req.motion.clone();
+                req.moves.retain(|m| *m != first);
+                req.moves.insert(0, first);
+            }
+            if !more && req.up_to.is_empty() {
+                req.up_to = "animated".into();
+            }
+        }
         let copy = !req.copy_from.is_empty();
         if copy {
             if !["", "rig", "motion"].contains(&req.copy_mode.as_str()) {
@@ -973,6 +1172,9 @@ impl Studio {
         }
         let mut steps = if more {
             let old = self.jobs.lock().unwrap().iter().find(|j| j.id == req.from_job).cloned().ok_or("no such 3D job to continue")?;
+            if old.active() {
+                return Err(format!("3D job '{}' has not finished yet ({}). Continue it after it is done", old.title, old.status));
+            }
             req.kind = old.kind.into();
             if req.name.trim().is_empty() {
                 req.name = match self.rig_name(&req.copy_from) {
@@ -996,12 +1198,12 @@ impl Studio {
                 }
             }
             let have: Vec<&str> = made.keys().map(String::as_str).collect();
-            let steps = if copy && have.contains(&"rigged") && req.detail.is_empty() && req.faces.is_none() && req.texture_size.is_none() {
+            let steps = if copy && have.contains(&"rigged") && req.detail.is_empty() && req.target.is_empty() && req.faces.is_none() && req.texture_size.is_none() {
                 if req.kind == "prop" {
                     return Err("rigging and animation work on humanoid characters only (kind='character')".into());
                 }
                 vec![]
-            } else if req.detail.is_empty() && req.faces.is_none() && req.texture_size.is_none() {
+            } else if req.detail.is_empty() && req.target.is_empty() && req.faces.is_none() && req.texture_size.is_none() {
                 plan_more(&req.kind, &have, &req.up_to, &req.motion)?
             } else {
                 plan_redo(&req.kind, &have, &req.up_to, &req.motion)?
@@ -1070,23 +1272,24 @@ impl Studio {
         let shot = (steps == ["copied"]).then(|| self.jobs.lock().unwrap().iter().find(|j| j.id == req.from_job).and_then(|j| j.preview.clone())).flatten();
         let base: Map<String, Value> = made.iter().filter_map(|(k, v)| Some((k.clone(), json!(output.join(v.as_str()?))))).collect();
         let job = Job {
-            id: random_hex(), title, kind: kind_of(&req.kind), source: take(&req.source, 60), steps, status: "preparing", message: "준비 중".into(), error: String::new(), chain: String::new(),
+            id: random_hex(), title, kind: kind_of(&req.kind), source: take(&req.source, 60), steps, status: "queued", message: "대기 중".into(), error: String::new(), chain: String::new(),
             run: Value::Null, files: base, rig_detail, slim: Map::new(), preview: None, started: now_secs(), ended: None, cancel: false, remove: false,
+            plan: Some(Arc::new(Plan { req: req.clone(), made: made.clone(), asked: now_secs() })),
         };
-        let (id, out) = (job.id.clone(), job.public());
+        let id = job.id.clone();
         {
             let mut g = self.jobs.lock().unwrap();
-            if let Some(j) = g.iter().find(|j| j.active()) {
-                return Err(format!("another 3D job is running: '{}' ({})", j.title, j.id));
-            }
             if g.len() >= KEEP_JOBS {
-                let old = g.remove(0);
+                // 끝난 것 중 가장 오래된 것을 뺀다
+                let at = g.iter().position(|j| !j.active()).unwrap_or(0);
+                let old = g.remove(at);
                 let _ = std::fs::remove_dir_all(self.slim_dir(&old.id));
                 if let Some(p) = old.preview {
                     let _ = std::fs::remove_file(p);
                 }
             }
             g.push(job);
+            self.enqueue(&id);
         }
         if let Some(from) = shot {
             let to = self.state_dir.join("model3d/previews").join(format!("{id}.png"));
@@ -1094,9 +1297,24 @@ impl Studio {
                 self.edit(&id, |j| j.preview = Some(to));
             }
         }
+        let out = self.job(&id).unwrap_or(Value::Null);
+        self.save_pending();
+        self.start(id, req, image, made);
+        Ok(out)
+    }
+
+    /// 줄에 선 작업 하나를 돌린다: 차례를 기다렸다가 만들고, 끝나면 기록한다
+    fn start(self: &Arc<Self>, id: String, req: JobReq, image: Option<Vec<u8>>, made: Map<String, Value>) {
         let me = self.clone();
         tokio::spawn(async move {
-            let r = me.run(&id, &req, image.as_deref(), &made).await;
+            let turn = me.wait_turn(&id, || me.cancelled(&id)).await;
+            let r = match &turn {
+                Ok(_) => {
+                    me.edit(&id, |j| (j.status, j.message, j.started) = ("preparing", "준비 중".into(), now_secs()));
+                    me.run(&id, &req, image.as_deref(), &made).await
+                }
+                Err(e) => Err(e.clone()),
+            };
             me.edit(&id, |j| {
                 j.ended = Some(now_secs());
                 match &r {
@@ -1112,9 +1330,59 @@ impl Studio {
                 }
             }
             me.save_jobs();
+            me.save_pending();
+            drop(turn);
             tracing::info!("[3D] {id} {}", r.as_ref().err().map(String::as_str).unwrap_or("완료"));
         });
-        Ok(out)
+    }
+
+    /// 끝나지 않은 작업(줄에 선 것 · 도는 것)을 적어 둔다: data/model3d/pending.json
+    fn save_pending(&self) {
+        let list: Vec<Value> = self.jobs.lock().unwrap().iter().filter(|j| j.active() && !j.cancel).filter_map(|j| {
+            let p = j.plan.as_ref()?;
+            Some(json!({"job": j.saved(), "req": p.req, "made": p.made, "asked": p.asked}))
+        }).collect();
+        let dir = self.state_dir.join("model3d");
+        if let Err(e) = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(dir.join("pending.json"), json!(list).to_string())) {
+            tracing::warn!("3D 대기 목록을 저장하지 못함: {e}");
+        }
+    }
+
+    /// 서버를 다시 켠 뒤: 적어 둔 작업을 대기 상태로 되살리고 (처음 줄 선 시각, id) 를 돌려준다. 줄에 세우는 것은 resume_queue 가 한다
+    pub(crate) fn restore_pending(&self) -> Vec<(f64, String)> {
+        let list: Vec<Value> = std::fs::read_to_string(self.state_dir.join("model3d/pending.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        let mut out = Vec::new();
+        let mut g = self.jobs.lock().unwrap();
+        for e in list {
+            let mut v = e["job"].clone();
+            v["status"] = json!("done"); // restore 는 끝난 것만 받는다
+            let (Some(mut job), Ok(req)) = (Job::restore(&v), serde_json::from_value::<JobReq>(e["req"].clone())) else { continue };
+            if g.iter().any(|j| j.id == job.id) {
+                continue;
+            }
+            let asked = e["asked"].as_f64().unwrap_or(job.started);
+            (job.status, job.message, job.ended, job.run) = ("queued", "대기 중 (서버를 다시 켜서 줄을 다시 섰습니다)".into(), None, Value::Null);
+            job.plan = Some(Arc::new(Plan { req, made: e["made"].as_object().cloned().unwrap_or_default(), asked }));
+            out.push((asked, job.id.clone()));
+            g.push(job);
+        }
+        out
+    }
+
+    /// 되살린 작업을 다시 돌린다 (줄에 세운 뒤에 부른다)
+    fn start_restored(self: &Arc<Self>, ids: &[String]) {
+        for id in ids {
+            let Some(plan) = self.jobs.lock().unwrap().iter().find(|j| j.id == *id).and_then(|j| j.plan.clone()) else { continue };
+            let req = plan.req.clone();
+            let image = (req.from_job.is_empty() && !req.image_id.is_empty()).then(|| std::fs::read(self.uploads().join(format!("{}.png", req.image_id))).ok()).flatten();
+            if req.from_job.is_empty() && !req.image_id.is_empty() && image.is_none() {
+                self.edit(id, |j| (j.status, j.error, j.ended) = ("error", "다시 켠 뒤 그림 파일을 찾지 못했습니다".into(), Some(now_secs())));
+                self.queue.lock().unwrap().retain(|x| x != id);
+                continue;
+            }
+            self.start(id.clone(), req, image, plan.made.clone());
+        }
+        self.save_jobs();
     }
 
     async fn run(self: &Arc<Self>, id: &str, req: &JobReq, image: Option<&[u8]>, made: &Map<String, Value>) -> Result<(), String> {
@@ -1130,6 +1398,15 @@ impl Studio {
         }
         let job = self.jobs.lock().unwrap().iter().find(|j| j.id == id).cloned().ok_or("job not found")?;
         let motion = if job.steps.contains(&"animated") { Some(self.pick_move(&req.motion).await?) } else { None };
+        let mut extra = Vec::new();
+        if motion.is_some() {
+            for m in req.moves.iter().skip(1) {
+                let m = self.pick_move(m).await?;
+                if Some(&m) != motion.as_ref() && !extra.contains(&m) {
+                    extra.push(m);
+                }
+            }
+        }
         let edited = match image {
             Some(i) if !req.prompt.trim().is_empty() => Some(self.redraw(id, i, &req.prompt).await?),
             _ => None,
@@ -1195,6 +1472,9 @@ impl Studio {
         if run["status"] != "done" {
             return Err(run["error"].as_str().filter(|s| !s.is_empty()).unwrap_or("3D 작업이 중단되었습니다").to_string());
         }
+        if let (Some(first), false) = (&motion, extra.is_empty()) {
+            self.more_moves(id, &job.title, &run["made"], first, &extra, req).await?;
+        }
         if job.rig_detail != "full" {
             self.edit(id, |j| j.message = "손가락 뼈를 줄이는 중".into());
             if let Err(e) = self.reduce(id, job.rig_detail).await {
@@ -1213,6 +1493,100 @@ impl Studio {
             Err(e) => tracing::warn!("[3D] 미리보기 실패: {e}"),
         }
         if req.copy_from.is_empty() { Ok(()) } else { self.copy_rig(id, req).await }
+    }
+
+    /// 스튜디오의 동작 목록 (presets.json). 스튜디오가 꺼져 있어도 읽힌다
+    pub fn move_list(&self) -> Value {
+        let file = self.dir.join("image_to_3dlab/motions/presets.json");
+        let v: Value = std::fs::read(file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let presets: Vec<Value> = v["presets"].as_array().into_iter().flatten().map(|p| {
+            json!({"id": p["id"], "label": p["label"], "seconds": p["seconds"], "in_place": p["in_place"], "loop": p.get("loop").cloned().unwrap_or(json!(true)), "alternate_take": p["take"].as_u64().unwrap_or(0) > 0})
+        }).collect();
+        let sets: Map<String, Value> = MOVE_SETS.iter().map(|(n, l)| (n.to_string(), if *n == "all" { json!("every move") } else { json!(l) })).collect();
+        json!({"presets": presets, "aliases": v["aliases"], "sets": sets})
+    }
+
+    /// 첫 동작을 만든 리깅에 나머지 동작을 하나씩 만들어, 모두 한 GLB(클립 여러 개)로 합친다
+    async fn more_moves(&self, id: &str, title: &str, made: &Value, first: &str, extra: &[String], req: &JobReq) -> Result<(), String> {
+        let root = std::fs::canonicalize(self.dir.join("output")).map_err(|e| e.to_string())?;
+        let file = |step: &str| -> Option<PathBuf> {
+            let p = self.jobs.lock().unwrap().iter().find(|j| j.id == id)?.files.get(step)?.as_str().map(PathBuf::from)?;
+            p.is_file().then_some(p)
+        };
+        let rigged = match made["rigged"].as_str() {
+            Some(r) => r.to_string(),
+            None => file("rigged").and_then(|p| p.strip_prefix(&root).ok().map(|r| r.to_string_lossy().into_owned())).ok_or("동작을 더 넣을 리깅 모델이 없습니다")?,
+        };
+        let base = file("animated").ok_or("첫 동작 파일이 없습니다")?;
+        let mut parts = vec![(first.to_string(), base.clone())];
+        let settings = Value::Object(move_settings(req)?).to_string();
+        let total = extra.len() + 1;
+        for (i, m) in extra.iter().enumerate() {
+            self.edit(id, |j| j.message = format!("동작 {}/{total} 만드는 중: {m}", i + 2));
+            let form: Vec<(String, String)> = vec![
+                ("title".into(), format!("{title} · {m}")),
+                ("steps".into(), json!(["animated"]).to_string()),
+                ("want".into(), "character".into()),
+                ("made".into(), json!({"rigged": rigged}).to_string()),
+                ("first_move".into(), m.clone()),
+                ("move_settings".into(), settings.clone()),
+            ];
+            let v = self.chain_now(id, &form).await?;
+            let rel = v["made"]["animated"].as_str().ok_or_else(|| format!("동작 '{m}' 파일이 없습니다"))?;
+            let path = std::fs::canonicalize(root.join(rel)).ok().filter(|p| p.starts_with(&root) && p.is_file()).ok_or_else(|| format!("동작 '{m}' 파일이 없습니다"))?;
+            parts.push((m.clone(), path));
+        }
+        self.edit(id, |j| j.message = format!("동작 {total}개를 한 파일로 합치는 중"));
+        // <모델>_<첫 동작>.glb → <모델>_moves<n>.glb
+        let stem = base.file_stem().and_then(|s| s.to_str()).unwrap_or("model");
+        let stem = stem.strip_suffix(&format!("_{first}")).unwrap_or(stem).to_string();
+        let to = base.with_file_name(format!("{stem}_moves{total}.glb"));
+        let mut cmd = Command::new(self.dir.join("vendor/SkinTokens/.venv/bin/python"));
+        cmd.args(["-c", MERGE_PY]).arg(&to);
+        for (name, p) in &parts {
+            cmd.arg(format!("{name}={}", p.display()));
+        }
+        let o = tokio::time::timeout(Duration::from_secs(120), cmd.stdin(Stdio::null()).kill_on_drop(true).output()).await.map_err(|_| "시간 초과".to_string())?.map_err(|e| e.to_string())?;
+        let got = last_json(&o.stdout).filter(|_| o.status.success() && to.is_file()).ok_or_else(|| take(String::from_utf8_lossy(&o.stderr).trim().lines().last().unwrap_or("동작을 합치지 못했습니다"), 200))?;
+        let clips: Vec<String> = got["clips"].as_array().into_iter().flatten().filter_map(|c| c.as_str().map(String::from)).collect();
+        self.edit(id, |j| {
+            j.files.insert("animated".into(), json!(to));
+            if let Some(r) = j.run.as_object_mut() {
+                r.insert("note".into(), json!(format!("동작 {}개를 한 파일에 넣었습니다: {}", clips.len(), clips.join(", "))));
+                r.insert("clips".into(), json!(clips));
+            }
+        });
+        Ok(())
+    }
+
+    /// 스튜디오에 짧은 작업(동작 하나 등)을 맡기고 끝날 때까지 기다린다. 작업 목록의 파일은 건드리지 않는다
+    async fn chain_now(&self, id: &str, form: &[(String, String)]) -> Result<Value, String> {
+        let boundary = format!("yang{}", random_hex());
+        let r = self.http.post(self.url("api/chains"))
+            .header("content-type", format!("multipart/form-data; boundary={boundary}"))
+            .header("x-assetfurnace-client", "agent")
+            .timeout(Duration::from_secs(60))
+            .body(multipart(form, None, &boundary))
+            .send().await.map_err(|e| format!("3D 스튜디오 연결 실패: {e}"))?;
+        let chain = Self::answer(r).await?["id"].as_str().ok_or("3D 스튜디오가 작업 번호를 주지 않음")?.to_string();
+        let (mut misses, mut told) = (0, false);
+        loop {
+            if self.cancelled(id) && !told {
+                told = self.post(&format!("api/chains/{chain}/cancel")).await.is_ok();
+            }
+            match self.get(&format!("api/chains/{chain}"), 20).await {
+                Ok(v) if v["status"] == "running" => misses = 0,
+                Ok(v) if v["status"] == "done" => return Ok(v),
+                Ok(v) => return Err(if told { "cancelled".into() } else { v["error"].as_str().filter(|s| !s.is_empty()).unwrap_or("동작 만들기가 중단되었습니다").to_string() }),
+                Err(e) => {
+                    misses += 1;
+                    if misses >= 5 {
+                        return Err(e);
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
     }
 
     fn assets_dir(&self) -> PathBuf {
@@ -1620,8 +1994,9 @@ impl Studio {
         std::fs::canonicalize(&dir).map(|d| (d, false)).map_err(|e| e.to_string())
     }
 
+    /// 지금 돌고 있는 3D 작업만 멈춘다 (줄에 선 작업은 그대로 둔다)
     async fn cancel_all(&self) {
-        for j in self.jobs.lock().unwrap().iter_mut().filter(|j| j.active()) {
+        for j in self.jobs.lock().unwrap().iter_mut().filter(|j| j.working()) {
             j.cancel = true;
         }
         if let Ok(c) = self.get("api/chains", 5).await {
@@ -1655,6 +2030,22 @@ fn body<T: serde::de::DeserializeOwned>(b: &Bytes) -> Result<T, Response> {
 }
 
 /// 세 엔진(Qwen4 · 3D · 2D)의 상태
+/// 서버를 다시 켠 뒤: 끝나지 않았던 3D · 2D 작업을 처음 줄 선 순서대로 다시 세운다 (돌던 작업은 처음부터 다시)
+pub fn resume_queue(s: &AppState) {
+    let three = s.studio.restore_pending();
+    let two = s.anim.restore_pending();
+    let mut all: Vec<(f64, String)> = three.iter().chain(two.iter()).cloned().collect();
+    all.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for (_, id) in &all {
+        s.studio.enqueue(id);
+    }
+    s.studio.start_restored(&three.into_iter().map(|x| x.1).collect::<Vec<_>>());
+    s.anim.start_restored(&two.into_iter().map(|x| x.1).collect::<Vec<_>>());
+    if !all.is_empty() {
+        tracing::info!("[대기열] 끝나지 않았던 작업 {}개를 다시 세웠습니다", all.len());
+    }
+}
+
 pub async fn mode_status(s: &AppState) -> Value {
     let mut v = s.studio.status().await;
     v["anim2d"] = s.anim.status();
@@ -2115,6 +2506,8 @@ mod tests {
         assert!(plan_more("character", &STEPS, "", "").is_err());
         assert!(plan_more("prop", &["model", "finished"], "rigged", "").is_err());
         assert!(plan_more("character", &["picture"], "", "").is_err());
+        assert_eq!(plan_more("character", &["rigged"], "", "walk").unwrap(), ["animated"]); // 원본을 지우고 리깅만 남은 작업
+        assert!(plan_more("character", &["rigged"], "finished", "").is_err());
     }
 
     #[test]
@@ -2202,5 +2595,38 @@ mod tests {
             String::from_utf8(b).unwrap(),
             "--B\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n--B\r\nContent-Disposition: form-data; name=\"file\"; filename=\"x.png\"\r\nContent-Type: application/octet-stream\r\n\r\nIMG\r\n--B--\r\n"
         );
+    }
+
+    /// 게임 용도(target) · 동작 묶음(moves) · 동작 세부 값
+    #[test]
+    fn game_targets_and_move_sets() {
+        let fin = |target: &str, kind: &str, faces: Option<u32>| {
+            let req = JobReq { target: target.into(), kind: kind.into(), faces, ..Default::default() };
+            let f = chain_form(&req, "", &["finished"], 0, None, None).unwrap();
+            serde_json::from_str::<Value>(&f.iter().find(|x| x.0 == "finish_settings").unwrap().1).unwrap()
+        };
+        assert_eq!(fin("mobile", "prop", None), json!({"faces": 4000, "texture_size": 1024, "atlas": 1024, "upright": true}));
+        assert_eq!(fin("mobile", "character", None)["faces"], 10000);
+        assert_eq!(fin("pc", "prop", None)["faces"], 12000);
+        assert_eq!(fin("pc", "prop", Some(6000))["faces"], 6000); // 직접 고른 값이 먼저
+        assert_eq!(fin("toon", "character", None), json!({"faces": 40000, "high_detail": true, "texture_size": 4096, "atlas": 4096, "height_m": 1.8}));
+        assert_eq!(fin("toon", "prop", None)["faces"], 20000);
+        assert_eq!(fin("hero", "character", None), json!({"faces": 50000, "high_detail": true, "texture_size": 4096, "atlas": 4096, "height_m": 1.8}));
+        assert!(chain_form(&JobReq { target: "console".into(), ..Default::default() }, "", &["finished"], 0, None, None).is_err());
+        let mut mcp = JobReq { source: "mcp:x".into(), target: "mobile".into(), ..Default::default() };
+        mcp_finish(&mut mcp);
+        assert_eq!(mcp.detail, ""); // target 이 있으면 4만 면 기본값을 덮어쓰지 않는다
+
+        let every: Vec<String> = ["idle", "walk", "kick"].map(String::from).to_vec();
+        assert_eq!(expand_moves(&["basic".into(), "walk".into(), "kick".into()], &every).unwrap(), ["idle", "walk", "run", "jump", "kick"]);
+        assert_eq!(expand_moves(&["all".into()], &every).unwrap(), every);
+        assert!(expand_moves(&vec!["x".to_string(); 1].into_iter().chain((0..40).map(|i| i.to_string())).collect::<Vec<_>>(), &every).is_err());
+        assert_eq!(one_or_many(json!("combat, kick")).unwrap(), ["combat", "kick"]);
+        assert_eq!(one_or_many(json!(["idle", " walk "])).unwrap(), ["idle", "walk"]);
+
+        let req = JobReq { kind: "character".into(), in_place: Some(true), speed: Some(1.2), arms_away: Some(10.0), ..Default::default() };
+        let f = chain_form(&req, "", &["animated"], 0, Some("walk"), None).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&f.iter().find(|x| x.0 == "move_settings").unwrap().1).unwrap(), json!({"speed": 1.2, "arm_spread": 10.0, "in_place": true}));
+        assert!(chain_form(&JobReq { speed: Some(3.0), ..Default::default() }, "", &["animated"], 0, Some("walk"), None).is_err());
     }
 }

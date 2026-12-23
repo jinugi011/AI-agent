@@ -2,7 +2,7 @@
 
 export interface Cmd3D { action: 'make' | 'pick' | 'copy' | 'status' | 'cancel' | 'viewer' | 'save'; kind: 'character' | 'prop'; upTo: string; text: string; bones?: string; detail?: string; texture?: number; extra?: string }
 export interface Job3D {
-  id: string; title: string; steps: string[]; status: 'preparing' | 'running' | 'done' | 'error' | 'cancelled';
+  id: string; title: string; steps: string[]; status: 'queued' | 'preparing' | 'running' | 'done' | 'error' | 'cancelled'; queue?: number | null;
   message: string; error: string; current?: string | null; percent?: number | null; downloads: Record<string, string>; elapsed: number; note?: string | null; missing?: boolean; kind?: string; source?: string; rig_detail?: string;
 }
 
@@ -85,7 +85,7 @@ export function more3d(j: Job3D): [string, string][] {
 /** 누가 시작했나 */
 export const starter3d = (j: Job3D) => (j.source?.startsWith('mcp:') ? (/claude/i.test(j.source) ? 'Claude' : '외부 AI') : j.source === 'web' ? '웹 화면' : '');
 
-export const active3d = (j: Job3D) => j.status === 'preparing' || j.status === 'running';
+export const active3d = (j: Job3D) => j.status === 'queued' || j.status === 'preparing' || j.status === 'running';
 
 /** 가장 많이 진행된 결과 파일의 단계 */
 export const lastStep = (j: Job3D) => ORDER.find((s) => j.downloads[s]);
@@ -93,9 +93,9 @@ export const lastStep = (j: Job3D) => ORDER.find((s) => j.downloads[s]);
 export function describe3d(j: Job3D): string {
   const time = `${Math.floor(j.elapsed / 60)}분 ${Math.round(j.elapsed % 60)}초`;
   const road = j.steps.map((s) => (j.status === 'done' || j.downloads[s] ? `✓ ${STEP[s]}` : j.current === s ? `▶ ${STEP[s]}` : STEP[s])).join(' → ');
-  const head = { preparing: '준비 중', running: '만드는 중', done: '완료', error: '실패', cancelled: '취소됨' }[j.status];
+  const head = { queued: '대기 중', preparing: '준비 중', running: '만드는 중', done: '완료', error: '실패', cancelled: '취소됨' }[j.status];
   const tail = j.status === 'done' ? '\n`/3d 저장` 프로젝트에 넣기 · `/3d 뷰어` 브라우저로 보기' : j.error ? `\n${j.error}` : '';
-  return `🧊 3D **${j.title}** ${head} · ${time}\n${road}${j.note ? `\n${j.note}` : ''}${tail}`;
+  return `🧊 3D **${j.title}** ${head} · ${time}${j.status === 'queued' && j.message ? `\n${j.message}` : ''}\n${road}${j.note ? `\n${j.note}` : ''}${tail}`;
 }
 
 /** 파일 이름으로 쓸 수 있게 */

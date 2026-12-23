@@ -105,7 +105,7 @@ fn tools() -> Value {
         },
         {
             "name": "model3d_create",
-            "description": "Turn ONE image, or a text description, into a textured 3D model (GLB) on this Mac, and for humanoid characters add a skeleton (rig) and optionally an animation. Runs in the background for roughly 15-25+ minutes and returns a job id; poll model3d_status. The local coding model is switched off while it runs (code_task and ide_task fail) and stays off afterwards until the user turns it on (admin page or /model start in the IDE). Best input: one subject, full body, arms away from the body (A-pose), plain background. When the user pastes or drops a picture into the chat, use that picture: pass the file path shown with the attachment as image_path if you run on the same Mac, otherwise upload that file (POST the raw bytes to /api/model3d/images on this server, same auth as /mcp) and pass image_id. If you can see the picture but have no file for it, ask the user for the file path or point them to the web page ('3D 만들기' on this server); do not redraw or describe it instead. Without a picture, pass description and the picture is drawn first. Pass both only when the user asks for extra details or changes.",
+            "description": "Turn ONE image, or a text description, into a textured 3D model (GLB) on this Mac, and for humanoid characters add a skeleton (rig) and optionally an animation. Runs in the background for roughly 15-25+ minutes and returns a job id; poll model3d_status. Several jobs may be submitted at once: they wait in one queue shared with 2D jobs (status queued, queue = place in line) and run one after another in the order they came in, so do not wait for one before submitting the next. The local coding model is switched off while it runs (code_task and ide_task fail) and stays off afterwards until the user turns it on (admin page or /model start in the IDE). Best input: one subject, full body, arms away from the body (A-pose), plain background. When the user pastes or drops a picture into the chat, use that picture: pass the file path shown with the attachment as image_path if you run on the same Mac, otherwise upload that file (POST the raw bytes to /api/model3d/images on this server, same auth as /mcp) and pass image_id. If you can see the picture but have no file for it, ask the user for the file path or point them to the web page ('3D 만들기' on this server); do not redraw or describe it instead. Without a picture, pass description and the picture is drawn first. Pass both only when the user asks for extra details or changes.",
             "inputSchema": {"type": "object", "properties": {
                 "image_path": {"type": "string", "description": "Absolute path of a PNG/JPG/WebP on the server Mac"},
                 "image_id": {"type": "string", "description": "Id returned by POST /api/model3d/images"},
@@ -114,7 +114,7 @@ fn tools() -> Value {
                 "name": {"type": "string", "description": "Short name for the model"},
                 "kind": {"type": "string", "enum": ["character", "prop"], "default": "character", "description": "character = humanoid (can be rigged); prop = anything else, including animals"},
                 "up_to": {"type": "string", "enum": ["model", "finished", "rigged", "animated"], "description": "Last step: model (raw textured 3D), finished (game-ready mesh and texture), rigged, animated. Default: rigged for character, finished for prop"},
-                "move": {"type": "string", "description": "Animation for up_to=animated: idle, walk, run, sprint, jump, wave, punch, kick, dance, sit, sneak, cheer, roll, hit_react, death, zombie_walk, fight_stance (default idle)"},
+                "move": {"type": "string", "description": "Animation for up_to=animated: idle, idle_restless, walk, walk_woman, run, sprint, jump, wave, punch (hook), punch_b (jab), one_two, punch_combo, kick, fight_stance, hit_react, death, death_2, roll, sneak, crouch_sneak, strafe_left, strafe_right, zombie_walk, dance, robot_dance, sit, cheer (model3d_moves lists all with length and loop). Default idle"},
                 "detail": {"type": "string", "enum": ["light", "game", "more", "high", "hero"], "default": "more", "description": "light/game/more = about 10k/20k/40k triangles (default more); high = 50k with calmer surfaces, cleaner faces from the side; hero = 32k body plus a head rebuilt from a close crop of the picture, for characters whose face matters (characters only, takes much longer)"},
                 "faces": {"type": "integer", "minimum": 1000, "maximum": 200000, "description": "Exact triangle count of the finished model, instead of the count that detail gives (default 40000). Lower it for mobile or crowds, raise it for close-ups; for hero it is the body alone"},
                 "texture_size": {"type": "integer", "enum": [512, 1024, 2048, 4096], "description": "Texture of the finished model (default 2048). 4096 = sharper patterns and ornaments, bigger file"},
@@ -122,7 +122,12 @@ fn tools() -> Value {
                 "bone_names": {"type": "string", "enum": ["numbered", "unity"], "default": "numbered"},
                 "rig_detail": {"type": "string", "enum": ["full", "knuckles", "body"], "description": "Finger bones: full = every finger joint (about 52 bones), knuckles = one bone per finger (about 32), body = no fingers (about 22, for mobile or distant characters). Default full. Can be changed later without rigging again"},
                 "copy_from": {"type": "string", "description": "Copy the skeleton and all animations of an existing humanoid asset onto this model: absolute path of an .fbx or .glb on the server Mac, or the job_id of another rigged 3D job. Works between different body shapes and bone names. Happens after rigging; do not combine with move"},
-                "copy_mode": {"type": "string", "enum": ["rig", "motion"], "default": "rig", "description": "rig = the result gets the source's bone names and hierarchy (fitted to this body) plus its animations, so it fits the same game animator; motion = keep this model's own skeleton and add only the animations"}
+                "copy_mode": {"type": "string", "enum": ["rig", "motion"], "default": "rig", "description": "rig = the result gets the source's bone names and hierarchy (fitted to this body) plus its animations, so it fits the same game animator; motion = keep this model's own skeleton and add only the animations"},
+                "moves": {"type": ["array", "string"], "items": {"type": "string"}, "description": "Several animations in ONE GLB, one named clip each (Unity/Unreal import them as separate clips): a list of moves, or a set: basic (idle, walk, run, jump), combat (fight_stance, idle, walk, run, punch, punch_combo, kick, hit_react, death, roll), npc (idle, idle_restless, walk, wave, sit, cheer), all (every move). Sets and moves can be mixed. Each extra move adds about 10-20 s. Implies up_to=animated for a character"},
+                "target": {"type": "string", "enum": ["mobile", "pc", "hero", "toon"], "description": "Game budget, used when faces/texture_size/detail are not given: mobile = character 10k / prop 4k triangles, 1024 texture; pc = character 25k / prop 12k, 2048; hero = 50k with calmer surfaces, 4096 (close-ups, cutscenes); toon = for cel / cartoon (toon) shading: calmer surfaces so the light bands stay clean, character 40k / prop 20k so the silhouette keeps its shape, 4096 texture so painted lines and patterns stay sharp. Use toon whenever the game renders with a toon shader"},
+                "in_place": {"type": "boolean", "description": "Play the moves on the spot (true) or let them travel (false). Default: each move's own (loops in place, one-offs travel). Use true for game character controllers"},
+                "speed": {"type": "number", "minimum": 0.5, "maximum": 2.0, "description": "Playback speed of the moves"},
+                "arms_away": {"type": "number", "minimum": 0, "maximum": 25, "description": "Degrees to swing hanging arms away from the body so bulky characters (armour, big shoulders) do not push hands into the hips"}
             }}
         },
         {
@@ -131,19 +136,30 @@ fn tools() -> Value {
             "inputSchema": {"type": "object", "properties": {
                 "job_id": {"type": "string", "description": "From model3d_list"},
                 "up_to": {"type": "string", "enum": ["finished", "rigged", "animated"], "description": "Default: animated when move is given, otherwise the next step"},
-                "move": {"type": "string", "description": "idle, walk, run, sprint, jump, wave, punch, kick, dance, sit, sneak, cheer, roll, hit_react, death, zombie_walk, fight_stance"},
+                "move": {"type": "string", "description": "idle, idle_restless, walk, walk_woman, run, sprint, jump, wave, punch (hook), punch_b (jab), one_two, punch_combo, kick, fight_stance, hit_react, death, death_2, roll, sneak, crouch_sneak, strafe_left, strafe_right, zombie_walk, dance, robot_dance, sit, cheer (model3d_moves lists all with length and loop)"},
                 "bone_names": {"type": "string", "enum": ["numbered", "unity"]},
                 "detail": {"type": "string", "enum": ["light", "game", "more", "high", "hero"], "description": "Finish the same 3D model again at this detail, then rig/animate it again if it was (same meaning and defaults as in model3d_create: what you leave out becomes 40k triangles and a 2048 texture). Height and bone names are kept"},
                 "faces": {"type": "integer", "minimum": 1000, "maximum": 200000, "description": "Exact triangle count of the finished model, instead of the count that detail gives (default 40000). Lower it for mobile or crowds, raise it for close-ups; for hero it is the body alone"},
                 "texture_size": {"type": "integer", "enum": [512, 1024, 2048, 4096], "description": "Texture of the finished model (default 2048). 4096 = sharper patterns and ornaments, bigger file"},
                 "rig_detail": {"type": "string", "enum": ["full", "knuckles", "body"], "description": "Finger bones: full = every finger joint (about 52 bones), knuckles = one bone per finger (about 32), body = no fingers (about 22, for mobile or distant characters). Given alone for an already rigged job, it changes that job's files at once, without a new job"},
                 "copy_from": {"type": "string", "description": "Copy the skeleton and all animations of an existing humanoid asset onto this model: absolute path of an .fbx or .glb on the server Mac, or the job_id of another rigged 3D job. Works between different body shapes and bone names. For an already rigged job this takes under a minute and needs no 3D engine; otherwise the job is rigged first. Do not combine with move"},
-                "copy_mode": {"type": "string", "enum": ["rig", "motion"], "default": "rig", "description": "rig = the result gets the source's bone names and hierarchy (fitted to this body) plus its animations, so it fits the same game animator; motion = keep this model's own skeleton and add only the animations"}
+                "copy_mode": {"type": "string", "enum": ["rig", "motion"], "default": "rig", "description": "rig = the result gets the source's bone names and hierarchy (fitted to this body) plus its animations, so it fits the same game animator; motion = keep this model's own skeleton and add only the animations"},
+                "moves": {"type": ["array", "string"], "items": {"type": "string"}, "description": "Several animations in ONE GLB, one named clip each (Unity/Unreal import them as separate clips): a list of moves, or a set: basic (idle, walk, run, jump), combat (fight_stance, idle, walk, run, punch, punch_combo, kick, hit_react, death, roll), npc (idle, idle_restless, walk, wave, sit, cheer), all (every move). Sets and moves can be mixed. Each extra move adds about 10-20 s. Implies up_to=animated for a character"},
+                "target": {"type": "string", "enum": ["mobile", "pc", "hero", "toon"], "description": "Game budget, used when faces/texture_size/detail are not given: mobile = character 10k / prop 4k triangles, 1024 texture; pc = character 25k / prop 12k, 2048; hero = 50k with calmer surfaces, 4096 (close-ups, cutscenes); toon = for cel / cartoon (toon) shading: calmer surfaces so the light bands stay clean, character 40k / prop 20k so the silhouette keeps its shape, 4096 texture so painted lines and patterns stay sharp. Use toon whenever the game renders with a toon shader"},
+                "in_place": {"type": "boolean", "description": "Play the moves on the spot (true) or let them travel (false). Default: each move's own (loops in place, one-offs travel). Use true for game character controllers"},
+                "speed": {"type": "number", "minimum": 0.5, "maximum": 2.0, "description": "Playback speed of the moves"},
+                "arms_away": {"type": "number", "minimum": 0, "maximum": 25, "description": "Degrees to swing hanging arms away from the body so bulky characters (armour, big shoulders) do not push hands into the hips"}
             }, "required": ["job_id"]}
         },
         {
+            "name": "model3d_moves",
+            "description": "Every animation the 3D studio can put on a rigged character (id, label, seconds, whether it loops or plays in place), the aliases, and the move sets for moves. Use before choosing move/moves.",
+            "inputSchema": {"type": "object", "properties": {}},
+            "annotations": {"readOnlyHint": true}
+        },
+        {
             "name": "model3d_list",
-            "description": "The 20 most recent 3D jobs, newest first, including those the user started on the web page or in the IDE: id, name, who started it, steps, status, files on the Mac and download URLs. Use it to find 'the model I just made' and to see whether a job is running (only one runs at a time).",
+            "description": "The 20 most recent 3D jobs, newest first, including those the user started on the web page or in the IDE: id, name, who started it, steps, status, files on the Mac and download URLs. Use it to find 'the model I just made' and to see whether a job is running or waiting (jobs run one at a time, in the order they came in; status queued with queue = place in line).",
             "inputSchema": {"type": "object", "properties": {}},
             "annotations": {"readOnlyHint": true}
         },
@@ -163,7 +179,7 @@ fn tools() -> Value {
         },
         {
             "name": "anim2d_create",
-            "description": "Make a 2D video on this Mac with Wan 2.2 TI2V-5B (MLX, 8-bit). kind=cutscene (game cutscene): a scene video with background and camera motion from a picture (first frame) or from a description alone, mp4 + poster.png; continue a finished cutscene from its last frame with from_job (also writes full.mp4 joining the parts). 5 s wide (121 frames, 832x480) takes about 20-25 minutes, 2 s about 6-8; up to 30 s with seconds (made in 5 s parts and joined). kind=sprite (default): a character animation from ONE picture: background removed from every frame, packed into sheet.png + sheet.json (+ frames/*.png, preview.gif, clip.mp4); about 4-5 minutes. Returns a job id, poll anim2d_status. Switches to 2D mode: the local coding model and the 3D studio are turned off (only one of Qwen4 / 3D / 2D runs at a time, for memory); it fails while a 3D job runs. Use the picture the user gives the same way as model3d_create (image_path on this Mac, otherwise upload to /api/model3d/images and pass image_id).",
+            "description": "Make a 2D video on this Mac with Wan 2.2 TI2V-5B (MLX, 8-bit). kind=cutscene (game cutscene): a scene video with background and camera motion from a picture (first frame) or from a description alone, mp4 + poster.png; continue a finished cutscene from its last frame with from_job (also writes full.mp4 joining the parts). 5 s wide (121 frames, 832x480) takes about 20-25 minutes, 2 s about 6-8; up to 30 s with seconds (made in 5 s parts and joined). kind=sprite (default): a character animation from ONE picture: background removed from every frame, packed into sheet.png + sheet.json (+ frames/*.png, preview.gif, clip.mp4); about 4-5 minutes. Returns a job id, poll anim2d_status. Switches to 2D mode: the local coding model and the 3D studio are turned off (only one of Qwen4 / 3D / 2D runs at a time, for memory); while a 3D job (or another 2D job) runs, this one waits in the shared queue (status queued) and starts by itself when its turn comes. Use the picture the user gives the same way as model3d_create (image_path on this Mac, otherwise upload to /api/model3d/images and pass image_id).",
             "inputSchema": {"type": "object", "properties": {
                 "kind": {"type": "string", "enum": ["sprite", "cutscene"], "default": "sprite"},
                 "shape": {"type": "string", "enum": ["wide", "tall", "square", "small"], "default": "wide", "description": "cutscene: wide 832x480 (16:9), tall 480x832 (phone portrait), square 608x608, small 640x352 (about twice as fast). A continued cutscene keeps the shape of the first part"},
@@ -617,6 +633,7 @@ fn engine_summary(v: &Value) -> String {
         "qwen4": {"running": v["engine"]["running"], "model": v["engine"]["model"]},
         "studio_3d": {"running": v["studio"]["running"], "busy": v["studio"]["busy"]},
         "video_2d": v["anim2d"],
+        "queue": v["queue"],
         "swap": v["swap"],
     });
     serde_json::to_string_pretty(&st).unwrap_or_default()
@@ -638,8 +655,12 @@ async fn anim2d_create(s: &AppState, a: &Value, client: &str, local: bool) -> Re
         }
         req.image_id = save_picture(s, &path, &b64, local).await?;
     }
-    let j = s.anim.submit(req).map_err(|e| if e.contains("is running") { format!("{e}. Wait for it (anim2d_status / model3d_status with wait_seconds), then try again; do not cancel it unless the user asks.") } else { e })?;
-    Ok(format!("Started 2D {} {} ({} frames, {}x{}).\nPoll anim2d_status with this job_id. The user also sees it on the web page ('2D 애니메이션').", j["kind"].as_str().unwrap_or(""), j["id"].as_str().unwrap_or(""), j["settings"]["frames"], j["settings"]["width"], j["settings"]["height"]))
+    let j = s.anim.submit(req)?;
+    let wait = match j["queue"].as_u64() {
+        Some(n) if j["status"] == "queued" => format!(" It is number {n} in the queue and starts by itself when the jobs before it finish."),
+        _ => String::new(),
+    };
+    Ok(format!("Started 2D {} {} ({} frames, {}x{}).{wait}\nPoll anim2d_status with this job_id. The user also sees it on the web page ('2D 애니메이션').", j["kind"].as_str().unwrap_or(""), j["id"].as_str().unwrap_or(""), j["settings"]["frames"], j["settings"]["width"], j["settings"]["height"]))
 }
 
 async fn anim2d_status(s: &AppState, a: &Value, progress: &Progress) -> Result<Value, String> {
@@ -648,7 +669,7 @@ async fn anim2d_status(s: &AppState, a: &Value, progress: &Progress) -> Result<V
     let id = j["id"].as_str().unwrap_or("").to_string();
     let wait = a["wait_seconds"].as_u64().unwrap_or(0).min(1800);
     let (t0, mut last) = (Instant::now(), String::new());
-    while matches!(j["status"].as_str(), Some("preparing" | "running")) && t0.elapsed().as_secs() < wait {
+    while matches!(j["status"].as_str(), Some("queued" | "preparing" | "running")) && t0.elapsed().as_secs() < wait {
         let line = j["message"].as_str().unwrap_or("").to_string();
         if line != last {
             progress.send(&line);
@@ -674,8 +695,12 @@ fn copy_allowed(from: &str, local: bool) -> Result<(), String> {
 }
 
 fn started(r: Result<Value, String>) -> Result<String, String> {
-    let j = r.map_err(|e| if e.starts_with("another 3D job") { format!("{e}. Wait for it with model3d_status (wait_seconds), then try again; do not cancel it unless the user asks.") } else { e })?;
-    Ok(format!("Started 3D job {} (steps: {}).\nPoll model3d_status with this job_id. The user sees the progress in the IDE chat and on the web page.", j["id"].as_str().unwrap_or(""), j["steps"]))
+    let j = r?;
+    let wait = match j["queue"].as_u64() {
+        Some(n) if j["status"] == "queued" => format!(" It is number {n} in the queue and starts by itself when the jobs before it finish."),
+        _ => String::new(),
+    };
+    Ok(format!("Started 3D job {} (steps: {}).{wait}\nPoll model3d_status with this job_id. The user sees the progress in the IDE chat and on the web page.", j["id"].as_str().unwrap_or(""), j["steps"]))
 }
 
 async fn model3d_continue(s: &AppState, a: &Value, client: &str, local: bool) -> Result<String, String> {
@@ -690,6 +715,11 @@ async fn model3d_continue(s: &AppState, a: &Value, client: &str, local: bool) ->
         rig_detail: arg_str(a, "rig_detail"),
         copy_from: arg_str(a, "copy_from"),
         copy_mode: arg_str(a, "copy_mode"),
+        target: arg_str(a, "target"),
+        moves: crate::studio::one_or_many(a["moves"].clone()).unwrap_or_default(),
+        in_place: a["in_place"].as_bool(),
+        speed: a["speed"].as_f64(),
+        arms_away: a["arms_away"].as_f64(),
         source: format!("mcp:{client}"),
         ..Default::default()
     };
@@ -698,7 +728,7 @@ async fn model3d_continue(s: &AppState, a: &Value, client: &str, local: bool) ->
     }
     copy_allowed(&req.copy_from, local)?;
     let rigged = req.copy_from.is_empty() && s.studio.job(&req.from_job).is_some_and(|j| j["files"]["rigged"].is_string());
-    if rigged && !req.rig_detail.is_empty() && req.up_to.is_empty() && req.motion.is_empty() && req.bone_names.is_empty() && req.detail.is_empty() && req.faces.is_none() && req.texture_size.is_none() {
+    if rigged && !req.rig_detail.is_empty() && req.up_to.is_empty() && req.motion.is_empty() && req.moves.is_empty() && req.bone_names.is_empty() && req.detail.is_empty() && req.target.is_empty() && req.faces.is_none() && req.texture_size.is_none() {
         let j = s.studio.set_bones(&req.from_job, &req.rig_detail).await?;
         return Ok(format!("Done, no new job needed. The files of this job now have the chosen bones:\n{}", serde_json::to_string_pretty(&j).unwrap_or_default()));
     }
@@ -711,7 +741,7 @@ async fn model3d_status(s: &AppState, a: &Value, progress: &Progress) -> Result<
     let id = j["id"].as_str().unwrap_or("").to_string();
     let wait = a["wait_seconds"].as_u64().unwrap_or(0).min(1800);
     let (t0, mut last) = (Instant::now(), String::new());
-    while matches!(j["status"].as_str(), Some("preparing" | "running")) && t0.elapsed().as_secs() < wait {
+    while matches!(j["status"].as_str(), Some("queued" | "preparing" | "running")) && t0.elapsed().as_secs() < wait {
         let line = format!("{} · {}", j["current"].as_str().unwrap_or("preparing"), j["message"].as_str().unwrap_or(""));
         if line != last {
             progress.send(&line);
@@ -747,6 +777,7 @@ async fn call_tool(s: &AppState, name: &str, a: &Value, client: &str, progress: 
         "get_task" => s.tasks.get(&arg_str(a, "task_id")).map(|t| describe_task(&t)).map_err(|e| e.1),
         "model3d_create" => model3d_create(s, a, client, local).await,
         "model3d_continue" => model3d_continue(s, a, client, local).await,
+        "model3d_moves" => Ok(serde_json::to_string_pretty(&s.studio.move_list()).unwrap_or_default()),
         "model3d_list" => Ok(serde_json::to_string_pretty(&s.studio.jobs_public().into_iter().take(20).collect::<Vec<_>>()).unwrap_or_default()),
         "model3d_cancel" => s.studio.cancel(&arg_str(a, "job_id")).await.map(|_| "Cancelling. Files finished so far are kept.".to_string()),
         "anim2d_create" => anim2d_create(s, a, client, local).await,
@@ -799,9 +830,9 @@ pub async fn handle(s: &AppState, msg: &Value, client: &str, progress: &Progress
             let v = if PROTOCOLS.contains(&asked) { asked } else { PROTOCOLS[0] };
             ok(&id, json!({
                 "protocolVersion": v,
-                "capabilities": {"tools": {"listChanged": false}},
+                "capabilities": {"tools": {"listChanged": true}},
                 "serverInfo": {"name": "yang-coding", "title": "Yang Coding (local Qwen coding model)", "version": env!("CARGO_PKG_VERSION")},
-                "instructions": "Local coding sub-agent on the user's Mac. Use search_code to find code, code_task to get a patch from the local model (you apply it), ide_task to let the IDE agent edit and verify files. model3d_create turns a picture from the chat (or a description) into a textured, rigged 3D model (the coding model is off while it runs); model3d_list shows every 3D job including the user's own, and model3d_continue adds rigging or an animation to one of them, or copies the rig and animations of an existing FBX/GLB asset onto it (copy_from). anim2d_create makes game cutscene videos and 2D sprite-sheet animations (only one of Qwen4 / 3D / 2D runs at a time; engine_status shows which). Write tasks in English."
+                "instructions": "Local coding sub-agent on the user's Mac. Use search_code to find code, code_task to get a patch from the local model (you apply it), ide_task to let the IDE agent edit and verify files. model3d_create turns a picture from the chat (or a description) into a textured, rigged 3D model (the coding model is off while it runs); model3d_list shows every 3D job including the user's own, and model3d_continue adds rigging or an animation to one of them, or copies the rig and animations of an existing FBX/GLB asset onto it (copy_from). anim2d_create makes game cutscene videos and 2D sprite-sheet animations (only one of Qwen4 / 3D / 2D runs at a time; engine_status shows which). 3D and 2D jobs can be submitted back to back: they wait in one queue and run in order. Write tasks in English."
             }))
         }
         "ping" => ok(&id, json!({})),
@@ -815,6 +846,31 @@ pub async fn handle(s: &AppState, msg: &Value, client: &str, progress: &Progress
         "prompts/list" => ok(&id, json!({"prompts": []})),
         _ => rpc_err(&id, -32601, &format!("method not found: {method}")),
     })
+}
+
+/// 지금 도구 목록의 지문. 연결할 때 세션 id 로 주고, 다른 지문(또는 없는)으로 부르면 목록이 옛것이다
+fn tools_version() -> &'static str {
+    static V: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    V.get_or_init(|| {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        tools().to_string().hash(&mut h);
+        format!("yang-{:016x}", h.finish())
+    })
+}
+
+/// 옛 도구 목록을 가진 에이전트에게 결과 끝에 붙이는 안내 (다시 연결하기 전에도 새 기능을 쓰게)
+const UPDATE_NOTE: &str = "[yang server was updated after you connected, so your tool list is older than the server. Ask the user to reconnect the 'yang' MCP server (/mcp -> reconnect) to see the new tool model3d_moves and the new parameter descriptions. You can already use the following now: (1) Jobs are no longer refused while another runs: model3d_create, model3d_continue and anim2d_create put them in one shared queue (status queued, queue = place in line) and they run in the order they came in, so submit several back to back instead of waiting. (2) model3d_create and model3d_continue accept these extra arguments: target = mobile | pc | hero | toon (game budget used when faces/texture_size/detail are not given: mobile = character 10k / prop 4k triangles, 1024 texture; pc = 25k / 12k, 2048; hero = 50k calmer surface, 4096; toon = for toon/cel shading: calmer surface for clean light bands, character 40k / prop 20k, 4096 texture to keep painted detail); moves = a list of moves or a set (basic, combat, npc, all), mixed freely, for several animations in ONE GLB as separately named clips; in_place = true to play every move on the spot (game controllers); speed = 0.5-2.0; arms_away = 0-25 degrees. Moves: idle, idle_restless, walk, walk_woman, run, sprint, jump, fight_stance, punch, punch_b, one_two, punch_combo, kick, hit_react, death, death_2, roll, sneak, crouch_sneak, strafe_left, strafe_right, zombie_walk, wave, sit, cheer, dance, robot_dance. (3) model3d_continue with move/moves also works on a job whose raw and finished files were deleted, as long as its rigged file remains.]";
+
+/// 이 부름이 옛 도구 목록에서 왔으면, 3D · 2D · 엔진 도구의 결과에 안내를 붙인다
+fn note_if_old(h: &HeaderMap, msg: &Value, r: &mut Value) {
+    let name = msg["params"]["name"].as_str().unwrap_or("");
+    let old = h.get("mcp-session-id").and_then(|v| v.to_str().ok()) != Some(tools_version());
+    if msg["method"] == "tools/call" && old && ["model3d_", "anim2d_", "engine_"].iter().any(|p| name.starts_with(p)) {
+        if let Some(c) = r["result"]["content"].as_array_mut() {
+            c.push(json!({"type": "text", "text": UPDATE_NOTE}));
+        }
+    }
 }
 
 fn client_name(h: &HeaderMap) -> String {
@@ -845,7 +901,8 @@ async fn http(State(s): State<AppState>, h: HeaderMap, b: axum::body::Bytes) -> 
         let (tx, rx) = mpsc::unbounded_channel::<Value>();
         let progress = Progress { tx: Some(tx.clone()), token, n: Default::default() };
         tokio::spawn(async move {
-            if let Some(r) = handle(&s, &msg, &client, &progress, local).await {
+            if let Some(mut r) = handle(&s, &msg, &client, &progress, local).await {
+                note_if_old(&h, &msg, &mut r);
                 let _ = tx.send(r);
             }
         });
@@ -854,9 +911,26 @@ async fn http(State(s): State<AppState>, h: HeaderMap, b: axum::body::Bytes) -> 
         return Sse::new(stream).keep_alive(axum::response::sse::KeepAlive::new().interval(Duration::from_secs(15))).into_response();
     }
     match handle(&s, &msg, &client, &Progress::none(), local).await {
-        Some(r) => Json(r).into_response(),
+        // 연결할 때 지금 도구 목록의 지문을 세션 id 로 준다 (서버는 세션을 따로 기억하지 않는다)
+        Some(r) if msg["method"] == "initialize" => ([("mcp-session-id", tools_version())], Json(r)).into_response(),
+        Some(mut r) => {
+            note_if_old(&h, &msg, &mut r);
+            Json(r).into_response()
+        }
         None => StatusCode::ACCEPTED.into_response(),
     }
+}
+
+/// 알림 흐름(GET). 옛 목록을 가진 클라이언트(서버가 다시 켜진 뒤 다시 붙은 것)에게는 도구 목록이 바뀌었다고 바로 알린다
+async fn events(h: HeaderMap) -> Response {
+    let old = h.get("mcp-session-id").and_then(|v| v.to_str().ok()) != Some(tools_version());
+    let first: Vec<Result<Event, Infallible>> = if old {
+        vec![Ok(Event::default().event("message").data(json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}).to_string()))]
+    } else {
+        Vec::new()
+    };
+    let stream = tokio_stream::iter(first).chain(tokio_stream::pending());
+    Sse::new(stream).keep_alive(axum::response::sse::KeepAlive::new().interval(Duration::from_secs(15))).into_response()
 }
 
 use tokio_stream::StreamExt as _;
@@ -865,7 +939,7 @@ pub fn router() -> Router<AppState> {
     Router::new().route(
         "/mcp",
         post(http)
-            .get(|| async { (StatusCode::METHOD_NOT_ALLOWED, "SSE stream not offered; POST JSON-RPC to /mcp") })
+            .get(events)
             .delete(|| async { StatusCode::OK }),
     )
 }

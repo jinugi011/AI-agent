@@ -1,12 +1,12 @@
 import { useCallback, useEffect, useState } from 'react';
 
-const STATUS = { preparing: '준비 중', running: '진행 중', done: '완료', error: '실패', cancelled: '취소됨' };
-const LOOK = { done: 'passed', error: 'failed', running: 'running', preparing: 'queued' };
+const STATUS = { queued: '대기 중', preparing: '준비 중', running: '진행 중', done: '완료', error: '실패', cancelled: '취소됨' };
+const LOOK = { done: 'passed', error: 'failed', running: 'running', preparing: 'queued', queued: 'queued' };
 // 컷신은 초: 5초가 넘으면 5초씩 이어 만든다 (최대 30초)
 const LENGTH = { cutscene: [[2, '2초'], [3.4, '3.4초'], [5, '5초'], [10, '10초 (5초 × 2)'], [15, '15초 (5초 × 3)'], [20, '20초 (5초 × 4)'], [30, '30초 (5초 × 6)']], sprite: [[17, '0.7초'], [33, '1.4초'], [49, '2초'], [81, '3.4초']] };
 // 이 맥(M3 Max)에서 잰 대략의 시간 (분): 길이 · 화면에 따라
 const GUESS = { cutscene: { 2: 6, 3.4: 12, 5: 22, 10: 45, 15: 68, 20: 90, 30: 135 }, sprite: { 17: 2, 33: 3, 49: 4, 81: 11 } };
-const active = (j) => ['preparing', 'running'].includes(j.status);
+const active = (j) => ['queued', 'preparing', 'running'].includes(j.status);
 const time = (s) => (s >= 60 ? `${Math.floor(s / 60)}분 ${Math.round(s % 60)}초` : `${Math.round(s)}초`);
 const who = (s) => (s?.startsWith('mcp:') ? ` · ${/claude/i.test(s) ? 'Claude' : '외부 AI'} 가 시작` : s === 'ide' ? ' · 플러그인에서 시작' : '');
 const post = (body) => ({ method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
@@ -121,7 +121,7 @@ export default function Anim2D({ apiBase }) {
               <label className="field"><span>칸 크기</span><select value={form.cell} onChange={set('cell', true)}>{[128, 256, 384, 512].map((n) => <option key={n} value={n}>{n}px</option>)}</select></label>
               <label className="field"><span>픽셀아트</span><select value={form.pixel} onChange={set('pixel', true)}>{[[0, '끔'], [32, '32px'], [48, '48px'], [64, '64px'], [96, '96px'], [128, '128px']].map(([n, l]) => <option key={n} value={n}>{l}</option>)}</select></label>
             </div>)}
-          <button type="submit" disabled={busy || working || !list?.installed}>{working ? '다른 2D 작업이 진행 중입니다' : busy ? '보내는 중…' : `만들기${guess ? ` (약 ${guess}분)` : ''}`}</button>
+          <button type="submit" disabled={busy || !list?.installed}>{busy ? '보내는 중…' : `${working ? '대기열에 넣기' : '만들기'}${guess ? ` (약 ${guess}분)` : ''}`}</button>
         </form>
       </section>
 
@@ -134,7 +134,7 @@ export default function Anim2D({ apiBase }) {
                 <span className={`aw-status ${LOOK[j.status] ?? ''}`}>{STATUS[j.status]}</span>
               </li>))}
           </ul>)}
-        {job ? <Result key={job.id} job={job} apiBase={apiBase} busy={busy || working}
+        {job ? <Result key={job.id} job={job} apiBase={apiBase} busy={busy}
             onCancel={() => act(() => call(`/api/anim2d/jobs/${job.id}/cancel`, { method: 'POST' }))}
             onDelete={() => { if (window.confirm(`'${job.title}' 을(를) 지울까요? 영상과 그림 파일도 함께 지웁니다.`)) act(async () => { await call(`/api/anim2d/jobs/${job.id}/delete`, { method: 'POST' }); setPicked(''); }); }}
             onSheet={(body) => act(() => call(`/api/anim2d/jobs/${job.id}/sheet`, post(body)))}
@@ -176,7 +176,7 @@ function Result({ job, apiBase, busy, onCancel, onDelete, onSheet, onContinue })
           </>)}
       </div>
       {!cut && job.made?.count > 0 && <p className="tm-help">프레임 PNG {job.made.count}장: {job.folder}/frames</p>}
-      {active(job) && <div className="m3-bar"><button type="button" className="secondary aw-small" onClick={onCancel}>멈추기</button></div>}
+      {active(job) && <div className="m3-bar"><button type="button" className="secondary aw-small" onClick={onCancel}>{job.status === 'queued' ? '대기 취소' : '멈추기'}</button></div>}
       {!active(job) && cut && job.status === 'done' && (
         <div className="aw-form a2-more">
           <strong>마지막 장면에서 이어 만들기</strong>

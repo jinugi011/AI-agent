@@ -19,6 +19,9 @@ test('/3d 명령 읽기', () => {
 test('진행 표시와 파일 이름', () => {
   const j: Job3D = { id: 'x', title: '기수', steps: ['model', 'finished', 'rigged'], status: 'running', message: '', error: '', current: 'finished', downloads: { model: '/m' }, elapsed: 75 };
   assert.match(describe3d(j), /만드는 중 · 1분 15초\n✓ 3D·텍스처 → ▶ 정리 → 리깅/);
+  const wait = { ...j, status: 'queued' as const, current: null, downloads: {}, message: '대기 2번째 — 앞 작업이 끝나면 시작합니다', queue: 2 };
+  assert.match(describe3d(wait), /대기 중 · 1분 15초\n대기 2번째/);
+  assert.deepEqual(more3d(wait), []);
   assert.equal(lastStep({ ...j, downloads: { model: 'a', rigged: 'b' } }), 'rigged');
   assert.deepEqual(more3d(j), []);
   assert.deepEqual(more3d({ ...j, status: 'done', downloads: { model: 'a', rigged: 'b' } }).map((x) => x[1]), ['animated']);

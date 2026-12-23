@@ -12,7 +12,7 @@ object Model3D {
         "저장" to "save", "save" to "save", "그림" to "pick", "파일" to "pick", "pick" to "pick", "복사" to "copy", "copy" to "copy")
     private val UP_TO = mapOf("모델만" to "model", "정리" to "finished", "리깅" to "rigged", "동작" to "animated")
     private val STEP = mapOf("picture" to "그림", "model" to "3D·텍스처", "finished" to "정리", "rigged" to "리깅", "animated" to "동작", "copied" to "리깅·동작 복사")
-    private val STATUS = mapOf("preparing" to "준비 중", "running" to "만드는 중", "done" to "완료", "error" to "실패", "cancelled" to "취소됨")
+    private val STATUS = mapOf("queued" to "대기 중", "preparing" to "준비 중", "running" to "만드는 중", "done" to "완료", "error" to "실패", "cancelled" to "취소됨")
 
     const val HELP = """**3D 모델 만들기** (Qwen4 가 꺼집니다. 다시 코딩하려면 `/model start`)
 - 그림을 첨부하고 `/3d 이름` · 또는 `/3d 그림` 으로 파일 고르기
@@ -45,7 +45,7 @@ object Model3D {
     fun title(j: JsonObject) = j.text("title")
     fun status(j: JsonObject) = j.text("status")
     fun step(j: JsonObject) = j.text("current")
-    fun active(j: JsonObject) = status(j) == "preparing" || status(j) == "running"
+    fun active(j: JsonObject) = status(j) in setOf("queued", "preparing", "running")
 
     val MOVES = listOf("idle" to "대기", "walk" to "걷기", "run" to "달리기", "jump" to "점프", "punch" to "주먹", "kick" to "발차기", "dance" to "춤",
         "wave" to "손 흔들기", "sit" to "앉기", "sneak" to "살금살금", "cheer" to "환호", "roll" to "구르기", "death" to "쓰러짐")
@@ -109,7 +109,8 @@ object Model3D {
         }
         val tail = if (status(j) == "done") "\n`/3d 저장` 프로젝트에 넣기 · `/3d 뷰어` 브라우저로 보기" else j.text("error").let { if (it.isEmpty()) "" else "\n$it" }
         val note = j.text("note").let { if (it.isEmpty()) "" else "\n$it" }
-        return "🧊 3D **${title(j)}** ${STATUS[status(j)] ?: status(j)} · ${sec / 60}분 ${sec % 60}초\n$road$note$tail"
+        val wait = if (status(j) == "queued") j.text("message").let { if (it.isEmpty()) "" else "\n$it" } else ""
+        return "🧊 3D **${title(j)}** ${STATUS[status(j)] ?: status(j)} · ${sec / 60}분 ${sec % 60}초$wait\n$road$note$tail"
     }
 
     /** 파일 이름으로 쓸 수 있게 */
