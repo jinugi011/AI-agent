@@ -2,7 +2,7 @@
 import { ApprovalKind } from './agentWorkflow';
 import * as path from 'path';
 import * as vscode from 'vscode';
-import { active2d, CAMERAS_2D, Cmd2D, describe2d, files2d, HELP_2D, Job2D, LENGTH_2D, MOVES_2D, parse2d, SHAPES_2D, starter2d } from './anim2d';
+import { active2d, CAMERAS_2D, Cmd2D, describe2d, files2d, HELP_2D, Job2D, LENGTH_2D, MOVES_2D, parse2d, QUALITY_2D, SHAPES_2D, starter2d, STYLES_2D, USES_2D } from './anim2d';
 import { Asset3D, BONES, canCopy3d, copySources, COPY_MODE, DETAIL, TEXTURE, Cmd3D, active3d, describe3d, HELP_3D, Job3D, lastStep, more3d, MOVES, parse3d, safeName, starter3d } from './model3d';
 import { AgentEvent, AgentLog, AgentSession, Attachment, EditorContext } from './agent';
 import { backend, engine, isRemote, lastBackendError, serverUrl, getDefaultServer, refreshServerTimeouts, timeouts } from './clients';
@@ -920,6 +920,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       return;
     }
     const image = attachmentIds.map((id) => this.rawImages.get(id)).find(Boolean) ?? this.spareImage;
+    if (c.kind === 'illust') {
+      if (!c.text) return say('그릴 그림을 적으세요: `/2d 그림 캐릭터 극장판 a silver-haired swordswoman in a red cape`');
+      return this.make2d({ kind: 'illust', prompt: c.text, use: c.use ?? 'free', style: c.style ?? 'anime', count: 2 }, image);
+    }
     if (c.kind === 'sprite' && !image) return say('캐릭터 그림을 첨부하고 다시 보내세요 (예: 그림 첨부 + `/2d 걷기`).');
     return this.make2d(c.kind === 'cutscene' ? { kind: 'cutscene', prompt: c.text } : { kind: 'sprite', move: c.move || 'idle', prompt: c.text }, image);
   }
@@ -932,6 +936,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       const item = (id: string, label: string, description = '') => ({ id, label, description });
       const line = { id: '', label: '', kind: vscode.QuickPickItemKind.Separator };
       const picked = await vscode.window.showQuickPick([
+        item('illust', '$(paintcan) 일러스트 그리기', attached ? `다시 그릴 그림: ${attached.name}` : '캐릭터 · 배경 · 스토리 씬 · 카드 · 아이템 (Qwen-Image)'),
         item('cut', '$(device-camera-video) 컷신 만들기', attached ? `첫 장면: ${attached.name}` : '글로만, 또는 다음에서 그림 고르기'),
         item('sprite', '$(person) 캐릭터 동작 (스프라이트 시트)', attached ? attached.name : '캐릭터 그림을 고릅니다'),
         item('more', '$(debug-continue) 컷신 이어 만들기', '끝난 컷신의 마지막 장면에서'),
@@ -942,6 +947,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         item('engine', '$(server-process) 엔진 전환', 'Qwen4 · 3D · 2D 중 하나만 켜집니다'),
       ], { title: 'Yang Coding: 2D 애니메이션', placeHolder: '할 일을 고르세요 (만들면 Qwen4 · 3D 스튜디오는 꺼집니다)' });
       switch (picked?.id) {
+        case 'illust': return this.askIllust(attached);
         case 'cut': return this.askCut(attached);
         case 'sprite': return this.askSprite(attached);
         case 'more': return this.askMore2d();
@@ -991,6 +997,21 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     const prompt = await vscode.window.showInputBox({ title, prompt: '장면에서 일어나는 일 (영어로 쓰면 더 정확합니다 · 장면 바꿈 없이 한 번에)', placeHolder: 'The swordsman draws his glowing blue sword as red lanterns flicker', validateInput: (v) => (v.trim() ? undefined : '장면을 적으세요') });
     if (!prompt) return;
     await this.make2d({ kind: 'cutscene', shape: shape.id, camera: camera.id, seconds: len.n, prompt: prompt.trim() }, image);
+  }
+
+  private async askIllust(attached?: { name: string; data: string }) {
+    const title = '2D 일러스트';
+    const use = await vscode.window.showQuickPick(USES_2D.map(([id, label, description]) => ({ label, description, id })), { title, placeHolder: '게임 용도' });
+    if (!use) return;
+    const style = await vscode.window.showQuickPick(STYLES_2D.map(([id, label, description]) => ({ label, description, id })), { title, placeHolder: '그림체' });
+    if (!style) return;
+    const quality = await vscode.window.showQuickPick(QUALITY_2D.map(([id, label, description]) => ({ label, description, id })), { title, placeHolder: '품질' });
+    if (!quality) return;
+    const count = await vscode.window.showQuickPick([1, 2, 3, 4].map((n) => ({ label: `시안 ${n}장`, n })), { title, placeHolder: '몇 장 (씨앗만 다르게)' });
+    if (!count) return;
+    const prompt = await vscode.window.showInputBox({ title, prompt: '그림 설명 (영어로 자세히: 누가 · 옷 · 자세 · 표정 · 장소 · 빛 · 카메라 각도)', placeHolder: 'A young swordswoman with long silver hair, red hooded cape, glowing rune sword, windy cliff at sunset', validateInput: (v) => (v.trim() ? undefined : '그림을 적으세요') });
+    if (!prompt) return;
+    await this.make2d({ kind: 'illust', use: use.id, style: style.id, quality: quality.id, count: count.n, prompt: prompt.trim() }, attached);
   }
 
   private async askSprite(attached?: { name: string; data: string }) {
@@ -1063,11 +1084,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     const root = vscode.workspace.workspaceFolders?.[0]?.uri;
     if (!root) return this.post({ type: 'notice', level: 'warn', text: '폴더를 먼저 여세요.' });
     if (j.status !== 'done') return this.post({ type: 'notice', level: 'warn', text: '아직 끝나지 않았습니다.' });
-    const dir = path.resolve(root.fsPath, folder || 'assets/animations');
+    const dir = path.resolve(root.fsPath, folder || (j.kind === 'illust' ? 'assets/art' : 'assets/animations'));
     if (dir !== root.fsPath && !dir.startsWith(root.fsPath + path.sep)) return this.post({ type: 'notice', level: 'warn', text: '프로젝트 안의 폴더만 쓸 수 있습니다.' });
     const exists = (p: string) => vscode.workspace.fs.stat(vscode.Uri.file(p)).then(() => true, () => false);
     let base = safeName(j.title);
-    for (let n = 2; await exists(path.join(dir, j.kind === 'cutscene' ? `${base}.mp4` : base)); n++) base = `${safeName(j.title)}_${n}`; // 있는 것은 덮어쓰지 않는다
+    const first = (b: string) => (j.kind === 'cutscene' ? `${b}.mp4` : j.kind === 'illust' ? `${b}_1.png` : b);
+    for (let n = 2; await exists(path.join(dir, first(base))); n++) base = `${safeName(j.title)}_${n}`; // 있는 것은 덮어쓰지 않는다
     const list = files2d(j, base);
     if (!list.length) return this.post({ type: 'notice', level: 'warn', text: '저장할 파일이 없습니다.' });
     let bytes = 0;
@@ -1078,7 +1100,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       await vscode.workspace.fs.writeFile(target, data);
       bytes += data.length;
     }
-    const shown = vscode.workspace.asRelativePath(vscode.Uri.file(path.join(dir, j.kind === 'cutscene' ? `${base}.mp4` : base)));
+    const shown = vscode.workspace.asRelativePath(vscode.Uri.file(path.join(dir, first(base))));
     this.post({ type: 'notice', level: 'info', text: `저장했습니다: \`${shown}\` (파일 ${list.length}개 · ${(bytes / 1048576).toFixed(1)}MB)` });
   }
 

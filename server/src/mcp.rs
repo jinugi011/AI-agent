@@ -181,7 +181,7 @@ fn tools() -> Value {
             "name": "anim2d_create",
             "description": "Make a 2D video on this Mac with Wan 2.2 TI2V-5B (MLX, 8-bit). kind=cutscene (game cutscene): a scene video with background and camera motion from a picture (first frame) or from a description alone, mp4 + poster.png; continue a finished cutscene from its last frame with from_job (also writes full.mp4 joining the parts). 5 s wide (121 frames, 832x480) takes about 20-25 minutes, 2 s about 6-8; up to 30 s with seconds (made in 5 s parts and joined). kind=sprite (default): a character animation from ONE picture: background removed from every frame, packed into sheet.png + sheet.json (+ frames/*.png, preview.gif, clip.mp4); about 4-5 minutes. Returns a job id, poll anim2d_status. Switches to 2D mode: the local coding model and the 3D studio are turned off (only one of Qwen4 / 3D / 2D runs at a time, for memory); while a 3D job (or another 2D job) runs, this one waits in the shared queue (status queued) and starts by itself when its turn comes. Use the picture the user gives the same way as model3d_create (image_path on this Mac, otherwise upload to /api/model3d/images and pass image_id).",
             "inputSchema": {"type": "object", "properties": {
-                "kind": {"type": "string", "enum": ["sprite", "cutscene"], "default": "sprite"},
+                "kind": {"type": "string", "enum": ["sprite", "cutscene", "illust"], "default": "sprite", "description": "illust = a still picture from a description; prefer image2d_create, which lists its options"},
                 "shape": {"type": "string", "enum": ["wide", "tall", "square", "small"], "default": "wide", "description": "cutscene: wide 832x480 (16:9), tall 480x832 (phone portrait), square 608x608, small 640x352 (about twice as fast). A continued cutscene keeps the shape of the first part"},
                 "camera": {"type": "string", "enum": ["static", "push_in", "pull_out", "pan_left", "pan_right", "orbit", "handheld"], "default": "static", "description": "cutscene camera"},
                 "from_job": {"type": "string", "description": "cutscene: id of a finished cutscene to continue from its last frame (leave out the picture)"},
@@ -204,6 +204,29 @@ fn tools() -> Value {
                 "colors": {"type": "integer", "minimum": 4, "maximum": 256, "default": 24, "description": "Palette size for pixel"},
                 "fps": {"type": "number", "default": 12, "description": "Playback speed written to sheet.json and preview.gif"}
             }}
+        },
+        {
+            "name": "image2d_create",
+            "description": "Draw high-quality 2D game art on this Mac from an English description with Qwen-Image-2512 (MLX 4-bit, Apache-2.0: the pictures may be used in commercial games). Strong at anime, manga and webtoon styles, crowded scenes with many characters, dramatic perspective and long detailed prompts. use picks the game purpose (character standing art and item icons also get a transparent cutout_N.png), style the art style. Makes 1-4 takes (count) with different seeds in one run: image_N.png. Measured time per picture at about 1.6 megapixels (1104x1472): draft about 3 minutes (already detailed: use it for most work), high about 15, best about 30; count multiplies it, and long jobs hold the shared queue, so prefer draft, then redo only the chosen take at high by giving its image_N.png as image_path with strength 0.3-0.4 (keeps the composition; the same seed alone gives a different picture at another quality). Give a picture (image_path / image_id) to redraw it (strength 0.1-1.0, higher = more change). Waits in the shared 3D/2D queue like anim2d_create (only one of Qwen4 / 3D / 2D runs at a time). Returns a job id; poll anim2d_status, which shows the first picture when done. Write the description like a detailed art brief: who, what they wear, pose, expression, setting, light, camera angle. Do not ask for existing copyrighted characters; describe original ones.",
+            "inputSchema": {"type": "object", "properties": {
+                "description": {"type": "string", "description": "In English, up to 2000 characters: the picture in detail"},
+                "use": {"type": "string", "enum": ["free", "character", "portrait", "card", "background", "scene", "item"], "default": "free", "description": "free = as described; character = full-body standing art on white + transparent cutout; portrait = bust-up for dialogue boxes + cutout; card = card-game key art; background = environment without people; scene = story event CG; item = one item icon + cutout"},
+                "style": {"type": "string", "enum": ["anime", "anime_film", "manga", "webtoon", "painterly", "pixel", "none"], "default": "anime", "description": "anime = game key visual cel shading; anime_film = theatrical anime film still (detailed eyes, glowing hair strands, bokeh); manga = black-and-white ink with screentones; webtoon = full-color webtoon; painterly = painted fantasy illustration; pixel = pixel-art look; none = only your description"},
+                "quality": {"type": "string", "enum": ["draft", "high", "best"], "default": "draft", "description": "draft = 8 distilled steps, about 3 min a picture; high = 20 steps, about 15 min; best = 40 steps, about 30 min"},
+                "shape": {"type": "string", "enum": ["square", "wide", "tall", "landscape", "portrait"], "description": "square 1328x1328, wide 1664x928 (16:9), tall 928x1664 (9:16), landscape 1472x1104 (4:3), portrait 1104x1472 (3:4). Default by use: character/card portrait, background/scene wide, others square"},
+                "width": {"type": "integer", "minimum": 512, "maximum": 2048, "description": "Exact size instead of shape (with height; multiples of 16)"},
+                "height": {"type": "integer", "minimum": 512, "maximum": 2048},
+                "count": {"type": "integer", "minimum": 1, "maximum": 4, "default": 1, "description": "Takes with different seeds"},
+                "avoid": {"type": "string", "description": "Things to keep out of the picture (negative prompt), in English"},
+                "cutout": {"type": "boolean", "description": "Also write transparent cutout_N.png. Default: true for character, portrait and item"},
+                "seed": {"type": "integer", "description": "Same seed + settings = same picture"},
+                "steps": {"type": "integer", "minimum": 4, "maximum": 80, "description": "Override the quality's step count"},
+                "image_path": {"type": "string", "description": "A picture on the server Mac to redraw (sketch, rough, older art)"},
+                "image_id": {"type": "string", "description": "Id returned by POST /api/model3d/images"},
+                "image_base64": {"type": "string"},
+                "strength": {"type": "number", "minimum": 0.1, "maximum": 1.0, "default": 0.6, "description": "With a picture: how much to change it"},
+                "name": {"type": "string"}
+            }, "required": ["description"]}
         },
         {
             "name": "engine_status",
@@ -657,9 +680,14 @@ async fn anim2d_create(s: &AppState, a: &Value, client: &str, local: bool) -> Re
     }
     let j = s.anim.submit(req)?;
     let wait = match j["queue"].as_u64() {
-        Some(n) if j["status"] == "queued" => format!(" It is number {n} in the queue and starts by itself when the jobs before it finish."),
+        Some(n) if j["status"] == "queued" && n > 1 => format!(" It is number {n} in the queue ({} job(s) before it) and starts by itself when they finish.", n - 1),
+        Some(_) if j["status"] == "queued" => " It is first in line and starts as soon as the engine is free.".to_string(),
         _ => String::new(),
     };
+    if j["kind"] == "illust" {
+        let st = &j["settings"];
+        return Ok(format!("Started illustration {} ({} take(s), {}x{}, {} quality).{wait}\nPoll anim2d_status with this job_id. The user also sees it on the web page ('2D 애니메이션' -> 일러스트).", j["id"].as_str().unwrap_or(""), st["count"], st["width"], st["height"], st["quality"].as_str().unwrap_or("")));
+    }
     Ok(format!("Started 2D {} {} ({} frames, {}x{}).{wait}\nPoll anim2d_status with this job_id. The user also sees it on the web page ('2D 애니메이션').", j["kind"].as_str().unwrap_or(""), j["id"].as_str().unwrap_or(""), j["settings"]["frames"], j["settings"]["width"], j["settings"]["height"]))
 }
 
@@ -697,7 +725,8 @@ fn copy_allowed(from: &str, local: bool) -> Result<(), String> {
 fn started(r: Result<Value, String>) -> Result<String, String> {
     let j = r?;
     let wait = match j["queue"].as_u64() {
-        Some(n) if j["status"] == "queued" => format!(" It is number {n} in the queue and starts by itself when the jobs before it finish."),
+        Some(n) if j["status"] == "queued" && n > 1 => format!(" It is number {n} in the queue ({} job(s) before it) and starts by itself when they finish.", n - 1),
+        Some(_) if j["status"] == "queued" => " It is first in line and starts as soon as the engine is free.".to_string(),
         _ => String::new(),
     };
     Ok(format!("Started 3D job {} (steps: {}).{wait}\nPoll model3d_status with this job_id. The user sees the progress in the IDE chat and on the web page.", j["id"].as_str().unwrap_or(""), j["steps"]))
@@ -781,6 +810,11 @@ async fn call_tool(s: &AppState, name: &str, a: &Value, client: &str, progress: 
         "model3d_list" => Ok(serde_json::to_string_pretty(&s.studio.jobs_public().into_iter().take(20).collect::<Vec<_>>()).unwrap_or_default()),
         "model3d_cancel" => s.studio.cancel(&arg_str(a, "job_id")).await.map(|_| "Cancelling. Files finished so far are kept.".to_string()),
         "anim2d_create" => anim2d_create(s, a, client, local).await,
+        "image2d_create" => {
+            let mut a = a.clone();
+            a["kind"] = json!("illust");
+            anim2d_create(s, &a, client, local).await
+        }
         "engine_status" => Ok(engine_summary(&crate::studio::mode_status(s).await)),
         "engine_switch" => match arg_str(a, "mode").as_str() {
             m @ ("3d" | "2d" | "off") => {
@@ -832,7 +866,7 @@ pub async fn handle(s: &AppState, msg: &Value, client: &str, progress: &Progress
                 "protocolVersion": v,
                 "capabilities": {"tools": {"listChanged": true}},
                 "serverInfo": {"name": "yang-coding", "title": "Yang Coding (local Qwen coding model)", "version": env!("CARGO_PKG_VERSION")},
-                "instructions": "Local coding sub-agent on the user's Mac. Use search_code to find code, code_task to get a patch from the local model (you apply it), ide_task to let the IDE agent edit and verify files. model3d_create turns a picture from the chat (or a description) into a textured, rigged 3D model (the coding model is off while it runs); model3d_list shows every 3D job including the user's own, and model3d_continue adds rigging or an animation to one of them, or copies the rig and animations of an existing FBX/GLB asset onto it (copy_from). anim2d_create makes game cutscene videos and 2D sprite-sheet animations (only one of Qwen4 / 3D / 2D runs at a time; engine_status shows which). 3D and 2D jobs can be submitted back to back: they wait in one queue and run in order. Write tasks in English."
+                "instructions": "Local coding sub-agent on the user's Mac. Use search_code to find code, code_task to get a patch from the local model (you apply it), ide_task to let the IDE agent edit and verify files. model3d_create turns a picture from the chat (or a description) into a textured, rigged 3D model (the coding model is off while it runs); model3d_list shows every 3D job including the user's own, and model3d_continue adds rigging or an animation to one of them, or copies the rig and animations of an existing FBX/GLB asset onto it (copy_from). anim2d_create makes game cutscene videos and 2D sprite-sheet animations, image2d_create draws high-quality 2D game art (anime, manga, webtoon: characters, backgrounds, story scenes, cards, icons) (only one of Qwen4 / 3D / 2D runs at a time; engine_status shows which). 3D and 2D jobs can be submitted back to back: they wait in one queue and run in order. Write tasks in English."
             }))
         }
         "ping" => ok(&id, json!({})),
@@ -860,13 +894,13 @@ fn tools_version() -> &'static str {
 }
 
 /// 옛 도구 목록을 가진 에이전트에게 결과 끝에 붙이는 안내 (다시 연결하기 전에도 새 기능을 쓰게)
-const UPDATE_NOTE: &str = "[yang server was updated after you connected, so your tool list is older than the server. Ask the user to reconnect the 'yang' MCP server (/mcp -> reconnect) to see the new tool model3d_moves and the new parameter descriptions. You can already use the following now: (1) Jobs are no longer refused while another runs: model3d_create, model3d_continue and anim2d_create put them in one shared queue (status queued, queue = place in line) and they run in the order they came in, so submit several back to back instead of waiting. (2) model3d_create and model3d_continue accept these extra arguments: target = mobile | pc | hero | toon (game budget used when faces/texture_size/detail are not given: mobile = character 10k / prop 4k triangles, 1024 texture; pc = 25k / 12k, 2048; hero = 50k calmer surface, 4096; toon = for toon/cel shading: calmer surface for clean light bands, character 40k / prop 20k, 4096 texture to keep painted detail); moves = a list of moves or a set (basic, combat, npc, all), mixed freely, for several animations in ONE GLB as separately named clips; in_place = true to play every move on the spot (game controllers); speed = 0.5-2.0; arms_away = 0-25 degrees. Moves: idle, idle_restless, walk, walk_woman, run, sprint, jump, fight_stance, punch, punch_b, one_two, punch_combo, kick, hit_react, death, death_2, roll, sneak, crouch_sneak, strafe_left, strafe_right, zombie_walk, wave, sit, cheer, dance, robot_dance. (3) model3d_continue with move/moves also works on a job whose raw and finished files were deleted, as long as its rigged file remains.]";
+const UPDATE_NOTE: &str = "[yang server was updated after you connected, so your tool list is older than the server. Ask the user to reconnect the 'yang' MCP server (/mcp -> reconnect) to see the new tools image2d_create and model3d_moves and the new parameter descriptions. You can already use the following now: (0) 2D game art from a description (Qwen-Image-2512): anim2d_create with kind=illust, description, use = free | character | portrait | card | background | scene | item, style = anime | anime_film | manga | webtoon | painterly | pixel | none, quality = draft | high | best, shape = square | wide | tall | landscape | portrait, count = 1-4. (1) Jobs are no longer refused while another runs: model3d_create, model3d_continue and anim2d_create put them in one shared queue (status queued, queue = place in line) and they run in the order they came in, so submit several back to back instead of waiting. (2) model3d_create and model3d_continue accept these extra arguments: target = mobile | pc | hero | toon (game budget used when faces/texture_size/detail are not given: mobile = character 10k / prop 4k triangles, 1024 texture; pc = 25k / 12k, 2048; hero = 50k calmer surface, 4096; toon = for toon/cel shading: calmer surface for clean light bands, character 40k / prop 20k, 4096 texture to keep painted detail); moves = a list of moves or a set (basic, combat, npc, all), mixed freely, for several animations in ONE GLB as separately named clips; in_place = true to play every move on the spot (game controllers); speed = 0.5-2.0; arms_away = 0-25 degrees. Moves: idle, idle_restless, walk, walk_woman, run, sprint, jump, fight_stance, punch, punch_b, one_two, punch_combo, kick, hit_react, death, death_2, roll, sneak, crouch_sneak, strafe_left, strafe_right, zombie_walk, wave, sit, cheer, dance, robot_dance. (3) model3d_continue with move/moves also works on a job whose raw and finished files were deleted, as long as its rigged file remains.]";
 
 /// 이 부름이 옛 도구 목록에서 왔으면, 3D · 2D · 엔진 도구의 결과에 안내를 붙인다
 fn note_if_old(h: &HeaderMap, msg: &Value, r: &mut Value) {
     let name = msg["params"]["name"].as_str().unwrap_or("");
     let old = h.get("mcp-session-id").and_then(|v| v.to_str().ok()) != Some(tools_version());
-    if msg["method"] == "tools/call" && old && ["model3d_", "anim2d_", "engine_"].iter().any(|p| name.starts_with(p)) {
+    if msg["method"] == "tools/call" && old && ["model3d_", "anim2d_", "image2d_", "engine_"].iter().any(|p| name.starts_with(p)) {
         if let Some(c) = r["result"]["content"].as_array_mut() {
             c.push(json!({"type": "text", "text": UPDATE_NOTE}));
         }

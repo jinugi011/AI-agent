@@ -753,6 +753,10 @@ class ChatPanel(private val project: Project) : Disposable {
             return
         }
         val image = attachmentIds.firstNotNullOfOrNull { rawImages[it] } ?: spareImage
+        if (c.kind == "illust") {
+            if (c.text.isEmpty()) return notice("그릴 그림을 적으세요: `/2d 그림 캐릭터 극장판 a silver-haired swordswoman in a red cape`")
+            return make2d(mapOf("kind" to "illust", "prompt" to c.text, "use" to c.use.ifEmpty { "free" }, "style" to c.style.ifEmpty { "anime" }, "count" to 2), image)
+        }
         if (c.kind == "sprite" && image == null) return notice("캐릭터 그림을 첨부하고 다시 보내세요 (예: 그림 첨부 + `/2d 걷기`).")
         make2d(if (c.kind == "cutscene") mapOf("kind" to "cutscene", "prompt" to c.text) else mapOf("kind" to "sprite", "move" to c.move.ifEmpty { "idle" }, "prompt" to c.text), image)
     }
@@ -761,6 +765,8 @@ class ChatPanel(private val project: Project) : Disposable {
     fun menu2d(attachmentIds: List<String> = emptyList()) { pooled {
         val attached = attachmentIds.firstNotNullOfOrNull { rawImages[it] } ?: spareImage
         val items = buildList<Pair<String, () -> Unit>> {
+            add("일러스트 그리기 — 캐릭터 · 배경 · 스토리 씬 · 카드 · 아이템…" to { askIllust(null) })
+            if (attached != null) add("일러스트 — 첨부한 그림을 다시 그리기 (${attached.name})…" to { askIllust(attached) })
             add("컷신 만들기 — 글로만…" to { ask2d(false, null) })
             add("컷신 만들기 — 첫 장면 그림 고르기…" to { pickImage3d { ask2d(false, it) } })
             if (attached != null) add("컷신 만들기 — 첨부한 그림이 첫 장면 (${attached.name})…" to { ask2d(false, attached) })
@@ -786,6 +792,11 @@ class ChatPanel(private val project: Project) : Disposable {
     private fun ask2d(sprite: Boolean, image: RawImage?, after: com.google.gson.JsonObject? = null) = ApplicationManager.getApplication().invokeLater {
         val dlg = Make2DDialog(project, sprite, image?.name, after?.let(Anim2D::title))
         if (dlg.showAndGet()) { val body = dlg.body() + (after?.let { mapOf("from_job" to Anim2D.id(it)) } ?: emptyMap()); pooled { safe2d { make2d(body, image) } } }
+    }
+
+    private fun askIllust(image: RawImage?) = ApplicationManager.getApplication().invokeLater {
+        val dlg = IllustDialog(project, image?.name)
+        if (dlg.showAndGet()) { val body = dlg.body(); pooled { safe2d { make2d(body, image) } } }
     }
 
     private fun more2d() {
@@ -836,12 +847,12 @@ class ChatPanel(private val project: Project) : Disposable {
     private fun save2d(j: com.google.gson.JsonObject, folder: String) {
         val root = projectRoot(project)?.toAbsolutePath()?.normalize() ?: return notice("프로젝트를 먼저 여세요.")
         if (Anim2D.status(j) != "done") return notice("아직 끝나지 않았습니다.")
-        val dir = root.resolve(folder.ifEmpty { "assets/animations" }).normalize()
+        val dir = root.resolve(folder.ifEmpty { if (Anim2D.illust(j)) "assets/art" else "assets/animations" }).normalize()
         if (!dir.startsWith(root)) return notice("프로젝트 안의 폴더만 쓸 수 있습니다.")
         val name = Model3D.safeName(Anim2D.title(j))
         var base = name
         var n = 2
-        while (Files.exists(dir.resolve(if (Anim2D.cut(j)) "$base.mp4" else base))) base = "${name}_${n++}" // 있는 것은 덮어쓰지 않는다
+        while (Files.exists(dir.resolve(Anim2D.firstName(j, base)))) base = "${name}_${n++}" // 있는 것은 덮어쓰지 않는다
         val list = Anim2D.saveList(j, base)
         if (list.isEmpty()) return notice("저장할 파일이 없습니다.")
         var bytes = 0L
@@ -852,7 +863,7 @@ class ChatPanel(private val project: Project) : Disposable {
             Files.write(target, data)
             bytes += data.size
         }
-        val shown = dir.resolve(if (Anim2D.cut(j)) "$base.mp4" else base)
+        val shown = dir.resolve(Anim2D.firstName(j, base))
         com.intellij.openapi.vfs.LocalFileSystem.getInstance().refreshAndFindFileByNioFile(shown)
         notice("저장했습니다: `${root.relativize(shown)}` (파일 ${list.size}개 · ${"%.1f".format(bytes / 1048576.0)}MB)")
     }

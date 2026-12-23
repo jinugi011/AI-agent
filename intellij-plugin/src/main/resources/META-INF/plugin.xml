@@ -35,7 +35,7 @@
       <action id="LocalAgent.Model3D" class="com.localagent.Model3DAction"
               text="3D 모델 만들기" description="그림이나 글로 3D 모델 만들기 · 진행 상태 · 저장 · 뷰어 · Qwen4 켜기/끄기"/>
       <action id="LocalAgent.Anim2D" class="com.localagent.Anim2DAction"
-              text="2D 애니메이션 (컷신 · 스프라이트)" description="게임 컷신 영상 · 캐릭터 스프라이트 시트 만들기 · 진행 상태 · 저장"/>
+              text="2D (일러스트 · 컷신 · 스프라이트)" description="게임 일러스트 · 컷신 영상 · 캐릭터 스프라이트 시트 만들기 · 진행 상태 · 저장"/>
       <action id="LocalAgent.Engine" class="com.localagent.EngineAction"
               text="엔진 전환 (Qwen4 · 3D · 2D)" description="메모리 때문에 한 번에 하나만 켜집니다"/>
       <action id="LocalAgent.ConnectAgents" class="com.localagent.ConnectAgentsAction"

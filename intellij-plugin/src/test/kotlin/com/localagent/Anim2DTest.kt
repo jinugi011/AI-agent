@@ -14,6 +14,17 @@ class Anim2DTest {
         assertEquals(Anim2D.Cmd("more", text = "he walks away"), Anim2D.parse("이어서 he walks away"))
         assertEquals(Anim2D.Cmd("save", text = "assets/cut"), Anim2D.parse("저장 assets/cut"))
         assertEquals("make", Anim2D.parse("상태 of the city at night").action)
+        assertEquals(Anim2D.Cmd("make", "illust", "", "a girl with silver hair", "character", "anime_film"), Anim2D.parse("그림 캐릭터 극장판 a girl with silver hair"))
+        assertEquals(Anim2D.Cmd("make", "illust", "", "crowd of heroes", style = "manga"), Anim2D.parse("일러스트 만화 crowd of heroes"))
+    }
+
+    @Test fun `일러스트 설명과 저장할 파일`() {
+        val j = JsonParser.parseString("""{"id":"i","kind":"illust","title":"검사","status":"done","message":"완료","error":"","elapsed":300.0,
+            "settings":{"width":1104,"height":1472,"style":"anime_film","count":2},"made":{"images":[{"file":"image_1.png","seed":5},{"file":"image_2.png","seed":6}],"cutouts":["cutout_1.png"]},
+            "files":{"image_1.png":"/1.png","image_2.png":"/2.png","cutout_1.png":"/c1.png"}}""").asJsonObject
+        assertTrue(Anim2D.describe(j), Anim2D.describe(j).contains("극장판 애니 · 1104×1472 · 2장") && Anim2D.describe(j).contains("시안 2장 · 투명 PNG 1장"))
+        assertEquals(listOf("/1.png" to "a_1.png", "/c1.png" to "a_1_cutout.png", "/2.png" to "a_2.png"), Anim2D.saveList(j, "a"))
+        assertEquals("a_1.png", Anim2D.firstName(j, "a"))
     }
 
     @Test fun `설명과 저장할 파일`() {

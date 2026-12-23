@@ -1269,6 +1269,10 @@ button.m3-delete { color: #ff9d9d; border-color: rgba(255, 120, 120, 0.45); }
 
 /* 2D 애니메이션 */
 .a2-video { width: 100%; max-height: 520px; border-radius: 10px; background: #111; margin: 10px 0; }
+.a2-gallery { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 12px; margin: 10px 0; }
+.a2-gallery figure { margin: 0; }
+.a2-gallery img { display: block; width: 100%; border-radius: 10px; background: #111; }
+.a2-gallery img.a2-cut { background: repeating-conic-gradient(#3a3d44 0% 25%, #2a2d33 0% 50%) 0 0 / 20px 20px; }
 .a2-gif { display: block; max-width: 256px; border-radius: 10px; margin: 10px 0; image-rendering: pixelated; }
 .a2-sheet { display: block; max-width: 100%; border-radius: 8px; margin: 6px 0 10px; image-rendering: pixelated;
   background: repeating-conic-gradient(#2a2d33 0 25%, #353840 0 50%) 0 0 / 16px 16px; }

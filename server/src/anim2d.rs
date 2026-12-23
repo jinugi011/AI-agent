@@ -30,9 +30,11 @@ const MODEL: &str = "AbstractFramework/wan2.2-ti2v-5b-diffusers-8bit";
 const KEEP_JOBS: usize = 100;
 const MAKE_TIMEOUT: Duration = Duration::from_secs(3 * 3600);
 /// 받을 수 있는 결과 파일: 이름 → 종류
-const FILES: [(&str, &str); 7] = [
+const FILES: [(&str, &str); 15] = [
     ("picture.png", "image/png"), ("clip.mp4", "video/mp4"), ("full.mp4", "video/mp4"), ("poster.png", "image/png"),
     ("sheet.png", "image/png"), ("sheet.json", "application/json"), ("preview.gif", "image/gif"),
+    ("image_1.png", "image/png"), ("image_2.png", "image/png"), ("image_3.png", "image/png"), ("image_4.png", "image/png"),
+    ("cutout_1.png", "image/png"), ("cutout_2.png", "image/png"), ("cutout_3.png", "image/png"), ("cutout_4.png", "image/png"),
 ];
 
 /// 컷신 화면: [값, 표시, 가로, 세로]
@@ -71,6 +73,114 @@ pub const MOVES: [(&str, &str, &str, bool); 10] = [
 ];
 
 const NEGATIVE: &str = "camera movement, zoom, pan, camera shake, scene change, cut, background change, extra characters, duplicate body, text, watermark, blurry, distorted face, extra limbs";
+
+// ---- 일러스트 (kind=illust): 글 → 게임용 2D 그림 (Qwen-Image-2512, MLX 4bit) -----------------------
+/// 그림 모델. 여러 인물 · 복잡한 구도 · 긴 설명을 잘 따르고 Apache-2.0 (게임에 써도 된다)
+pub const IMAGE_MODEL: &str = "AbstractFramework/qwen-image-2512-4bit";
+/// 빠른 시안용 8단계 LoRA (quality=draft)
+const LIGHTNING: (&str, &str) = ("lightx2v/Qwen-Image-2512-Lightning", "Qwen-Image-2512-Lightning-8steps-V1.0-bf16.safetensors");
+pub const MAX_IMAGES: u32 = 4;
+
+/// 그림 화면: [값, 표시, 가로, 세로] (Qwen-Image 가 배운 크기)
+pub const PICTURE_SHAPES: [(&str, &str, u32, u32); 5] = [
+    ("square", "정사각 1:1 (1328×1328)", 1328, 1328),
+    ("wide", "가로 16:9 (1664×928)", 1664, 928),
+    ("tall", "세로 9:16 (928×1664)", 928, 1664),
+    ("landscape", "가로 4:3 (1472×1104)", 1472, 1104),
+    ("portrait", "세로 3:4 (1104×1472)", 1104, 1472),
+];
+
+/// 품질: [값, 표시, 단계, guidance, LoRA 쓰나]
+pub const QUALITIES: [(&str, &str, u32, f64, bool); 3] = [
+    ("draft", "빠름 (8단계 · 한 장 약 3분)", 8, 1.0, true),
+    ("high", "고품질 (20단계 · 한 장 약 15분)", 20, 4.0, false),
+    ("best", "최고 품질 (40단계 · 한 장 약 30분)", 40, 4.0, false),
+];
+
+/// 게임 용도: [값, 표시, 모델에 더할 말, 배경 지우기, 기본 화면]
+pub const USES: [(&str, &str, &str, bool, &str); 7] = [
+    ("free", "자유 (설명대로)", "", false, "square"),
+    ("character", "캐릭터 스탠딩 (배경 투명)", "full body shot of one character, standing art for a game, the entire figure from the top of the head to the shoes fully visible and centered, wide framing with empty margin above the head and below the feet, clear readable silhouette, plain pure white background, no background objects", true, "portrait"),
+    ("portrait", "대화창 얼굴 (바스트업)", "bust-up character portrait for game dialogue, head and shoulders, expressive face, looking at the viewer, plain pure white background", true, "square"),
+    ("card", "카드 일러스트", "trading card game key art of the character, dynamic pose, dramatic lighting, rich detailed background with depth, character as the clear focal point", false, "portrait"),
+    ("background", "게임 배경", "game background art, detailed environment, wide establishing shot, no people, no characters, depth and atmospheric perspective", false, "wide"),
+    ("scene", "스토리 씬 (CG)", "story event CG for a game, cinematic composition, characters acting in a detailed setting, emotional moment, storytelling", false, "wide"),
+    ("item", "아이템 · 아이콘", "single game item icon, one object centered, clean silhouette, plain pure white background, no text", true, "square"),
+];
+
+/// 그림체: [값, 표시, 모델에 더할 말, 피할 것]
+pub const STYLES: [(&str, &str, &str, &str); 7] = [
+    ("anime", "애니 일러스트", "Japanese anime style 2D illustration, official anime game character art, clean crisp lineart, polished anime cel shading with soft gradients, vibrant harmonious colors, beautiful detailed anime eyes, consistent anatomy, sharp focus", "realistic, photo, 3d render, semi-realistic, western comic style, thick painterly rendering"),
+    ("anime_film", "극장판 애니", "Japanese theatrical anime film still, studio-quality animation keyframe, extremely detailed eyes with light reflections and layered irises, fine individual hair strands with glowing highlights, soft cinematic lighting, gentle bloom, shallow depth of field with bokeh, delicate color grading, emotional atmosphere", "realistic, photo, 3d render, semi-realistic, western comic style, flat colors"),
+    ("manga", "흑백 만화", "black and white manga artwork, professional manga page quality, highly detailed ink lineart, screentone shading, dramatic perspective, dynamic composition, bold blacks and high contrast, speed lines, every character drawn with a distinct design", "color, colored, grey wash, blurry lines, 3d render"),
+    ("webtoon", "웹툰 (컬러)", "full color webtoon illustration, clean digital lineart, bright soft cel shading, polished korean webtoon art style, expressive characters", "realistic, photo, 3d render"),
+    ("painterly", "판타지 일러스트 (회화풍)", "painterly fantasy game illustration, rich brushwork, detailed lighting and materials, epic atmosphere, concept art quality", "photo, flat colors"),
+    ("pixel", "픽셀아트 느낌", "detailed 2D pixel art style, crisp pixels, limited palette, retro game art", "blurry, smooth gradients, 3d render, photo"),
+    ("none", "그림체 지정 안 함", "", ""),
+];
+
+const PICTURE_NEGATIVE: &str = "low quality, worst quality, blurry, jpeg artifacts, bad anatomy, deformed hands, extra fingers, missing fingers, extra limbs, fused bodies, distorted face, asymmetric eyes, watermark, signature, logo, cropped";
+
+fn new_id() -> String {
+    let mut hex = [0u8; 16];
+    let _ = getrandom::fill(&mut hex);
+    hex.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// 일러스트에 줄 말: 설명 + 용도 + 그림체. 피할 것도 함께
+pub fn compose_picture(text: &str, usage: &str, style: &str, avoid: &str) -> Result<(String, String), String> {
+    let u = USES.iter().find(|x| x.0 == if usage.is_empty() { "free" } else { usage }).ok_or_else(|| format!("use must be one of {}", USES.map(|x| x.0).join(", ")))?;
+    let st = STYLES.iter().find(|x| x.0 == if style.is_empty() { "anime" } else { style }).ok_or_else(|| format!("style must be one of {}", STYLES.map(|x| x.0).join(", ")))?;
+    let text = text.trim().trim_end_matches('.');
+    if text.is_empty() {
+        return Err("describe the picture".into());
+    }
+    let prompt = [text, u.2, st.2].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(". ") + ".";
+    let mut neg = PICTURE_NEGATIVE.to_string();
+    // 배경이 없어야 하는 용도는 글자도 넣지 않는다. 만화 · 씬은 말풍선 글자를 바랄 수 있어 막지 않는다
+    if u.3 || u.0 == "background" {
+        neg.push_str(", text, busy background");
+    }
+    for extra in [st.3, avoid.trim()] {
+        if !extra.is_empty() {
+            neg.push_str(", ");
+            neg.push_str(extra);
+        }
+    }
+    Ok((prompt, neg))
+}
+
+/// 일러스트 화면 크기: 이름(shape)이나 가로 · 세로(16의 배수, 512-2048)
+fn picture_size(shape: &str, usage: &str, w: Option<u32>, h: Option<u32>) -> Result<(u32, u32), String> {
+    if let (Some(w), Some(h)) = (w, h) {
+        let ok = |n: u32| (512..=2048).contains(&n) && n % 16 == 0;
+        if !ok(w) || !ok(h) || w as u64 * h as u64 > 2048 * 1536 {
+            return Err("width and height must be multiples of 16 between 512 and 2048 (at most 2048x1536 pixels in all)".into());
+        }
+        return Ok((w, h));
+    }
+    let def = USES.iter().find(|x| x.0 == usage).map_or("square", |x| x.4);
+    let s = PICTURE_SHAPES.iter().find(|x| x.0 == if shape.is_empty() { def } else { shape }).ok_or_else(|| format!("shape must be one of {}", PICTURE_SHAPES.map(|x| x.0).join(", ")))?;
+    Ok((s.2, s.3))
+}
+
+fn hub_dir() -> PathBuf {
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    std::env::var_os("HF_HOME").map(|h| PathBuf::from(h).join("hub")).unwrap_or_else(|| home.join(".cache/huggingface/hub"))
+}
+
+/// Hugging Face 캐시에 받아 둔 저장소의 스냅샷 폴더들
+fn snapshots(repo: &str) -> Vec<PathBuf> {
+    std::fs::read_dir(hub_dir().join(format!("models--{}", repo.replace('/', "--"))).join("snapshots")).ok().into_iter().flatten().flatten().map(|e| e.path()).collect()
+}
+
+fn lightning_path() -> Option<PathBuf> {
+    snapshots(LIGHTNING.0).into_iter().map(|p| p.join(LIGHTNING.1)).find(|p| p.is_file())
+}
+
+pub fn image_model_ready() -> bool {
+    snapshots(IMAGE_MODEL).iter().any(|p| p.join("transformer").is_dir())
+}
 
 #[derive(Deserialize, Default, Clone, Debug)]
 pub struct AnimReq {
@@ -115,6 +225,27 @@ pub struct AnimReq {
     pub sheet: SheetReq,
     #[serde(default)]
     pub source: String,
+    /// 일러스트: 게임 용도 (USES)
+    #[serde(default, rename = "use")]
+    pub usage: String,
+    /// 일러스트: 그림체 (STYLES)
+    #[serde(default)]
+    pub style: String,
+    /// 일러스트: draft | high | best
+    #[serde(default)]
+    pub quality: String,
+    /// 일러스트: 시안 몇 장 (1-4, 씨앗만 다르게)
+    pub count: Option<u32>,
+    /// 일러스트: 배경을 지운 PNG 도 (비우면 용도에 따라)
+    pub cutout: Option<bool>,
+    /// 일러스트: 그리지 말 것
+    #[serde(default)]
+    pub avoid: String,
+    /// 일러스트: 화면 크기를 직접 (shape 대신)
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    /// 일러스트: 그림을 주었을 때 얼마나 바꿀지 (0.1-1.0, 클수록 많이)
+    pub strength: Option<f64>,
 }
 
 /// 시트 설정. 영상을 다시 만들지 않고 바꿀 수 있다
@@ -159,7 +290,7 @@ impl SheetReq {
 #[derive(Clone)]
 struct Job {
     id: String,
-    kind: &'static str, // sprite | cutscene
+    kind: &'static str, // sprite | cutscene | illust
     title: String,
     source: String,
     motion: String,
@@ -207,7 +338,7 @@ impl Job {
         let text = |k: &str| v[k].as_str().unwrap_or("").to_string();
         Some(Job {
             id: v["id"].as_str().filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))?.to_string(),
-            kind: if v["kind"] == "cutscene" { "cutscene" } else { "sprite" },
+            kind: ["cutscene", "illust"].into_iter().find(|k| v["kind"] == *k).unwrap_or("sprite"),
             title: text("title"),
             source: text("source"),
             motion: text("move"),
@@ -395,7 +526,8 @@ impl Anim {
 
     /// 모드 전환 화면에 보일 상태
     pub fn status(&self) -> Value {
-        json!({"installed": self.installed(), "model": MODEL, "busy": self.busy(), "model_ready": self.model_ready()})
+        json!({"installed": self.installed(), "model": MODEL, "busy": self.busy(), "model_ready": self.model_ready(),
+               "image_model": IMAGE_MODEL, "image_ready": image_model_ready(), "draft_ready": lightning_path().is_some()})
     }
 
     /// 모델 파일을 받아 두었나 (Hugging Face 캐시)
@@ -413,7 +545,8 @@ impl Anim {
         let cut = match req.kind.as_str() {
             "" | "sprite" => false,
             "cutscene" => true,
-            _ => return Err("kind must be sprite or cutscene".into()),
+            "illust" => return self.submit_illust(req),
+            _ => return Err("kind must be sprite, cutscene or illust".into()),
         };
         let picture = match req.image_id.as_str() {
             "" => None,
@@ -482,9 +615,6 @@ impl Anim {
             return Err("steps must be 4-50".into());
         }
         let sheet = req.sheet.check()?;
-        if let Some(j) = self.studio.active_title() {
-            return Err(format!("a 3D job is running: '{j}'. Wait for it, then try again"));
-        }
         let mut seed = [0u8; 4];
         let _ = getrandom::fill(&mut seed);
         let seed = req.seed.unwrap_or(u32::from_le_bytes(seed) as u64 >> 1);
@@ -494,9 +624,7 @@ impl Anim {
             "" => MOVES.iter().find(|m| m.0 == req.motion).map_or("animation".to_string(), |m| m.1.split(' ').next().unwrap_or("").to_string()),
             n => take(n, 60),
         };
-        let mut hex = [0u8; 16];
-        let _ = getrandom::fill(&mut hex);
-        let id: String = hex.iter().map(|b| format!("{b:02x}")).collect();
+        let id = new_id();
         let job = Job {
             id: id.clone(), kind: if cut { "cutscene" } else { "sprite" }, title, source: take(&req.source, 60), motion: if cut { String::new() } else { req.motion.clone() }, looped,
             status: "queued", message: "대기 중".into(), error: String::new(), percent: None,
@@ -507,6 +635,66 @@ impl Anim {
             sheet: if cut { Value::Null } else { sheet }, made: Value::Null, started: now_secs(), ended: None, cancel: false,
             picture: picture.clone(), asked: now_secs(),
         };
+        Ok(self.push(job))
+    }
+
+    /// 일러스트: 글(과 그림) → 시안 1-4장
+    fn submit_illust(self: &Arc<Self>, req: AnimReq) -> Result<Value, String> {
+        if !image_model_ready() {
+            return Err(format!("the illustration model ({IMAGE_MODEL}) is not downloaded yet"));
+        }
+        if req.prompt.chars().count() > 2000 || req.avoid.chars().count() > 500 {
+            return Err("the description is too long (prompt at most 2000 characters, avoid at most 500)".into());
+        }
+        let picture = match req.image_id.as_str() {
+            "" => None,
+            i => Some(self.studio.upload_path(i).ok_or("unknown image_id (upload the picture again)")?),
+        };
+        let usage = if req.usage.is_empty() { "free" } else { req.usage.as_str() };
+        let (prompt, negative) = compose_picture(&req.prompt, usage, &req.style, &req.avoid)?;
+        let (width, height) = picture_size(&req.shape, usage, req.width, req.height)?;
+        let q = QUALITIES.iter().find(|x| x.0 == if req.quality.is_empty() { "draft" } else { req.quality.as_str() }).ok_or_else(|| format!("quality must be one of {}", QUALITIES.map(|x| x.0).join(", ")))?;
+        if q.4 && lightning_path().is_none() {
+            return Err("the fast draft add-on (Lightning LoRA) is not downloaded; use quality=high".into());
+        }
+        let steps = req.steps.unwrap_or(q.2);
+        if !(4..=80).contains(&steps) {
+            return Err("steps must be 4-80".into());
+        }
+        let count = req.count.unwrap_or(1);
+        if !(1..=MAX_IMAGES).contains(&count) {
+            return Err(format!("count must be 1-{MAX_IMAGES}"));
+        }
+        let strength = req.strength.unwrap_or(0.6);
+        if picture.is_some() && !(0.1..=1.0).contains(&strength) {
+            return Err("strength must be 0.1-1.0".into());
+        }
+        let cutout = req.cutout.unwrap_or_else(|| USES.iter().any(|u| u.0 == usage && u.3));
+        let mut seed = [0u8; 4];
+        let _ = getrandom::fill(&mut seed);
+        let seed = req.seed.unwrap_or((u32::from_le_bytes(seed) >> 8) as u64);
+        let title = match req.name.trim() {
+            "" => take(req.prompt.trim(), 30),
+            n => take(n, 60),
+        };
+        let id = new_id();
+        let job = Job {
+            id: id.clone(), kind: "illust", title, source: take(&req.source, 60), motion: String::new(), looped: false,
+            status: "queued", message: "대기 중".into(), error: String::new(), percent: None,
+            settings: json!({"prompt": prompt, "negative": negative, "description": take(req.prompt.trim(), 2000), "avoid": take(req.avoid.trim(), 500), "use": usage,
+                             "style": if req.style.is_empty() { "anime" } else { req.style.as_str() }, "quality": q.0,
+                             "width": width, "height": height, "steps": steps, "guidance": q.3, "lightning": q.4, "seed": seed, "count": count,
+                             "cutout": cutout, "from_picture": picture.is_some(), "strength": if picture.is_some() { json!(strength) } else { Value::Null }}),
+            sheet: Value::Null, made: Value::Null, started: now_secs(), ended: None, cancel: false,
+            picture: picture.clone(), asked: now_secs(),
+        };
+        Ok(self.push(job))
+    }
+
+    /// 새 작업을 목록과 줄에 넣고 돌린다
+    fn push(self: &Arc<Self>, job: Job) -> Value {
+        let id = job.id.clone();
+        let picture = job.picture.clone();
         {
             let mut g = self.jobs.lock().unwrap();
             if g.len() >= KEEP_JOBS {
@@ -521,7 +709,7 @@ impl Anim {
         let out = self.job(&id).unwrap_or(Value::Null);
         self.save_pending();
         self.start(id, picture);
-        Ok(out)
+        out
     }
 
     /// 줄에 선 2D 작업 하나를 돌린다
@@ -604,6 +792,18 @@ impl Anim {
         let s = &job.settings;
         let cut = job.kind == "cutscene";
         let prep = dir.join("picture.png");
+        if job.kind == "illust" {
+            if let Some(p) = picture {
+                std::fs::copy(p, &prep).map_err(|e| e.to_string())?;
+            }
+            self.edit(id, |j| j.message = "Qwen4 를 내리는 중".into());
+            self.studio.free_memory().await?;
+            if self.cancelled(id) {
+                return Err("cancelled".into());
+            }
+            self.edit(id, |j| j.status = "running");
+            return self.paint(id, &job, picture.map(|_| prep.as_path())).await;
+        }
         let video_of = |d: &Path| if d.join("full.mp4").is_file() { d.join("full.mp4") } else { d.join("clip.mp4") };
         let before = s["from_job"].as_str().filter(|f| !f.is_empty()).map(|f| video_of(&self.folder(f)));
         if let Some(prev) = &before {
@@ -678,13 +878,26 @@ impl Anim {
         cmd.args(["--prompt", prompt, "--negative-prompt", if cut { CUT_NEGATIVE } else { NEGATIVE }])
             .args(["--width", &num("width"), "--height", &num("height"), "--frames", &frames.to_string(), "--fps", "24", "--steps", &num("steps"), "--seed", &num("seed")])
             .args(["--guidance", "5", "--flow-shift", if cut { "5" } else { "3" }, speed(&one), "--json-events", "--no-progress", "--replace", "--output"])
-            .arg(out)
-            .current_dir(&self.dir)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        let mut child = cmd.spawn().map_err(|e| format!("영상 모델을 시작하지 못함: {e}"))?;
+            .arg(out);
+        let whole = |p: f64| ((i as f64 + p / 100.0) / n as f64 * 100.0).clamp(0.0, 100.0);
+        let on = |l: &str| match phase(l).as_deref() {
+            Some("denoise") => if let Some(p) = progress(l) {
+                self.edit(id, |j| (j.percent, j.message) = (Some(whole(p)), format!("{head}영상을 만드는 중 {}%", p.round())));
+            },
+            Some("decode" | "convert" | "generated" | "save") => self.edit(id, |j| (j.percent, j.message) = (Some(whole(100.0)), format!("{head}영상을 마무리하는 중"))),
+            _ => {}
+        };
+        self.mlx_run(id, cmd, on, &format!("{head}영상")).await?;
+        if !out.is_file() {
+            return Err(format!("{head}영상을 만들지 못했습니다 (파일이 없음)"));
+        }
+        Ok(())
+    }
+
+    /// mlx-gen 을 돌리며 --json-events 한 줄마다 on 을 부른다. 취소 · 시간 초과면 끈다
+    async fn mlx_run(&self, id: &str, mut cmd: Command, mut on: impl FnMut(&str), what: &str) -> Result<(), String> {
+        cmd.current_dir(&self.dir).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+        let mut child = cmd.spawn().map_err(|e| format!("{what} 모델을 시작하지 못함: {e}"))?;
         let mut lines = BufReader::new(child.stdout.take().ok_or("no output")?).lines();
         let err = child.stderr.take().map(|e| tokio::spawn(async move {
             let mut tail = Vec::new();
@@ -698,41 +911,104 @@ impl Anim {
             tail.join("\n")
         }));
         let started = std::time::Instant::now();
-        let whole = |p: f64| ((i as f64 + p / 100.0) / n as f64 * 100.0).clamp(0.0, 100.0);
-        let watch = async {
-            loop {
-                tokio::select! {
-                    line = lines.next_line() => match line {
-                        Ok(Some(l)) => match phase(&l).as_deref() {
-                            Some("denoise") => if let Some(p) = progress(&l) {
-                                self.edit(id, |j| (j.percent, j.message) = (Some(whole(p)), format!("{head}영상을 만드는 중 {}%", p.round())));
-                            },
-                            Some("decode" | "convert" | "generated" | "save") => self.edit(id, |j| (j.percent, j.message) = (Some(whole(100.0)), format!("{head}영상을 마무리하는 중"))),
-                            _ => {}
-                        },
-                        _ => break,
-                    },
-                    _ = tokio::time::sleep(Duration::from_millis(500)) => {
-                        if self.cancelled(id) || started.elapsed() > MAKE_TIMEOUT { return false; }
-                    }
+        let finished = loop {
+            tokio::select! {
+                line = lines.next_line() => match line {
+                    Ok(Some(l)) => on(&l),
+                    _ => break true,
+                },
+                _ = tokio::time::sleep(Duration::from_millis(500)) => {
+                    if self.cancelled(id) || started.elapsed() > MAKE_TIMEOUT { break false; }
                 }
             }
-            true
         };
-        let finished = watch.await;
         if !finished {
             let _ = child.kill().await;
-            return Err(if self.cancelled(id) { "cancelled".into() } else { "영상을 만드는 데 너무 오래 걸립니다".into() });
+            return Err(if self.cancelled(id) { "cancelled".into() } else { format!("{what}을 만드는 데 너무 오래 걸립니다") });
         }
         let status = child.wait().await.map_err(|e| e.to_string())?;
         let tail = match err {
             Some(h) => h.await.unwrap_or_default(),
             None => String::new(),
         };
-        if !status.success() || !out.is_file() {
+        if !status.success() {
             let why = tail.lines().rev().find(|l| l.contains("Error") || l.contains("error")).or(tail.lines().last()).unwrap_or("알 수 없는 오류");
-            return Err(format!("{head}영상을 만들지 못했습니다: {}", take(why, 300)));
+            return Err(format!("{what}을 만들지 못했습니다: {}", take(why, 300)));
         }
+        Ok(())
+    }
+
+    /// 일러스트: 모델을 한 번 올려 씨앗만 바꿔 count 장을 그리고, 바라면 배경을 지운다
+    async fn paint(&self, id: &str, job: &Job, source: Option<&Path>) -> Result<(), String> {
+        let s = &job.settings;
+        let dir = self.folder(id);
+        let count = s["count"].as_u64().unwrap_or(1).clamp(1, MAX_IMAGES as u64);
+        let seed = s["seed"].as_u64().unwrap_or(0);
+        let seeds: Vec<String> = (0..count).map(|k| (seed + k).to_string()).collect();
+        let num = |k: &str| s[k].as_u64().unwrap_or(0).to_string();
+        let mut cmd = Command::new(self.mlxgen());
+        cmd.args(["generate", "--model", IMAGE_MODEL]);
+        match source {
+            Some(p) => {
+                cmd.args(["--task", "image-to-image", "--i2i-mode", "latent", "--canvas-policy", "exact-resize", "--resize-mode", "crop", "--image-path"]).arg(p);
+                cmd.args(["--image-strength", &s["strength"].as_f64().unwrap_or(0.6).to_string()]);
+            }
+            None => {
+                cmd.args(["--task", "text-to-image"]);
+            }
+        }
+        cmd.args(["--prompt", s["prompt"].as_str().unwrap_or(""), "--negative-prompt", s["negative"].as_str().unwrap_or("")])
+            .args(["--width", &num("width"), "--height", &num("height"), "--steps", &num("steps"), "--guidance", &s["guidance"].as_f64().unwrap_or(4.0).to_string()])
+            .arg("--seed").args(&seeds)
+            .args(["--json-events", "--no-progress", "--replace", "--output"])
+            .arg(dir.join("raw_{seed}.png"));
+        if s["lightning"] == true {
+            let lora = lightning_path().ok_or("the Lightning LoRA is missing")?;
+            cmd.arg("--lora-paths").arg(lora).args(["--lora-scales", "1.0"]);
+        }
+        let mut k = 0usize;
+        let mut last = 0.0f64;
+        let n = count as f64;
+        self.edit(id, |j| j.message = "그림 모델을 읽는 중".into());
+        let on = |l: &str| match phase(l).as_deref() {
+            Some("denoise") => if let Some(p) = progress(l) {
+                // 다음 장으로 넘어가면 진행률이 다시 0 부터
+                if p + 1.0 < last {
+                    k += 1;
+                }
+                last = p;
+                let at = (k as f64).min(n - 1.0);
+                self.edit(id, |j| (j.percent, j.message) = (Some(((at + p / 100.0) / n * 100.0).clamp(0.0, 100.0)), format!("그리는 중 {}/{count}장 {}%", at as u64 + 1, p.round())));
+            },
+            Some("decode" | "save") => self.edit(id, |j| j.message = format!("{}/{count}장 마무리하는 중", (k as u64 + 1).min(count))),
+            _ => {}
+        };
+        self.mlx_run(id, cmd, on, "그림").await?;
+        // raw_<씨앗>.png → image_1.png …
+        let mut images = Vec::new();
+        for (i, sd) in seeds.iter().enumerate() {
+            let raw = dir.join(format!("raw_{sd}.png"));
+            let name = format!("image_{}.png", i + 1);
+            if raw.is_file() {
+                std::fs::rename(&raw, dir.join(&name)).map_err(|e| e.to_string())?;
+                images.push(json!({"file": name, "seed": sd.parse::<u64>().unwrap_or(0)}));
+            }
+        }
+        if images.is_empty() {
+            return Err("그림을 만들지 못했습니다 (파일이 없음)".into());
+        }
+        let mut made = json!({"images": images, "count": images.len(), "size": [s["width"], s["height"]]});
+        if s["cutout"] == true {
+            self.edit(id, |j| (j.percent, j.message) = (None, "배경을 지우는 중".into()));
+            let ins: Vec<String> = (1..=images.len()).map(|i| dir.join(format!("image_{i}.png")).to_string_lossy().into_owned()).collect();
+            let outs: Vec<String> = (1..=images.len()).map(|i| dir.join(format!("cutout_{i}.png")).to_string_lossy().into_owned()).collect();
+            match self.python(id, Py::Studio, &["cutout", &ins.join("|"), &outs.join("|"), "{}"]).await {
+                Ok(v) => made["cutouts"] = v["cutouts"].clone(),
+                Err(e) if e == "cancelled" => return Err(e),
+                Err(e) => made["cutout_error"] = json!(e),
+            }
+        }
+        self.edit(id, |j| j.made = made);
         Ok(())
     }
 
@@ -848,7 +1124,8 @@ impl Anim {
     /// 끝난 작업의 시트 그림 (MCP 로 보여 줄 만큼 작을 때만)
     pub fn sheet_bytes(&self, id: &str) -> Option<Vec<u8>> {
         let id = if id.is_empty() { self.jobs.lock().unwrap().last()?.id.clone() } else { id.to_string() };
-        let p = self.folder(&id).join("sheet.png");
+        let dir = self.folder(&id);
+        let p = ["sheet.png", "cutout_1.png", "image_1.png"].iter().map(|n| dir.join(n)).find(|p| p.is_file())?;
         std::fs::metadata(&p).ok().filter(|m| m.len() < 4 * 1024 * 1024)?;
         std::fs::read(p).ok()
     }
@@ -909,6 +1186,11 @@ pub fn router() -> Router<AppState> {
             "moves": MOVES.map(|m| json!({"id": m.0, "label": m.1, "loop": m.3})),
             "shapes": SHAPES.map(|m| json!({"id": m.0, "label": m.1, "width": m.2, "height": m.3})),
             "cameras": CAMERAS.map(|m| json!({"id": m.0, "label": m.1})),
+            "picture_shapes": PICTURE_SHAPES.map(|m| json!({"id": m.0, "label": m.1, "width": m.2, "height": m.3})),
+            "uses": USES.map(|m| json!({"id": m.0, "label": m.1, "cutout": m.3, "shape": m.4})),
+            "styles": STYLES.map(|m| json!({"id": m.0, "label": m.1})),
+            "qualities": QUALITIES.map(|m| json!({"id": m.0, "label": m.1, "steps": m.2})),
+            "image_ready": image_model_ready(), "draft_ready": lightning_path().is_some(),
         })) }))
         .route(
             "/api/anim2d/jobs",
@@ -986,6 +1268,25 @@ mod tests {
         assert_eq!(speed(&json!({"frames": 81, "width": 480, "height": 480})), "--low-ram");
         let real = r#"{"type": "runtime", "phase": "denoise", "step": 10, "total_steps": 25, "progress": 0.4}"#;
         assert_eq!((phase(real).as_deref(), progress(real)), (Some("denoise"), Some(40.0)));
+    }
+
+    #[test]
+    fn illust_prompt_and_sizes() {
+        let (p, n) = compose_picture("a swordswoman on a cliff.", "character", "anime_film", "hat").unwrap();
+        assert!(p.starts_with("a swordswoman on a cliff. full body shot of one character") && p.contains("theatrical anime film") && p.ends_with('.'));
+        assert!(n.contains("bad anatomy") && n.contains("text, busy background") && n.contains("3d render") && n.ends_with(", hat"));
+        let (p, n) = compose_picture("crowd of heroes", "scene", "manga", "").unwrap();
+        assert!(p.contains("story event CG") && p.contains("screentone") && !n.contains("text,") && n.contains("color"));
+        assert_eq!(compose_picture("x", "", "none", "").unwrap().0, "x.");
+        assert!(compose_picture(" ", "", "", "").is_err() && compose_picture("x", "logo", "", "").is_err() && compose_picture("x", "", "oil", "").is_err());
+        assert_eq!(picture_size("", "background", None, None).unwrap(), (1664, 928));
+        assert_eq!(picture_size("", "character", None, None).unwrap(), (1104, 1472));
+        assert_eq!(picture_size("tall", "free", None, None).unwrap(), (928, 1664));
+        assert_eq!(picture_size("", "", Some(1024), Some(768)).unwrap(), (1024, 768));
+        assert!(picture_size("", "", Some(1000), Some(768)).is_err() && picture_size("", "", Some(2048), Some(2048)).is_err() && picture_size("huge", "", None, None).is_err());
+        assert!(PICTURE_SHAPES.iter().all(|s| s.2 % 16 == 0 && s.3 % 16 == 0));
+        let r: AnimReq = serde_json::from_value(json!({"kind": "illust", "use": "card", "style": "manga", "quality": "draft", "count": 3, "avoid": "blood"})).unwrap();
+        assert_eq!((r.usage.as_str(), r.style.as_str(), r.quality.as_str(), r.count, r.avoid.as_str()), ("card", "manga", "draft", Some(3), "blood"));
     }
 
     #[test]

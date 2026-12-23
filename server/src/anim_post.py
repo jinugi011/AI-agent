@@ -2,6 +2,8 @@
 python -c <이 파일> <스튜디오 폴더> prep <그림> <출력.png> '{"size": 480}'
     배경을 지운 캐릭터를 정사각 캔버스(단색 바탕) 가운데 아래에 놓는다. 영상 모델이 캐릭터만 움직이게
 python -c <이 파일> <스튜디오 폴더> post <영상.mp4> <출력 폴더> '<설정 JSON>'
+python -c <이 파일> <스튜디오 폴더> cutout <그림|그림…> <출력.png|출력.png…> '{}'
+    일러스트: 그림마다 배경을 지운 투명 PNG
 
 설정: {"cells": 고를 장 수(0 = 전부), "loop": 첫 장과 가장 닮은 장에서 끊어 반복되게 할지, "cell": 칸 크기(px),
        "pixel": 픽셀아트 가로 크기(0 = 끔), "colors": 픽셀아트 색 수, "fps": 재생 속도, "matte": 배경을 지울지}
@@ -97,6 +99,21 @@ if step == "prep":
     canvas.alpha_composite(cut, ((side - cut.width) // 2, round(side * 0.93) - cut.height))
     canvas.convert("RGB").save(out)
     print(json.dumps({"size": side}))
+    raise SystemExit(0)
+
+if step == "cutout":
+    # 일러스트: 그림마다 배경을 지운 PNG (video = 입력 그림들을 | 로 이은 것, out = 출력들을 | 로 이은 것)
+    from image_to_3dlab.matte import cut_out, new_session
+
+    session = new_session()
+    done = []
+    for src, dst in zip(video.split("|"), out.split("|")):
+        cut, _ = cut_out(Image.open(src), session)
+        if not (np.asarray(cut)[..., 3] > 16).any():
+            continue
+        cut.save(dst)
+        done.append(Path(dst).name)
+    print(json.dumps({"cutouts": done}))
     raise SystemExit(0)
 
 out = Path(out)
